@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build latest Stockfish (AVX2 + AVX512 binaries, NNUE baked in)
 # ==============================================================================
-FROM ubuntu:22.04 AS stockfish-builder
+FROM ubuntu:24.04 AS stockfish-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG STOCKFISH_REF=master
@@ -28,9 +28,9 @@ RUN make -j"$(nproc)" build ARCH=x86-64-avx2 \
     && cp stockfish /usr/local/bin/stockfish-avx512
 
 # ==============================================================================
-# Stage 2: Build latest Lc0 with native CUDA support
+# Stage 2: Build latest Lc0 with portable CUDA 12.8 support (3090/4090/5090/Ada)
 # ==============================================================================
-FROM nvidia/cuda:12.8.0-devel-ubuntu22.04 AS lc0-builder
+FROM nvidia/cuda:12.8.0-devel-ubuntu24.04 AS lc0-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LC0_REF=master
@@ -40,14 +40,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
     libeigen3-dev \
+    meson \
     ninja-build \
     pkg-config \
     python3 \
-    python3-pip \
-    python3-setuptools \
-    python3-wheel \
     zlib1g-dev \
-    && pip3 install --no-cache-dir meson \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 --branch "${LC0_REF}" --recurse-submodules \
@@ -57,18 +54,22 @@ WORKDIR /src/lc0
 
 RUN meson setup build/release \
         --buildtype=release \
+        -Dnative_arch=false \
+        -Dnative_cuda=false \
         -Dopencl=false \
         -Dblas=false \
+        -Dispc=false \
+        -Donnx=false \
         -Dgtest=false \
     && ninja -C build/release lc0
 
 # ==============================================================================
-# Stage 3: Build Rust chess-cloud-bridge (bullseye glibc 2.31 -> compatible with ubuntu 22.04)
+# Stage 3: Build Rust chess-cloud-bridge (bookworm glibc 2.36 -> compatible with ubuntu 24.04 glibc 2.39)
 # ==============================================================================
-FROM rust:1.85-bullseye AS rust-builder
+FROM rust:latest AS rust-builder
 
 WORKDIR /src/chess-cloud
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 RUN cargo build --release -p chess-cloud-bridge
@@ -76,7 +77,7 @@ RUN cargo build --release -p chess-cloud-bridge
 # ==============================================================================
 # Stage 4: Download latest BT4 weights (pre-baked for ~30s Vast.ai boot)
 # ==============================================================================
-FROM ubuntu:22.04 AS weights
+FROM ubuntu:24.04 AS weights
 
 ARG LC0_WEIGHTS_URL="https://storage.lczero.org/files/networks-contrib/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz"
 
@@ -86,9 +87,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && curl -fL --retry 3 -o /weights/bt4.pb.gz "${LC0_WEIGHTS_URL}"
 
 # ==============================================================================
-# Stage 5: Minimal CUDA Runtime Image
+# Stage 5: Minimal CUDA 12.8 Runtime Image (supports RTX 3090 / 4090 / 5090 / Ada)
 # ==============================================================================
-FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04
+FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BRIDGE_BIND=0.0.0.0:8787 \
