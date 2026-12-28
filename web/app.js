@@ -847,6 +847,7 @@ function renderWdl(el, wdl) {
 function renderEnginePane(engineId) {
   const isSf = engineId === 'stockfish';
   const scoreEl = $(isSf ? 'sfScore' : 'lc0Score');
+  const depthEl = $(isSf ? 'sfDepth' : 'lc0Depth');
   const metaEl = $(isSf ? 'sfMeta' : 'lc0Meta');
   const wdlEl = $(isSf ? 'sfWdl' : 'lc0Wdl');
   const linesEl = $(isSf ? 'sfLines' : 'lc0Lines');
@@ -856,6 +857,7 @@ function renderEnginePane(engineId) {
   if (!keys.length) {
     scoreEl.textContent = '—';
     scoreEl.classList.remove('plus');
+    if (depthEl) depthEl.textContent = 'Depth=—';
     const isEnabled = isSf ? cfg.sfEnabled !== false : cfg.lc0Enabled !== false;
     metaEl.textContent = !connected ? 'offline' : (!isEnabled || analyzePaused ? 'stopped' : 'waiting…');
     wdlEl.hidden = true;
@@ -867,7 +869,9 @@ function renderEnginePane(engineId) {
   const topSc = whitePovScore(top.score);
   scoreEl.textContent = formatScore(topSc);
   scoreEl.classList.toggle('plus', topSc && ((topSc.type === 'cp' && topSc.value > 25) || (topSc.type === 'mate' && topSc.value > 0)));
-  metaEl.textContent = `d${top.depth ?? '?'} · ${formatNps(top.nps)}`;
+  const dStr = top.seldepth ? `Depth=${top.depth ?? '?'}/${top.seldepth}` : `Depth=${top.depth ?? '?'}`;
+  if (depthEl) depthEl.textContent = dStr;
+  metaEl.textContent = formatNps(top.nps);
   renderWdl(wdlEl, top.wdl);
 
   // Store eval on current node for Eval Graph (prefer Stockfish, fallback Lc0)
@@ -963,7 +967,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') hideGenericC
   for (const k of keys) {
     const info = linesObj[k];
     const sc = whitePovScore(info.score);
-    const sanList = chess.pvToSan(info.pv || [], 12);
+    const sanList = chess.pvToSan(info.pv || [], 20);
     const numbered = formatPvWithNumbers(sanList);
     const wrap = document.createElement('div');
     wrap.className = 'pv-row-wrap';
@@ -974,7 +978,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') hideGenericC
       ? 'plus' : (sc && ((sc.type === 'cp' && sc.value < -20) || (sc.type === 'mate' && sc.value < 0)) ? 'neg' : '');
     const first = numbered[0] || '';
     const rest = numbered.slice(1).join(' ');
-    row.innerHTML = `<span class="pv-score ${scClass}">${formatScore(sc)}</span><span class="pv-first">${first}</span> ${rest}`;
+    row.innerHTML = `<span class="pv-num">${k}.</span><span class="pv-score ${scClass}">(${formatScore(sc)}):</span><span class="pv-first">${first}</span> ${rest}`;
     row.title = 'Click: play move · Shift+Click: play 3 moves · Right-click: insert/copy line';
     row.onclick = e => {
       if (!info.pv?.length) return;
@@ -1129,7 +1133,7 @@ function renderDbResults(moves, games) {
     const frag = document.createDocumentFragment();
     const head = document.createElement('div');
     head.className = 'db-tree-head';
-    head.innerHTML = '<span>Move</span><span>Games</span><span>W / D / L</span><span>Score</span><span>Elo</span>';
+    head.innerHTML = '<span>Move</span><span>#</span><span>WDL</span><span>Scr</span><span>Elo</span>';
     frag.append(head);
 
     for (const m of moves) {
@@ -1188,12 +1192,13 @@ function renderDbResults(moves, games) {
     for (const g of games) {
       const tr = document.createElement('tr');
       tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Click to load full PGN`;
+      const shortRes = g.result === '1/2-1/2' ? '½-½' : g.result;
       tr.innerHTML = `
         <td class="g-player">${g.white}</td>
         <td class="g-elo">${g.white_elo || '—'}</td>
         <td class="g-player">${g.black}</td>
         <td class="g-elo">${g.black_elo || '—'}</td>
-        <td class="g-res">${g.result}</td>
+        <td class="g-res">${shortRes}</td>
         <td class="g-yr">${g.year || '—'}</td>
         <td class="g-eco">${g.eco || ''}</td>
         <td class="g-ev">${g.event || ''}</td>
@@ -2295,10 +2300,30 @@ function hideMoveCtxMenu() {
 }
 
 $('history').addEventListener('contextmenu', e => {
-  const mvBtn = e.target.closest('button.mv');
-  if (!mvBtn || !moveCtxMenu) return;
+  if (!moveCtxMenu) return;
+  let mvBtn = e.target.closest('button.mv');
+  if (!mvBtn) {
+    // Find the closest move on the same row as the right-click (or fall back to active/last move)
+    const allMvs = [...$('history').querySelectorAll('button.mv')];
+    if (!allMvs.length) return;
+    let best = null;
+    let bestScore = Infinity;
+    for (const b of allMvs) {
+      const r = b.getBoundingClientRect();
+      const dy = e.clientY < r.top ? r.top - e.clientY : (e.clientY > r.bottom ? e.clientY - r.bottom : 0);
+      const dx = e.clientX < r.left ? r.left - e.clientX : (e.clientX > r.right ? e.clientX - r.right : 0);
+      // Strongly prefer moves on the exact same row (dy === 0), then nearest horizontally
+      const score = dy * 1000 + dx;
+      if (score < bestScore) {
+        bestScore = score;
+        best = b;
+      }
+    }
+    mvBtn = best || $('history').querySelector('button.mv.active') || allMvs[allMvs.length - 1];
+  }
+  if (!mvBtn) return;
   e.preventDefault();
-  // Select the right-clicked move first so actions apply to it
+  // Select the target move first so actions apply to it
   mvBtn.click();
   const canProm = study.isVariation(cursor);
   moveCtxMenu.querySelector('[data-ctx="promote"]').disabled = !canProm;
@@ -2692,6 +2717,14 @@ for (const btn of document.querySelectorAll('.seg-tab')) {
 $('smallerBtn').onclick = () => { cfg.fontSize = Math.max(11, cfg.fontSize - 1); writeJSON(STORAGE_CFG, cfg); renderNotation(); };
 $('biggerBtn').onclick = () => { cfg.fontSize = Math.min(22, cfg.fontSize + 1); writeJSON(STORAGE_CFG, cfg); renderNotation(); };
 
+function applyEngFontSize() {
+  const sz = Math.max(10, Math.min(22, Number(cfg.engFontSize) || 13.5));
+  document.documentElement.style.setProperty('--eng-font', `${sz}px`);
+}
+applyEngFontSize();
+if ($('engFontSmaller')) $('engFontSmaller').onclick = () => { cfg.engFontSize = Math.max(10, (Number(cfg.engFontSize) || 13.5) - 1); writeJSON(STORAGE_CFG, cfg); applyEngFontSize(); };
+if ($('engFontBigger')) $('engFontBigger').onclick = () => { cfg.engFontSize = Math.min(22, (Number(cfg.engFontSize) || 13.5) + 1); writeJSON(STORAGE_CFG, cfg); applyEngFontSize(); };
+
 $('promoteVarBtn').onclick = () => { if (study.promoteOne(cursor)) { saveLocalStudy(); renderNotation(); } };
 $('makeMainBtn').onclick = () => { study.promote(cursor); saveLocalStudy(); renderNotation(); };
 $('deleteLineBtn').onclick = () => {
@@ -2760,27 +2793,36 @@ function syncEngineSourceUi() {
 }
 syncEngineSourceUi();
 
+function stopBridgeAt(baseUrl) {
+  fetch(`${baseUrl}/stop`, { method: 'POST', headers: authHeaders() }).catch(() => {});
+}
+
 if ($('engSrcLocal')) {
   $('engSrcLocal').onclick = () => {
     if (!isCloudMode()) return;
+    const prevCloud = bridgeBaseUrl();
+    stopBridgeAt(prevCloud);
     cfg.engineSource = 'local';
     writeJSON(STORAGE_CFG, cfg);
     syncEngineSourceUi();
     connectBridge();
-    toast('Switched engines → Local PC (8787)');
+    toast('Stopped cloud engines → Switched to Local PC (8787)');
   };
 }
 if ($('engSrcCloud')) {
   $('engSrcCloud').onclick = () => {
     if (isCloudMode()) return;
+    stopBridgeAt(localBaseUrl());
     cfg.engineSource = 'cloud';
     if (!cfg.cloudUrl) cfg.cloudUrl = 'http://127.0.0.1:8788';
     writeJSON(STORAGE_CFG, cfg);
     syncEngineSourceUi();
     connectBridge();
-    toast(`Switched engines → ☁ Cloud (${cfg.cloudUrl})`);
+    toast(`Stopped local engines → Switched to ☁ Cloud (${cfg.cloudUrl})`);
   };
 }
+// If page opens in Cloud mode, ensure local engines on 8787 are stopped so local CPU/GPU stay at 0%.
+if (isCloudMode()) stopBridgeAt(localBaseUrl());
 
 // Individual Engine Visibility & Start/Stop Switches
 function syncEngineTogglesUi() {

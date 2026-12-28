@@ -29,15 +29,48 @@ fn env_string(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn detect_cgroup_cpu_quota() -> Option<usize> {
+    // cgroup v2: "/sys/fs/cgroup/cpu.max" -> "<quota> <period>" or "max <period>"
+    if let Ok(content) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {
+        let mut parts = content.split_whitespace();
+        if let (Some(q), Some(p)) = (parts.next(), parts.next()) {
+            if q != "max" {
+                if let (Ok(quota), Ok(period)) = (q.parse::<f64>(), p.parse::<f64>()) {
+                    if quota > 0.0 && period > 0.0 {
+                        return Some((quota / period).floor().max(1.0) as usize);
+                    }
+                }
+            }
+        }
+    }
+    // cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    if let (Ok(q), Ok(p)) = (
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+    ) {
+        if let (Ok(quota), Ok(period)) = (q.trim().parse::<f64>(), p.trim().parse::<f64>()) {
+            if quota > 0.0 && period > 0.0 {
+                return Some((quota / period).floor().max(1.0) as usize);
+            }
+        }
+    }
+    None
+}
+
 fn detect_cpu_threads() -> usize {
-    let total = std::thread::available_parallelism()
+    let host_total = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    // Leave 1 thread for OS + Lc0 GPU feeding + HTTP bridge on multi-core machines.
-    if total > 2 {
-        total - 1
+    let effective = detect_cgroup_cpu_quota()
+        .map(|q| q.min(host_total))
+        .unwrap_or(host_total);
+    // Leave headroom for OS + HTTP bridge so Linux CFS never throttles Stockfish's spin-threads.
+    if effective > 32 {
+        effective - 4
+    } else if effective > 2 {
+        effective - 1
     } else {
-        total
+        effective.max(1)
     }
 }
 

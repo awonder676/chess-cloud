@@ -9,6 +9,10 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
+# Clean up any leftover local bridge holding the port
+Stop-Process -Name chess-cloud-bridge -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
 # Ensure Rust's cargo/rustc are on PATH in this session
 if (Test-Path "$env:USERPROFILE\.cargo\bin") {
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -73,9 +77,12 @@ if (-not $NoBrowser) {
     } -ArgumentList $Url | Out-Null
 }
 
-$BridgeExe = Join-Path $RepoRoot "target\release\chess-cloud-bridge.exe"
-if (Test-Path $BridgeExe) {
-    & $BridgeExe
+$ReleaseExe = Join-Path $RepoRoot "target\release\chess-cloud-bridge.exe"
+$DebugExe = Join-Path $RepoRoot "target\debug\chess-cloud-bridge.exe"
+if ((Test-Path $DebugExe) -and ((-not (Test-Path $ReleaseExe)) -or ((Get-Item $DebugExe).LastWriteTime -gt (Get-Item $ReleaseExe).LastWriteTime))) {
+    & $DebugExe
+} elseif (Test-Path $ReleaseExe) {
+    & $ReleaseExe
 } else {
-    cargo run --release --bin chess-cloud-bridge
+    cargo run --bin chess-cloud-bridge
 }

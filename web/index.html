@@ -238,6 +238,10 @@
           </div>
         </div>
         <div class="tools">
+          <div class="eng-font-tools" title="Adjust engine lines font size">
+            <button type="button" id="engFontSmaller" title="Smaller engine lines">A−</button>
+            <button type="button" id="engFontBigger" title="Bigger engine lines">A+</button>
+          </div>
           <button type="button" id="cloudTimerChip" class="cloud-timer-chip" hidden title="Cloud auto-shutdown countdown — click to extend or manage">⏱ 60m</button>
           <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume active engines">
             <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
@@ -253,14 +257,17 @@
             <button type="button" id="sfRunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Stockfish"></button>
             <span id="sfLed" class="led"></span>
             <strong id="sfName">Stockfish (CPU)</strong>
-            <span id="sfScore" class="kib-score">0.00</span>
-            <span id="sfMeta" class="kib-meta">d— · — n/s</span>
-            <div class="line-ctrl" title="Stockfish MultiPV lines">
+            <div class="line-ctrl" style="margin-left:auto" title="Stockfish MultiPV lines">
               <button id="sfLinesMinus" type="button">−</button>
               <span id="sfMultipvVal">3</span>
               <button id="sfLinesPlus" type="button">+</button>
             </div>
             <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish CPUs, Hash &amp; Parameters"><svg><use href="#gear"/></svg>CPUs</button>
+          </div>
+          <div class="kib-stats">
+            <span id="sfScore" class="kib-stat kib-score">0.00</span>
+            <span id="sfDepth" class="kib-stat">Depth=—</span>
+            <span id="sfMeta" class="kib-stat">— n/s</span>
           </div>
           <div id="sfWdl" class="wdl-bar" hidden></div>
           <div id="sfLines" class="kib-lines"></div>
@@ -274,14 +281,17 @@
             <button type="button" id="lc0RunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Lc0"></button>
             <span id="lc0Led" class="led"></span>
             <strong id="lc0Name">Lc0 BT4 (GPU)</strong>
-            <span id="lc0Score" class="kib-score">0.00</span>
-            <span id="lc0Meta" class="kib-meta">d— · — n/s</span>
-            <div class="line-ctrl" title="Lc0 MultiPV lines">
+            <div class="line-ctrl" style="margin-left:auto" title="Lc0 MultiPV lines">
               <button id="lc0LinesMinus" type="button">−</button>
               <span id="lc0MultipvVal">3</span>
               <button id="lc0LinesPlus" type="button">+</button>
             </div>
             <button type="button" id="lc0ParamsBtn" class="eng-cfg-btn" title="Lc0 Threads, Cache &amp; Parameters"><svg><use href="#gear"/></svg>Opts</button>
+          </div>
+          <div class="kib-stats">
+            <span id="lc0Score" class="kib-stat kib-score">0.00</span>
+            <span id="lc0Depth" class="kib-stat">Depth=—</span>
+            <span id="lc0Meta" class="kib-stat">— n/s</span>
           </div>
           <div class="contempt-bar" id="contemptBar" role="group" aria-label="Lc0 Contempt profiles">
             <button type="button" class="cbtn active" data-preset="objective">Objective</button>
