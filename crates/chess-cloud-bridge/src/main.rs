@@ -1,0 +1,200 @@
+mod engine;
+mod routes;
+mod watchdog;
+
+use anyhow::Result;
+use chess_cloud_core::{BridgeEvent, ContemptProfile, ContemptProfileId, EngineId};
+use chrono::Utc;
+use engine::{EngineLaunchConfig, UciEngine};
+use routes::{router, AppState, CurrentPosition};
+use std::env;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex};
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+use watchdog::SessionWatchdog;
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_string(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn detect_cpu_threads() -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // Leave 1 thread for OS + Lc0 GPU feeding + HTTP bridge on multi-core machines.
+    if total > 2 {
+        total - 1
+    } else {
+        total
+    }
+}
+
+async fn destroy_vast_instance_if_configured(api_key: &str, instance_id: u64) {
+    let url = format!("https://console.vast.ai/api/v0/instances/{instance_id}/");
+    info!(instance_id, "Calling Vast.ai API to destroy instance");
+    let client = reqwest::Client::new();
+    match client
+        .delete(&url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            info!(instance_id, "Vast.ai instance destroy request accepted");
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            error!(instance_id, %status, %body, "Vast.ai instance destroy failed");
+        }
+        Err(err) => {
+            error!(instance_id, error = %err, "Vast.ai instance destroy HTTP error");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let bind_addr: SocketAddr = env_string("BRIDGE_BIND", "0.0.0.0:8787").parse()?;
+    let auto_shutdown_minutes = env_u64("AUTO_SHUTDOWN_MINUTES", 60);
+    let warning_lead_minutes = env_u64("WARNING_LEAD_MINUTES", 5);
+    let auth_token = env::var("BRIDGE_TOKEN").ok().filter(|s| !s.is_empty());
+    let vast_api_key = env::var("VAST_API_KEY").ok().filter(|s| !s.is_empty());
+    let vast_instance_id = env::var("VAST_INSTANCE_ID")
+        .or_else(|_| env::var("CONTAINER_ID"))
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+
+    let sf_bin = env_string("STOCKFISH_BIN", "/usr/local/bin/stockfish");
+    let sf_threads = env_u64("STOCKFISH_THREADS", detect_cpu_threads() as u64);
+    let sf_hash_mb = env_u64("STOCKFISH_HASH_MB", 2048);
+
+    let lc0_bin = env_string("LC0_BIN", "/usr/local/bin/lc0");
+    let lc0_weights = env_string("LC0_WEIGHTS", "/opt/chess-cloud/weights/bt4.pb.gz");
+    let lc0_backend = env_string("LC0_BACKEND", "cuda-auto");
+    let lc0_threads = env_u64("LC0_THREADS", 2);
+
+    let (events, _) = broadcast::channel::<BridgeEvent>(512);
+
+    info!(
+        %bind_addr,
+        sf_threads,
+        sf_hash_mb,
+        %lc0_backend,
+        auto_shutdown_minutes,
+        warning_lead_minutes,
+        "Starting chess-cloud-bridge"
+    );
+
+    let stockfish = Arc::new(
+        UciEngine::spawn(
+            EngineLaunchConfig {
+                id: EngineId::Stockfish,
+                binary: sf_bin,
+                args: vec![],
+                init_options: vec![
+                    ("Threads".to_string(), sf_threads.to_string()),
+                    ("Hash".to_string(), sf_hash_mb.to_string()),
+                    ("MultiPV".to_string(), "3".to_string()),
+                    ("UCI_ShowWDL".to_string(), "true".to_string()),
+                ],
+            },
+            events.clone(),
+        )
+        .await,
+    );
+
+    let default_contempt = ContemptProfile::preset(ContemptProfileId::Objective);
+    let mut lc0_options = vec![
+        ("Backend".to_string(), lc0_backend),
+        ("Threads".to_string(), lc0_threads.to_string()),
+        ("MultiPV".to_string(), "3".to_string()),
+        ("UCI_ShowWDL".to_string(), "true".to_string()),
+        ("ContemptMode".to_string(), default_contempt.contempt_mode.as_uci_value().to_string()),
+        ("WDLCalibrationElo".to_string(), default_contempt.wdl_calibration_elo.to_string()),
+        ("Contempt".to_string(), default_contempt.contempt.to_string()),
+        ("WDLEvalObjectivity".to_string(), format!("{:.2}", default_contempt.wdl_eval_objectivity)),
+        ("DrawScore".to_string(), format!("{:.2}", default_contempt.draw_score)),
+    ];
+    if !lc0_weights.is_empty() {
+        lc0_options.insert(0, ("WeightsFile".to_string(), lc0_weights));
+    }
+
+    let lc0 = Arc::new(
+        UciEngine::spawn(
+            EngineLaunchConfig {
+                id: EngineId::Lc0,
+                binary: lc0_bin,
+                args: vec![],
+                init_options: lc0_options,
+            },
+            events.clone(),
+        )
+        .await,
+    );
+
+    let watchdog = SessionWatchdog::new(auto_shutdown_minutes, warning_lead_minutes, events.clone());
+    watchdog.clone().spawn_monitor();
+
+    let state = AppState {
+        started_at: Utc::now(),
+        stockfish: stockfish.clone(),
+        lc0: lc0.clone(),
+        current_position: Arc::new(Mutex::new(CurrentPosition::default())),
+        lc0_contempt: Arc::new(Mutex::new(default_contempt)),
+        watchdog: watchdog.clone(),
+        events,
+        auth_token,
+        vast_instance_id,
+        vast_api_key: vast_api_key.clone(),
+        destroy_vast_on_shutdown: Arc::new(Mutex::new(true)),
+    };
+
+    let app = router(state.clone());
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!(%bind_addr, "chess-cloud-bridge listening");
+
+    let wd_for_signal = watchdog.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        wd_for_signal.trigger_shutdown("Received SIGINT").await;
+    });
+
+    let wd_for_serve = watchdog.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let reason = wd_for_serve.wait_for_shutdown().await;
+            warn!(%reason, "Graceful shutdown initiated");
+        })
+        .await?;
+
+    // Cleanly terminate engine processes.
+    stockfish.quit().await;
+    lc0.quit().await;
+
+    // If configured with Vast.ai credentials and requested, destroy the Vast.ai instance so billing stops.
+    let should_destroy = *state.destroy_vast_on_shutdown.lock().await;
+    if should_destroy {
+        if let (Some(api_key), Some(instance_id)) = (vast_api_key.as_deref(), vast_instance_id) {
+            destroy_vast_instance_if_configured(api_key, instance_id).await;
+        }
+    }
+
+    info!("chess-cloud-bridge exited cleanly");
+    Ok(())
+}

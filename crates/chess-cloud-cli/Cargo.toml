@@ -1,0 +1,22 @@
+[package]
+name = "chess-cloud-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chess-cloud"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chess-cloud-core.workspace = true
+chrono.workspace = true
+clap = { version = "4.5", features = ["derive", "env"] }
+dotenvy = "0.15"
+futures-util = "0.3"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

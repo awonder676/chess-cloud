@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chess-cloud-core",
+    "crates/chess-cloud-bridge",
+    "crates/chess-cloud-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/awonder676/chess-cloud"
+
+[workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+chess-cloud-core = { path = "crates/chess-cloud-core" }

@@ -1,0 +1,41 @@
+name: Rust CI & CLI Binaries
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check & Test workspace
+        run: cargo test --workspace
+
+  build-cli:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: chess-cloud-windows-x64.exe
+            bin: target/release/chess-cloud.exe
+          - os: ubuntu-latest
+            artifact: chess-cloud-linux-x64
+            bin: target/release/chess-cloud
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build chess-cloud CLI
+        run: cargo build --release -p chess-cloud-cli
+      - name: Upload CLI binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
