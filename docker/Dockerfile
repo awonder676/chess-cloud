@@ -103,7 +103,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    libcublas-12-8 \
     libgomp1 \
     openssh-server \
     zlib1g \

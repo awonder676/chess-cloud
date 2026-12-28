@@ -1,0 +1,13 @@
+target/
+data/
+.git/
+*.cbh
+*.cbg
+*.cbp
+*.cbt
+*.cba
+*.cbv
+*.cbj
+*.pgn
+*.exe
+.env
