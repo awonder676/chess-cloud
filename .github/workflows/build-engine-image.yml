@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "docker/**"
+      - "web/**"
       - "crates/chess-cloud-core/**"
       - "crates/chess-cloud-bridge/**"
       - "Cargo.toml"

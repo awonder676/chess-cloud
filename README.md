@@ -5,8 +5,8 @@ Personal cloud-powered chess analysis & database platform to replace ChessBase E
 ## Roadmap
 
 - **Phase 1 (Implemented):** Rust workspace + Vast.ai CLI + pre-baked CUDA Docker image (`ghcr.io/awonder676/chess-cloud-engine:latest`) running **Stockfish (CPU)** + **Lc0 BT4 (CUDA GPU)** simultaneously with switchable Contempt profiles and 60-minute auto-shutdown (+ 5-minute warning & extend).
-- **Phase 2 (Next):** 4-quadrant responsive Web Analysis Board (desktop + phone), referencing `awonder676/trapdoor` (`trapdoor_v1`), connected to `chess-cloud-bridge`.
-- **Phase 3:** Rust 12M-game PGN indexer (Zobrist hashing, sub-50ms tree/game lookups), instant category filters, and TWIC incremental updates.
+- **Phase 2 (Implemented):** 4-quadrant responsive Web Analysis Board (`web/`, inspired by `awonder676/trapdoor` → `trapdoor_v1`) served directly by `chess-cloud-bridge` with dual Stockfish + Lc0 kibitzers, 1-click Contempt switching, eval graph, nested variations/annotations, PGN import/export/share, and phone-friendly tabbed view.
+- **Phase 3 (Next):** Rust 12M-game PGN indexer (Zobrist hashing, sub-50ms tree/game lookups), instant category filters, and TWIC incremental updates.
 
 ---
 
@@ -17,7 +17,8 @@ Personal cloud-powered chess analysis & database platform to replace ChessBase E
 | `crates/chess-cloud-core` | Shared UCI parser, Lc0 Contempt profiles, HTTP/WS protocol types, Vast.ai models & ChessBase Ducats/min (`$/hr ÷ 6`) |
 | `crates/chess-cloud-bridge` | Dual-engine HTTP + WebSocket server running inside the Vast.ai container (Stockfish + Lc0 + 60m watchdog) |
 | `crates/chess-cloud-cli` | Local `chess-cloud` CLI for Vast.ai search/launch/destroy and direct SSH-tunneled engine control |
-| `docker/Dockerfile` | Multi-stage CUDA image with Stockfish (AVX2 + AVX512), Lc0 (CUDA), BT4-1024x15x32h weights, and `chess-cloud-bridge` |
+| `web/` | Zero-build 4-quadrant ChessBase Web Analysis Board (desktop + phone) served directly by `chess-cloud-bridge` at `/` |
+| `docker/Dockerfile` | Multi-stage CUDA image with Stockfish (AVX2 + AVX512), Lc0 (CUDA), BT4-1024x15x32h weights, `chess-cloud-bridge`, and `web/` |
 | `.github/workflows/` | Automated GHCR image build (`build-engine-image.yml`) + Rust CI & Windows/Linux CLI binaries (`ci.yml`) |
 
 ---
@@ -52,7 +53,12 @@ GitHub Actions will automatically:
    ```powershell
    ssh -N -L 8787:127.0.0.1:8787 root@<vast-ssh-host> -p <vast-ssh-port>
    ```
-3. In another terminal, control both engines via `chess-cloud`:
+3. **Open the 4-Quadrant Web Analysis Board** in your browser at:
+   ```
+   http://127.0.0.1:8787
+   ```
+   Both Stockfish (CPU) and Lc0 BT4 (CUDA GPU) connect automatically over WebSocket, with 1-click Contempt profile switching, Eval Graph, nested variations, PGN Share/Export, and the 5-minute auto-shutdown warning banner.
+4. Or control both engines from your terminal via `chess-cloud`:
    ```powershell
    # Check Stockfish, Lc0, active Contempt profile, and auto-shutdown countdown
    chess-cloud bridge status

@@ -9,6 +9,7 @@ use engine::{EngineLaunchConfig, UciEngine};
 use routes::{router, AppState, CurrentPosition};
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{error, info, warn};
@@ -165,7 +166,21 @@ async fn main() -> Result<()> {
         destroy_vast_on_shutdown: Arc::new(Mutex::new(true)),
     };
 
-    let app = router(state.clone());
+    let web_dir = env::var("WEB_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let docker_path = PathBuf::from("/opt/chess-cloud/web");
+            if docker_path.is_dir() {
+                Some(docker_path)
+            } else {
+                let local_path = PathBuf::from("web");
+                local_path.is_dir().then_some(local_path)
+            }
+        });
+
+    let app = router(state.clone(), web_dir);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(%bind_addr, "chess-cloud-bridge listening");
 

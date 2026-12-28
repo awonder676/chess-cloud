@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="/icon.svg">
+<title>chess-cloud · Dual Engine Analysis</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/chess.js" defer></script>
+<script src="/study.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<svg class="library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="flip" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
+  <symbol id="share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4m0-11-6.8 4"/></symbol>
+  <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M3 15v5h18v-5"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M3 17v4h18v-4"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="end" viewBox="0 0 24 24"><path d="m6 6 6 6-6 6m11-12v12"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 3v18l15-9z"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="power" viewBox="0 0 24 24"><path d="M12 3v9m5.6-6.6a8 8 0 1 1-11.2 0"/></symbol>
+  <symbol id="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9 7 7m10 10 2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
+</svg>
+
+<header>
+  <div class="wrap top">
+    <div class="brand">
+      <h1><span class="logo-dot"></span>chess<span>-cloud</span></h1>
+      <button id="connBtn" class="conn-pill" title="Configure engine bridge URL &amp; token">
+        <span id="connLed" class="led"></span>
+        <span id="connLabel">Disconnected</span>
+      </button>
+    </div>
+
+    <div id="sessionStrip" class="session-strip">
+      <svg><use href="#clock"/></svg>
+      <span id="timerLabel">Auto-off: —</span>
+      <button id="extendBtn" title="Extend auto-shutdown by +60 min">+60m</button>
+      <button id="timerToggleBtn" title="Toggle between 60m auto-shutdown and manual-only">Manual</button>
+      <button id="shutdownBtn" class="danger-btn" title="Shut down cloud instance now">
+        <svg><use href="#power"/></svg><span>Shutdown</span>
+      </button>
+    </div>
+
+    <nav>
+      <button id="importBtn" title="Import PGN or FEN"><svg><use href="#upload"/></svg><span>Import</span></button>
+      <button id="sharePgnBtn" title="Copy or share PGN"><svg><use href="#share"/></svg><span>Share PGN</span></button>
+      <button id="downloadPgnBtn" title="Download .pgn file"><svg><use href="#download"/></svg></button>
+      <button id="newBtn" class="outline-btn" title="Start a fresh analysis"><svg><use href="#plus"/></svg><span>New</span></button>
+    </nav>
+  </div>
+</header>
+
+<div id="warningBanner" class="warning-banner" hidden role="alert">
+  <span id="warningText">Auto-shutdown in 5m 00s!</span>
+  <div class="warning-actions">
+    <button id="warnExtendBtn" class="primary-sm">Extend +60 min</button>
+    <button id="warnManualBtn">Switch to Manual</button>
+    <button id="warnShutdownBtn" class="danger-btn">Shut Down Now</button>
+  </div>
+</div>
+
+<!-- Mobile quick tab switcher (hidden on desktop 4-quadrant layout) -->
+<div class="mobile-tabs" role="tablist" aria-label="Workspace panes">
+  <button class="mtab active" data-pane="kibitzers" role="tab" aria-selected="true">Engines</button>
+  <button class="mtab" data-pane="notation" role="tab" aria-selected="false">Notation</button>
+  <button class="mtab" data-pane="database" role="tab" aria-selected="false">Database</button>
+</div>
+
+<main class="wrap workspace">
+  <!-- QUADRANT 1 (Top-Left): Board + Eval Bar -->
+  <section class="quad q-board panel" aria-label="Chess board">
+    <div class="above">
+      <div id="turn" aria-live="polite">White to move</div>
+      <div class="tools">
+        <button id="copyFenBtn" title="Copy current FEN"><svg><use href="#copy"/></svg>FEN</button>
+        <button id="flipBtn" title="Flip board (F)"><svg><use href="#flip"/></svg>Flip</button>
+      </div>
+    </div>
+    <div class="stage">
+      <div id="meter" aria-hidden="true">
+        <div id="meterFill"></div>
+        <span id="meterScore">0.0</span>
+      </div>
+      <div class="squares">
+        <div id="board" aria-label="Chess position"></div>
+        <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+        <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
+        <div id="files"></div>
+        <div id="ranks"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- QUADRANT 2 (Top-Right): Eval Graph + Nested Notation + Annotations -->
+  <section class="quad q-notation panel" data-mobile-pane="notation" aria-label="Notation and eval graph">
+    <div class="heading">
+      <span class="quad-title">Notation &amp; Variations</span>
+      <div class="tools font-tools">
+        <button id="smallerBtn" title="Smaller notation">A−</button>
+        <button id="biggerBtn" title="Bigger notation">A+</button>
+      </div>
+      <div class="tools">
+        <button id="promoteVarBtn" disabled title="Promote variation up one level">↑ Promote</button>
+        <button id="makeMainBtn" disabled title="Make main line">⇑ Main</button>
+        <button id="deleteLineBtn" disabled title="Delete variation or truncate">✕ Del</button>
+        <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
+      </div>
+    </div>
+
+    <div class="eval-graph-wrap" title="Click any ply to jump">
+      <svg id="evalGraph" viewBox="0 0 400 64" preserveAspectRatio="none"></svg>
+    </div>
+
+    <div id="history" class="notation"></div>
+
+    <div class="anno-bar">
+      <div class="nags" role="group" aria-label="Move annotations">
+        <button type="button" data-nag="!!">!!</button>
+        <button type="button" data-nag="!">!</button>
+        <button type="button" data-nag="!?">!?</button>
+        <button type="button" data-nag="?!">?!</button>
+        <button type="button" data-nag="?">?</button>
+        <button type="button" data-nag="??">??</button>
+        <span class="sep"></span>
+        <button type="button" data-nag="+-">+-</button>
+        <button type="button" data-nag="±">±</button>
+        <button type="button" data-nag="⩲">⩲</button>
+        <button type="button" data-nag="=">=</button>
+        <button type="button" data-nag="⩱">⩱</button>
+        <button type="button" data-nag="∓">∓</button>
+        <button type="button" data-nag="-+">-+</button>
+      </div>
+      <form id="commentForm" class="comment-row">
+        <input id="commentInput" type="text" placeholder="Add comment to current move… (C)" autocomplete="off">
+        <button type="submit" id="commentSave">Save</button>
+      </form>
+    </div>
+
+    <div class="nav">
+      <button id="firstBtn" title="Start (Home)"><svg class="back"><use href="#end"/></svg></button>
+      <button id="prevBtn" title="Previous (←)"><svg class="back"><use href="#next"/></svg></button>
+      <button id="nextBtn" title="Next (→)"><svg><use href="#next"/></svg></button>
+      <button id="lastBtn" title="End (End)"><svg><use href="#end"/></svg></button>
+    </div>
+  </section>
+
+  <!-- QUADRANT 3 (Bottom-Left): Opening Tree + Matching Games (Phase 3 ready) -->
+  <section class="quad q-database panel" data-mobile-pane="database" aria-label="Opening tree and games">
+    <div class="heading">
+      <span class="quad-title">Opening Tree &amp; Games</span>
+      <span id="dbStatusBadge" class="db-badge">Phase 3 Index Pending</span>
+    </div>
+
+    <div class="db-filters" id="dbFilters">
+      <button type="button" class="chip active" data-cat="human" title="Click to toggle include / exclude">Human</button>
+      <button type="button" class="chip active" data-cat="engine">Engine</button>
+      <button type="button" class="chip active" data-cat="blitz">Blitz</button>
+      <button type="button" class="chip active" data-cat="iccf">ICCF</button>
+      <label class="filter-input">Elo≥<input id="filterElo" type="number" min="0" max="3800" step="50" value="2200"></label>
+      <label class="filter-input">Yr≥<input id="filterYear" type="number" min="1800" max="2030" step="1" value="2000"></label>
+    </div>
+
+    <div class="db-body">
+      <div id="openingTree" class="db-tree"></div>
+      <div id="matchingGames" class="db-games"></div>
+    </div>
+  </section>
+
+  <!-- QUADRANT 4 (Bottom-Right): Dual Kibitzer Panes (Stockfish + Lc0) -->
+  <section class="quad q-kibitzers panel active-mobile" data-mobile-pane="kibitzers" aria-label="Dual cloud engines">
+    <div class="kib-toolbar">
+      <span class="quad-title">Dual Cloud Engines</span>
+      <div class="tools">
+        <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume both engines">
+          <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
+        </button>
+        <div class="line-ctrl" title="MultiPV lines">
+          <button id="linesMinus" type="button">−</button>
+          <span id="multipvVal">3</span>
+          <button id="linesPlus" type="button">+</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dual-engines">
+      <!-- Stockfish CPU Pane -->
+      <div class="kib-pane" id="sfPane">
+        <div class="kib-head">
+          <span id="sfLed" class="led"></span>
+          <strong id="sfName">Stockfish (CPU)</strong>
+          <span id="sfScore" class="kib-score">0.00</span>
+          <span id="sfMeta" class="kib-meta">d— · — n/s</span>
+        </div>
+        <div id="sfWdl" class="wdl-bar" hidden></div>
+        <div id="sfLines" class="kib-lines"></div>
+      </div>
+
+      <!-- Lc0 CUDA GPU Pane -->
+      <div class="kib-pane" id="lc0Pane">
+        <div class="kib-head">
+          <span id="lc0Led" class="led"></span>
+          <strong id="lc0Name">Lc0 BT4 (GPU)</strong>
+          <span id="lc0Score" class="kib-score">0.00</span>
+          <span id="lc0Meta" class="kib-meta">d— · — n/s</span>
+        </div>
+        <div class="contempt-bar" id="contemptBar" role="group" aria-label="Lc0 Contempt profiles">
+          <button type="button" class="cbtn active" data-preset="objective">Objective</button>
+          <button type="button" class="cbtn" data-preset="white-prep">White Prep</button>
+          <button type="button" class="cbtn" data-preset="black-prep">Black Prep</button>
+          <button type="button" class="cbtn" data-preset="must-win-white">Must-Win W</button>
+          <button type="button" class="cbtn" data-preset="must-win-black">Must-Win B</button>
+          <button type="button" class="cbtn" data-preset="armageddon-white">Arma W</button>
+          <button type="button" class="cbtn" id="customContemptBtn"><svg><use href="#gear"/></svg>Custom</button>
+        </div>
+        <div id="lc0Wdl" class="wdl-bar" hidden></div>
+        <div id="lc0Lines" class="kib-lines"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Import PGN / FEN Dialog -->
+<dialog id="importDialog">
+  <form id="importForm">
+    <h2>Import PGN or FEN</h2>
+    <label>Starting FEN <span>Optional</span>
+      <textarea id="importFen" rows="2" spellcheck="false" placeholder="Leave blank for standard start"></textarea>
+    </label>
+    <label>PGN / Moves <span>SAN or UCI, variations in parentheses</span>
+      <textarea id="importPgn" rows="6" spellcheck="false" placeholder="1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6"></textarea>
+    </label>
+    <p id="importError" class="err-text" role="alert"></p>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Load</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Bridge Connection Settings Dialog -->
+<dialog id="connDialog">
+  <form id="connForm">
+    <h2>Engine Bridge Connection</h2>
+    <label>Bridge URL <span>Leave blank to use current host (when served by chess-cloud-bridge)</span>
+      <input id="bridgeUrlInput" type="url" placeholder="http://127.0.0.1:8787">
+    </label>
+    <label>Bearer Token <span>Optional (only if BRIDGE_TOKEN is set)</span>
+      <input id="bridgeTokenInput" type="password" placeholder="Optional">
+    </label>
+    <p class="note">When running over Vast.ai SSH tunnel: <code>ssh -N -L 8787:127.0.0.1:8787 root@&lt;host&gt; -p &lt;port&gt;</code>, then open <code>http://127.0.0.1:8787</code>.</p>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Connect</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Custom Lc0 Contempt Dialog -->
+<dialog id="contemptDialog">
+  <form id="contemptForm">
+    <h2>Custom Lc0 Contempt</h2>
+    <label>ContemptMode
+      <select id="cMode">
+        <option value="disable">disable</option>
+        <option value="white_side_analysis">white_side_analysis</option>
+        <option value="black_side_analysis">black_side_analysis</option>
+        <option value="play">play</option>
+      </select>
+    </label>
+    <div class="grid-2">
+      <label>WDLCalibrationElo<input id="cElo" type="number" step="50" value="2700"></label>
+      <label>Contempt<input id="cVal" type="number" step="10" value="100"></label>
+      <label>WDLEvalObjectivity<input id="cObj" type="number" step="0.1" min="0" max="1" value="1.0"></label>
+      <label>DrawScore<input id="cDraw" type="number" step="0.1" min="-1" max="1" value="0.0"></label>
+    </div>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Apply to Lc0</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Promotion Chooser Dialog -->
+<dialog id="promoteDialog">
+  <h2>Promote to</h2>
+  <div id="promoteChoices"></div>
+</dialog>
+
+<div id="toast" role="status"></div>
+</body>
+</html>

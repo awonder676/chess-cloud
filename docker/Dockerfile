@@ -92,6 +92,7 @@ FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BRIDGE_BIND=0.0.0.0:8787 \
+    WEB_DIR=/opt/chess-cloud/web \
     LC0_BIN=/usr/local/bin/lc0 \
     LC0_WEIGHTS=/opt/chess-cloud/weights/bt4.pb.gz \
     LC0_BACKEND=cuda-auto \
@@ -113,6 +114,7 @@ COPY --from=stockfish-builder /usr/local/bin/stockfish-avx512 /usr/local/bin/sto
 COPY --from=lc0-builder /src/lc0/build/release/lc0 /usr/local/bin/lc0
 COPY --from=rust-builder /src/chess-cloud/target/release/chess-cloud-bridge /usr/local/bin/chess-cloud-bridge
 COPY --from=weights /weights/bt4.pb.gz /opt/chess-cloud/weights/bt4.pb.gz
+COPY web /opt/chess-cloud/web
 COPY docker/entrypoint.sh /opt/chess-cloud/entrypoint.sh
 
 RUN chmod +x /opt/chess-cloud/entrypoint.sh \

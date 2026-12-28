@@ -13,9 +13,11 @@ use chess_cloud_core::{
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
 #[derive(Clone)]
@@ -81,13 +83,13 @@ impl AppState {
     }
 }
 
-pub fn router(state: AppState) -> Router {
+pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/status", get(get_status))
         .route("/profiles", get(get_profiles))
@@ -99,7 +101,16 @@ pub fn router(state: AppState) -> Router {
         .route("/shutdown", post(post_shutdown))
         .route("/ws", get(ws_handler))
         .layer(cors)
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(dir) = web_dir {
+        if dir.is_dir() {
+            info!(path = %dir.display(), "Serving Web Analysis Board UI");
+            app = app.fallback_service(ServeDir::new(dir));
+        }
+    }
+
+    app
 }
 
 async fn health() -> &'static str {
