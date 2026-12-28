@@ -173,6 +173,29 @@ impl UciEngine {
         }
     }
 
+    pub async fn set_options(&self, options: &[(String, String)], multipv: Option<u32>) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let Some(eng) = guard.as_mut() else {
+            return Err(anyhow!("{} engine is not available", self.id));
+        };
+        if eng.running {
+            eng.stdin.write_all(b"stop\n").await?;
+            eng.running = false;
+        }
+        for (name, value) in options {
+            let line = format!("setoption name {name} value {value}\n");
+            eng.stdin.write_all(line.as_bytes()).await?;
+        }
+        if let Some(mpv) = multipv {
+            let clamped = mpv.clamp(1, 10);
+            let line = format!("setoption name MultiPV value {clamped}\n");
+            eng.stdin.write_all(line.as_bytes()).await?;
+            eng.multipv = clamped;
+        }
+        eng.stdin.flush().await?;
+        Ok(())
+    }
+
     pub async fn is_running(&self) -> bool {
         self.inner
             .lock()

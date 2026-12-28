@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chess-cloud-core.workspace = true
+chess-cloud-db.workspace = true
 chrono.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
 dotenvy = "0.15"

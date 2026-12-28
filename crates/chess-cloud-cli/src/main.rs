@@ -6,7 +6,12 @@ use bridge_client::BridgeClient;
 use chess_cloud_core::{
     AnalyzeRequest, ContemptMode, ContemptProfileId, EngineId, UpdateContemptRequest,
 };
+use chess_cloud_db::{
+    build_from_cbh, import_pgn_file, retag_categories, update_twic_range, BuildOptions,
+    CategoryFilter, CategoryFlags, DbMeta, DbReader,
+};
 use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 use vast_client::{SearchFilter, VastClient};
 
 #[derive(Parser)]
@@ -97,6 +102,104 @@ enum Commands {
     Bridge {
         #[command(subcommand)]
         action: BridgeCommands,
+    },
+
+    /// Manage the local 17M-game Zobrist database index (CBH build, PGN/TWIC updates, fast lookups)
+    Db {
+        #[command(subcommand)]
+        action: DbCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommands {
+    /// Build a fast Zobrist position & opening-tree index directly from a ChessBase .cbh/.2cbh file (read-only)
+    BuildCbh {
+        /// Path to .cbh or .2cbh file (read-only, never modified)
+        cbh: PathBuf,
+        /// Output directory for the index (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        out: PathBuf,
+        /// Maximum ply depth to index into the opening tree (default: 40 = 20 full moves)
+        #[arg(long, default_value_t = 40)]
+        max_ply: usize,
+        /// Optional limit on number of games to index (useful for quick testing, e.g. --limit 50000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Worker threads for parallel CBH decoding (default: 4)
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+
+    /// Incrementally import a .pgn file into the index with automatic deduplication
+    ImportPgn {
+        /// Path to .pgn file
+        pgn: PathBuf,
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        out: PathBuf,
+        /// Maximum ply depth to index (default: 40)
+        #[arg(long, default_value_t = 40)]
+        max_ply: usize,
+        /// Optional extra category tags to force on imported games (comma-separated: human,engine,blitz,rapid,iccf,online)
+        #[arg(long, default_value = "")]
+        tag: String,
+    },
+
+    /// Download and incrementally import TWIC (The Week in Chess) issue(s) with deduplication
+    UpdateTwic {
+        /// Starting TWIC issue number (e.g. 1600)
+        from_issue: u32,
+        /// Optional ending TWIC issue number (defaults to from_issue)
+        to_issue: Option<u32>,
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        out: PathBuf,
+        /// Maximum ply depth to index (default: 40)
+        #[arg(long, default_value_t = 40)]
+        max_ply: usize,
+    },
+
+    /// Re-compute category flags (Human/Engine/Blitz/Rapid/ICCF/Online) across all indexed games without re-indexing moves
+    Retag {
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        out: PathBuf,
+    },
+
+    /// Query the opening tree and top matching games for a FEN position
+    Lookup {
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        db: PathBuf,
+        /// Position FEN (defaults to standard start position)
+        #[arg(
+            long,
+            default_value = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        )]
+        fen: String,
+        /// Comma-separated categories to include (human,engine,blitz,rapid,iccf,online)
+        #[arg(long, default_value = "")]
+        include: String,
+        /// Comma-separated categories to exclude (human,engine,blitz,rapid,iccf,online)
+        #[arg(long, default_value = "")]
+        exclude: String,
+        /// Minimum Elo rating
+        #[arg(long, default_value_t = 0)]
+        min_elo: u16,
+        /// Minimum year
+        #[arg(long, default_value_t = 0)]
+        min_year: u16,
+        /// Max matching games to display
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+
+    /// Show database index metadata, game count, and imported TWIC issues
+    Stats {
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        db: PathBuf,
     },
 }
 
@@ -464,6 +567,8 @@ async fn main() -> Result<()> {
                             fen,
                             moves: moves_vec,
                             multipv: Some(multipv),
+                            stockfish_multipv: None,
+                            lc0_multipv: None,
                             depth,
                             movetime_ms,
                             engines: Some(engines),
@@ -515,6 +620,152 @@ async fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::Db { action } => match action {
+            DbCommands::BuildCbh {
+                cbh,
+                out,
+                max_ply,
+                limit,
+                threads,
+            } => {
+                println!(
+                    "Building Zobrist index from {} -> {} (max_ply={}, limit={:?}, threads={})...",
+                    cbh.display(),
+                    out.display(),
+                    max_ply,
+                    limit,
+                    threads
+                );
+                let stats = build_from_cbh(
+                    &cbh,
+                    &out,
+                    &BuildOptions {
+                        max_ply,
+                        limit_games: limit,
+                        threads,
+                    },
+                )?;
+                println!(
+                    "Done in {:.2}s: {} games indexed, {} position postings, {} skipped, {} failures.",
+                    stats.elapsed_secs,
+                    stats.games_indexed,
+                    stats.postings_written,
+                    stats.skipped_deleted_or_setup,
+                    stats.failures
+                );
+            }
+
+            DbCommands::ImportPgn {
+                pgn,
+                out,
+                max_ply,
+                tag,
+            } => {
+                let extra = CategoryFlags::parse_csv(&tag);
+                let stats = import_pgn_file(&pgn, &out, max_ply, extra, None)?;
+                println!(
+                    "Imported {} in {:.2}s: +{} new games, {} duplicates skipped, {} parse errors, +{} postings.",
+                    pgn.display(),
+                    stats.elapsed_secs,
+                    stats.games_added,
+                    stats.duplicates_skipped,
+                    stats.parse_errors,
+                    stats.postings_added
+                );
+            }
+
+            DbCommands::UpdateTwic {
+                from_issue,
+                to_issue,
+                out,
+                max_ply,
+            } => {
+                let end = to_issue.unwrap_or(from_issue);
+                println!("Updating TWIC issues {from_issue}..={end} into {}...", out.display());
+                let stats = update_twic_range(from_issue, end, &out, max_ply).await?;
+                println!(
+                    "TWIC update complete: imported {:?}, skipped {:?}, +{} new games, {} duplicates skipped, {} parse errors.",
+                    stats.issues_imported,
+                    stats.issues_skipped,
+                    stats.games_added,
+                    stats.duplicates_skipped,
+                    stats.parse_errors
+                );
+            }
+
+            DbCommands::Retag { out } => {
+                let n = retag_categories(&out)?;
+                println!("Re-tagged category bitmasks for {n} games in {}.", out.display());
+            }
+
+            DbCommands::Lookup {
+                db,
+                fen,
+                include,
+                exclude,
+                min_elo,
+                min_year,
+                limit,
+            } => {
+                let reader = DbReader::open(&db)?;
+                let filter = CategoryFilter {
+                    include: CategoryFlags::parse_csv(&include),
+                    exclude: CategoryFlags::parse_csv(&exclude),
+                    min_elo,
+                    min_year,
+                    max_year: 0,
+                };
+                let res = reader.lookup(&fen, &filter, limit, 400_000)?;
+                println!(
+                    "Matched {} / {} games in {:.2}ms{}",
+                    res.matched_games,
+                    res.total_games,
+                    res.elapsed_ms,
+                    if res.sampled { " (sampled)" } else { "" }
+                );
+                println!(
+                    "{:<8} {:>10} {:>6} {:>6} {:>6} {:>6}",
+                    "MOVE", "GAMES", "W%", "D%", "L%", "ELO"
+                );
+                println!("{}", "-".repeat(48));
+                for m in res.moves.iter().take(15) {
+                    println!(
+                        "{:<8} {:>10} {:>5}% {:>5}% {:>5}% {:>6}",
+                        m.san, m.games, m.w, m.d, m.l, m.elo
+                    );
+                }
+                if !res.games.is_empty() {
+                    println!("\nTop matching games:");
+                    for g in &res.games {
+                        println!(
+                            "  #{} {} ({}) - {} ({}) [{}] | {} ({}) [{}]",
+                            g.id,
+                            g.white,
+                            g.white_elo,
+                            g.black,
+                            g.black_elo,
+                            g.result,
+                            g.event,
+                            g.year,
+                            g.category
+                        );
+                    }
+                }
+            }
+
+            DbCommands::Stats { db } => {
+                let meta = DbMeta::load(&db)?;
+                println!("Database: {}", db.display());
+                println!("  Total games : {}", meta.total_games);
+                println!("  Max ply     : {}", meta.max_ply);
+                println!("  Shards      : {}", meta.shards);
+                println!("  Built at    : {}", meta.built_at);
+                println!("  Updated at  : {}", meta.updated_at);
+                println!("  TWIC issues : {:?}", meta.twic_issues);
+                println!("  Sources     : {:?}", meta.sources);
+            }
+        },
     }
 
     Ok(())

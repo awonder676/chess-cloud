@@ -10,16 +10,19 @@
 <script src="/study.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
-<body>
+<body data-board-theme="wood">
 <svg class="library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <symbol id="flip" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></symbol>
   <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
   <symbol id="share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4m0-11-6.8 4"/></symbol>
   <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M3 15v5h18v-5"/></symbol>
   <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M3 17v4h18v-4"/></symbol>
+  <symbol id="save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="merge" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4v-2M12 14.5v1"/></symbol>
+  <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
-  <symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
-  <symbol id="end" viewBox="0 0 24 24"><path d="m6 6 6 6-6 6m11-12v12"/></symbol>
   <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 3v18l15-9z"/></symbol>
   <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5v14M16 5v14"/></symbol>
   <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
@@ -31,25 +34,25 @@
   <div class="wrap top">
     <div class="brand">
       <h1><span class="logo-dot"></span>chess<span>-cloud</span></h1>
-      <button id="connBtn" class="conn-pill" title="Configure engine bridge URL &amp; token">
-        <span id="connLed" class="led"></span>
-        <span id="connLabel">Disconnected</span>
-      </button>
-    </div>
-
-    <div id="sessionStrip" class="session-strip">
-      <svg><use href="#clock"/></svg>
-      <span id="timerLabel">Auto-off: —</span>
-      <button id="extendBtn" title="Extend auto-shutdown by +60 min">+60m</button>
-      <button id="timerToggleBtn" title="Toggle between 60m auto-shutdown and manual-only">Manual</button>
-      <button id="shutdownBtn" class="danger-btn" title="Shut down cloud instance now">
-        <svg><use href="#power"/></svg><span>Shutdown</span>
-      </button>
+      <div class="view-switch" role="tablist" aria-label="Main views">
+        <button type="button" class="vtab active" id="viewBoardBtn" data-view="board">Board</button>
+        <button type="button" class="vtab" id="viewDbBtn" data-view="databases">Databases</button>
+      </div>
+      <div class="pane-toggles" id="paneToggles" title="Toggle workspace panes">
+        <button type="button" class="ptog active" data-pane-toggle="db">DB</button>
+        <button type="button" class="ptog active" data-pane-toggle="notation">Notation</button>
+        <button type="button" class="ptog active" data-pane-toggle="engines">Engines</button>
+      </div>
     </div>
 
     <nav>
+      <button id="connBtn" class="conn-pill" title="Cloud / Vast.ai SSH connection &amp; timer">
+        <span id="connLed" class="led"></span>
+        <span id="connLabel">Cloud / SSH</span>
+      </button>
+      <button id="saveBtn" class="save-nav-btn" title="Save to local MyWork folder (Ctrl+S)"><svg><use href="#save"/></svg><span>Save</span></button>
       <button id="importBtn" title="Import PGN or FEN"><svg><use href="#upload"/></svg><span>Import</span></button>
-      <button id="sharePgnBtn" title="Copy or share PGN"><svg><use href="#share"/></svg><span>Share PGN</span></button>
+      <button id="sharePgnBtn" title="Copy or share PGN"><svg><use href="#share"/></svg><span>Share</span></button>
       <button id="downloadPgnBtn" title="Download .pgn file"><svg><use href="#download"/></svg></button>
       <button id="newBtn" class="outline-btn" title="Start a fresh analysis"><svg><use href="#plus"/></svg><span>New</span></button>
     </nav>
@@ -65,6 +68,12 @@
   </div>
 </div>
 
+<!-- Multi-Board Tab Strip (chess.ceo style, auto-named by players/file) -->
+<div id="boardsBar" class="boards-bar" role="tablist" aria-label="Open boards">
+  <div id="boardsList" class="boards-list"></div>
+  <button type="button" id="addBoardTabBtn" class="board-add-btn" title="Open a new board tab">+ Board</button>
+</div>
+
 <!-- Mobile quick tab switcher (hidden on desktop 4-quadrant layout) -->
 <div class="mobile-tabs" role="tablist" aria-label="Workspace panes">
   <button class="mtab active" data-pane="kibitzers" role="tab" aria-selected="true">Engines</button>
@@ -72,158 +81,465 @@
   <button class="mtab" data-pane="database" role="tab" aria-selected="false">Database</button>
 </div>
 
-<main class="wrap workspace">
-  <!-- QUADRANT 1 (Top-Left): Board + Eval Bar -->
-  <section class="quad q-board panel" aria-label="Chess board">
-    <div class="above">
-      <div id="turn" aria-live="polite">White to move</div>
-      <div class="tools">
-        <button id="copyFenBtn" title="Copy current FEN"><svg><use href="#copy"/></svg>FEN</button>
-        <button id="flipBtn" title="Flip board (F)"><svg><use href="#flip"/></svg>Flip</button>
-      </div>
-    </div>
-    <div class="stage">
-      <div id="meter" aria-hidden="true">
-        <div id="meterFill"></div>
-        <span id="meterScore">0.0</span>
-      </div>
-      <div class="squares">
-        <div id="board" aria-label="Chess position"></div>
-        <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
-        <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
-        <div id="files"></div>
-        <div id="ranks"></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- QUADRANT 2 (Top-Right): Eval Graph + Nested Notation + Annotations -->
-  <section class="quad q-notation panel" data-mobile-pane="notation" aria-label="Notation and eval graph">
-    <div class="heading">
-      <span class="quad-title">Notation &amp; Variations</span>
-      <div class="tools font-tools">
-        <button id="smallerBtn" title="Smaller notation">A−</button>
-        <button id="biggerBtn" title="Bigger notation">A+</button>
-      </div>
-      <div class="tools">
-        <button id="promoteVarBtn" disabled title="Promote variation up one level">↑ Promote</button>
-        <button id="makeMainBtn" disabled title="Make main line">⇑ Main</button>
-        <button id="deleteLineBtn" disabled title="Delete variation or truncate">✕ Del</button>
-        <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
-      </div>
-    </div>
-
-    <div class="eval-graph-wrap" title="Click any ply to jump">
-      <svg id="evalGraph" viewBox="0 0 400 64" preserveAspectRatio="none"></svg>
-    </div>
-
-    <div id="history" class="notation"></div>
-
-    <div class="anno-bar">
-      <div class="nags" role="group" aria-label="Move annotations">
-        <button type="button" data-nag="!!">!!</button>
-        <button type="button" data-nag="!">!</button>
-        <button type="button" data-nag="!?">!?</button>
-        <button type="button" data-nag="?!">?!</button>
-        <button type="button" data-nag="?">?</button>
-        <button type="button" data-nag="??">??</button>
-        <span class="sep"></span>
-        <button type="button" data-nag="+-">+-</button>
-        <button type="button" data-nag="±">±</button>
-        <button type="button" data-nag="⩲">⩲</button>
-        <button type="button" data-nag="=">=</button>
-        <button type="button" data-nag="⩱">⩱</button>
-        <button type="button" data-nag="∓">∓</button>
-        <button type="button" data-nag="-+">-+</button>
-      </div>
-      <form id="commentForm" class="comment-row">
-        <input id="commentInput" type="text" placeholder="Add comment to current move… (C)" autocomplete="off">
-        <button type="submit" id="commentSave">Save</button>
-      </form>
-    </div>
-
-    <div class="nav">
-      <button id="firstBtn" title="Start (Home)"><svg class="back"><use href="#end"/></svg></button>
-      <button id="prevBtn" title="Previous (←)"><svg class="back"><use href="#next"/></svg></button>
-      <button id="nextBtn" title="Next (→)"><svg><use href="#next"/></svg></button>
-      <button id="lastBtn" title="End (End)"><svg><use href="#end"/></svg></button>
-    </div>
-  </section>
-
-  <!-- QUADRANT 3 (Bottom-Left): Opening Tree + Matching Games (Phase 3 ready) -->
-  <section class="quad q-database panel" data-mobile-pane="database" aria-label="Opening tree and games">
-    <div class="heading">
-      <span class="quad-title">Opening Tree &amp; Games</span>
-      <span id="dbStatusBadge" class="db-badge">Phase 3 Index Pending</span>
-    </div>
-
-    <div class="db-filters" id="dbFilters">
-      <button type="button" class="chip active" data-cat="human" title="Click to toggle include / exclude">Human</button>
-      <button type="button" class="chip active" data-cat="engine">Engine</button>
-      <button type="button" class="chip active" data-cat="blitz">Blitz</button>
-      <button type="button" class="chip active" data-cat="iccf">ICCF</button>
-      <label class="filter-input">Elo≥<input id="filterElo" type="number" min="0" max="3800" step="50" value="2200"></label>
-      <label class="filter-input">Yr≥<input id="filterYear" type="number" min="1800" max="2030" step="1" value="2000"></label>
-    </div>
-
-    <div class="db-body">
-      <div id="openingTree" class="db-tree"></div>
-      <div id="matchingGames" class="db-games"></div>
-    </div>
-  </section>
-
-  <!-- QUADRANT 4 (Bottom-Right): Dual Kibitzer Panes (Stockfish + Lc0) -->
-  <section class="quad q-kibitzers panel active-mobile" data-mobile-pane="kibitzers" aria-label="Dual cloud engines">
-    <div class="kib-toolbar">
-      <span class="quad-title">Dual Cloud Engines</span>
-      <div class="tools">
-        <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume both engines">
-          <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
-        </button>
-        <div class="line-ctrl" title="MultiPV lines">
-          <button id="linesMinus" type="button">−</button>
-          <span id="multipvVal">3</span>
-          <button id="linesPlus" type="button">+</button>
+<main class="workspace" id="workspace">
+  <!-- LEFT COLUMN: Board (top) + Database / MyWork (bottom) -->
+  <div class="ws-col" id="colLeft">
+    <!-- QUADRANT 1 (Top-Left): Board + Eval Bar -->
+    <section class="quad q-board panel" id="paneBoard" aria-label="Chess board">
+      <div class="above">
+        <div id="turn" aria-live="polite">White to move</div>
+        <div class="tools">
+          <select id="themeSelect" class="theme-select" title="Board theme" aria-label="Board theme">
+            <option value="wood">Classic Wood</option>
+            <option value="green">Tournament Green</option>
+            <option value="slate">Slate Blue</option>
+            <option value="walnut">Dark Walnut</option>
+            <option value="obsidian">Obsidian</option>
+            <option value="marble">Marble</option>
+          </select>
+          <button id="copyFenBtn" title="Copy current FEN"><svg><use href="#copy"/></svg>FEN</button>
+          <button id="flipBtn" title="Flip board (F)"><svg><use href="#flip"/></svg>Flip</button>
         </div>
       </div>
-    </div>
-
-    <div class="dual-engines">
-      <!-- Stockfish CPU Pane -->
-      <div class="kib-pane" id="sfPane">
-        <div class="kib-head">
-          <span id="sfLed" class="led"></span>
-          <strong id="sfName">Stockfish (CPU)</strong>
-          <span id="sfScore" class="kib-score">0.00</span>
-          <span id="sfMeta" class="kib-meta">d— · — n/s</span>
+      <div class="stage" id="boardStage">
+        <div id="meter" aria-hidden="true">
+          <div id="meterFill"></div>
+          <span id="meterScore">0.0</span>
         </div>
-        <div id="sfWdl" class="wdl-bar" hidden></div>
-        <div id="sfLines" class="kib-lines"></div>
+        <div class="squares">
+          <div id="board" aria-label="Chess position"></div>
+          <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+          <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
+        </div>
+      </div>
+    </section>
+
+    <div class="splitter splitter-h" id="splitHL" title="Drag to resize · Double-click to reset"></div>
+
+    <!-- QUADRANT 3 (Bottom-Left): 17M Opening Tree + MyWork Local Folder DB -->
+    <section class="quad q-database panel" id="paneDb" data-mobile-pane="database" aria-label="Database and MyWork">
+      <div class="heading">
+        <div class="seg-tabs" role="tablist">
+          <button type="button" class="seg-tab active" id="tabRefDb" data-dbtab="ref">17M DB</button>
+          <button type="button" class="seg-tab" id="tabMyWork" data-dbtab="mywork">MyWork</button>
+        </div>
+        <div class="tools">
+          <span id="dbStatusBadge" class="db-badge">Loading…</span>
+          <button type="button" class="pane-close" data-pane-hide="db" title="Hide Database pane">✕</button>
+        </div>
       </div>
 
-      <!-- Lc0 CUDA GPU Pane -->
-      <div class="kib-pane" id="lc0Pane">
-        <div class="kib-head">
-          <span id="lc0Led" class="led"></span>
-          <strong id="lc0Name">Lc0 BT4 (GPU)</strong>
-          <span id="lc0Score" class="kib-score">0.00</span>
-          <span id="lc0Meta" class="kib-meta">d— · — n/s</span>
+      <!-- Tab A: 17M Reference Database -->
+      <div id="refDbView" class="tab-view">
+        <div class="db-filters" id="dbFilters">
+          <button type="button" class="chip elite-chip active" id="eliteToggle" title="Filter games with average rating ≥ 2400">★ Elite ≥2400</button>
+          <button type="button" class="chip active" data-cat="human" title="Click to toggle include / exclude">Human</button>
+          <button type="button" class="chip excluded" data-cat="engine">Engine</button>
+          <button type="button" class="chip excluded" data-cat="blitz">Blitz</button>
+          <button type="button" class="chip active" data-cat="rapid">Rapid</button>
+          <button type="button" class="chip active" data-cat="iccf">ICCF</button>
+          <button type="button" class="chip excluded" data-cat="online" title="Online games (FICS always removed)">Online</button>
+          <label class="filter-input">Elo≥<input id="filterElo" type="number" min="0" max="3800" step="50" value="2400"></label>
+          <label class="filter-input">Yr≥<input id="filterYear" type="number" min="1400" max="2030" step="1" value="0"></label>
         </div>
-        <div class="contempt-bar" id="contemptBar" role="group" aria-label="Lc0 Contempt profiles">
-          <button type="button" class="cbtn active" data-preset="objective">Objective</button>
-          <button type="button" class="cbtn" data-preset="white-prep">White Prep</button>
-          <button type="button" class="cbtn" data-preset="black-prep">Black Prep</button>
-          <button type="button" class="cbtn" data-preset="must-win-white">Must-Win W</button>
-          <button type="button" class="cbtn" data-preset="must-win-black">Must-Win B</button>
-          <button type="button" class="cbtn" data-preset="armageddon-white">Arma W</button>
-          <button type="button" class="cbtn" id="customContemptBtn"><svg><use href="#gear"/></svg>Custom</button>
+
+        <div class="db-body">
+          <div id="openingTree" class="db-tree"></div>
+          <div id="matchingGames" class="db-games"></div>
         </div>
-        <div id="lc0Wdl" class="wdl-bar" hidden></div>
-        <div id="lc0Lines" class="kib-lines"></div>
       </div>
-    </div>
-  </section>
+
+      <!-- Tab B: Local MyWork Folder + PGN Workspace -->
+      <div id="myWorkView" class="tab-view" hidden>
+        <div class="mw-toolbar">
+          <button type="button" id="mwNewFolderBtn" title="Create folder (e.g. 1. c4)"><svg><use href="#folder"/></svg>+ Folder</button>
+          <button type="button" id="mwSaveBtn" class="accent-btn" title="Save current study to MyWork"><svg><use href="#save"/></svg>Save</button>
+          <button type="button" id="mwMergeBtn" disabled title="Merge checked PGN files into one study"><svg><use href="#merge"/></svg>Merge (<span id="mwMergeCount">0</span>)</button>
+          <button type="button" id="mwSearchPosBtn" title="Find current board position across all MyWork PGNs"><svg><use href="#search"/></svg>Find Pos</button>
+        </div>
+        <div id="mwSearchResults" class="mw-search-results" hidden></div>
+        <div id="mwTree" class="mw-tree"></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="splitter splitter-v" id="splitV" title="Drag to resize · Double-click to reset"></div>
+
+  <!-- RIGHT COLUMN: Notation (top) + Dual Kibitzers (bottom) -->
+  <div class="ws-col" id="colRight">
+    <!-- QUADRANT 2 (Top-Right): Eval Graph + Nested Notation + Annotations -->
+    <section class="quad q-notation panel" id="paneNotation" data-mobile-pane="notation" aria-label="Notation and eval graph">
+      <div class="heading">
+        <div class="title-group">
+          <span class="quad-title">Notation &amp; Variations</span>
+          <span id="activeFileBadge" class="file-badge" hidden></span>
+        </div>
+        <div class="tools font-tools">
+          <button id="smallerBtn" title="Smaller notation">A−</button>
+          <button id="biggerBtn" title="Bigger notation">A+</button>
+        </div>
+        <div class="tools">
+          <button id="promoteVarBtn" disabled title="Promote variation up one level">↑ Promote</button>
+          <button id="makeMainBtn" disabled title="Make main line">⇑ Main</button>
+          <button id="deleteLineBtn" disabled title="Delete variation or truncate">✕ Del</button>
+          <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
+          <button type="button" class="pane-close" data-pane-hide="notation" title="Hide Notation pane">✕</button>
+        </div>
+      </div>
+
+      <div id="gameHeaderBanner" class="game-header-banner" hidden title="Click to edit game info">
+        <div class="gh-players" id="ghPlayers"></div>
+        <div class="gh-meta" id="ghMeta"></div>
+      </div>
+
+      <div id="history" class="notation"></div>
+
+      <div class="anno-bar">
+        <div class="nags" role="group" aria-label="Move annotations">
+          <button type="button" data-nag="!!">!!</button>
+          <button type="button" data-nag="!">!</button>
+          <button type="button" data-nag="!?">!?</button>
+          <button type="button" data-nag="?!">?!</button>
+          <button type="button" data-nag="?">?</button>
+          <button type="button" data-nag="??">??</button>
+          <span class="sep"></span>
+          <button type="button" data-nag="+-">+-</button>
+          <button type="button" data-nag="±">±</button>
+          <button type="button" data-nag="⩲">⩲</button>
+          <button type="button" data-nag="=">=</button>
+          <button type="button" data-nag="⩱">⩱</button>
+          <button type="button" data-nag="∓">∓</button>
+          <button type="button" data-nag="-+">-+</button>
+        </div>
+        <form id="commentForm" class="comment-row">
+          <input id="commentInput" type="text" placeholder="Add comment to current move… (C)" autocomplete="off">
+          <button type="submit" id="commentSave">Save</button>
+        </form>
+      </div>
+    </section>
+
+    <div class="splitter splitter-h" id="splitHR" title="Drag to resize · Double-click to reset"></div>
+
+    <!-- QUADRANT 4 (Bottom-Right): Dual Kibitzer Panes (Stockfish + Lc0) -->
+    <section class="quad q-kibitzers panel active-mobile" id="paneKib" data-mobile-pane="kibitzers" aria-label="Dual cloud engines">
+      <div class="kib-toolbar">
+        <div class="title-group">
+          <span class="quad-title">Engines</span>
+          <div class="eng-vis-toggles">
+            <button type="button" id="sfShowToggle" class="ptog active" title="Show or hide Stockfish pane">Stockfish</button>
+            <button type="button" id="lc0ShowToggle" class="ptog active" title="Show or hide Lc0 pane">Lc0</button>
+          </div>
+        </div>
+        <div class="tools">
+          <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume active engines">
+            <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
+          </button>
+          <button type="button" class="pane-close" data-pane-hide="engines" title="Hide Engines pane">✕</button>
+        </div>
+      </div>
+
+      <div class="dual-engines" id="dualEnginesGrid">
+        <!-- Stockfish CPU Pane -->
+        <div class="kib-pane" id="sfPane">
+          <div class="kib-head">
+            <button type="button" id="sfRunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Stockfish"></button>
+            <span id="sfLed" class="led"></span>
+            <strong id="sfName">Stockfish (CPU)</strong>
+            <span id="sfScore" class="kib-score">0.00</span>
+            <span id="sfMeta" class="kib-meta">d— · — n/s</span>
+            <div class="line-ctrl" title="Stockfish MultiPV lines">
+              <button id="sfLinesMinus" type="button">−</button>
+              <span id="sfMultipvVal">3</span>
+              <button id="sfLinesPlus" type="button">+</button>
+            </div>
+            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish CPUs &amp; Parameters"><svg><use href="#gear"/></svg></button>
+          </div>
+          <div id="sfWdl" class="wdl-bar" hidden></div>
+          <div id="sfLines" class="kib-lines"></div>
+        </div>
+
+        <!-- Lc0 CUDA GPU Pane -->
+        <div class="kib-pane" id="lc0Pane">
+          <div class="kib-head">
+            <button type="button" id="lc0RunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Lc0"></button>
+            <span id="lc0Led" class="led"></span>
+            <strong id="lc0Name">Lc0 BT4 (GPU)</strong>
+            <span id="lc0Score" class="kib-score">0.00</span>
+            <span id="lc0Meta" class="kib-meta">d— · — n/s</span>
+            <div class="line-ctrl" title="Lc0 MultiPV lines">
+              <button id="lc0LinesMinus" type="button">−</button>
+              <span id="lc0MultipvVal">3</span>
+              <button id="lc0LinesPlus" type="button">+</button>
+            </div>
+            <button type="button" id="lc0ParamsBtn" class="eng-cfg-btn" title="Lc0 Threads &amp; Parameters"><svg><use href="#gear"/></svg></button>
+          </div>
+          <div class="contempt-bar" id="contemptBar" role="group" aria-label="Lc0 Contempt profiles">
+            <button type="button" class="cbtn active" data-preset="objective">Objective</button>
+            <button type="button" class="cbtn" data-preset="white-prep">White Prep</button>
+            <button type="button" class="cbtn" data-preset="black-prep">Black Prep</button>
+            <button type="button" class="cbtn" data-preset="must-win-white">Must-Win W</button>
+            <button type="button" class="cbtn" data-preset="must-win-black">Must-Win B</button>
+            <button type="button" class="cbtn" data-preset="armageddon-white">Arma W</button>
+            <button type="button" class="cbtn" id="customContemptBtn"><svg><use href="#gear"/></svg>Custom</button>
+          </div>
+          <div id="lc0Wdl" class="wdl-bar" hidden></div>
+          <div id="lc0Lines" class="kib-lines"></div>
+        </div>
+      </div>
+    </section>
+  </div>
 </main>
+
+<!-- SECOND WINDOW / VIEW: ChessBase-Style Databases Manager -->
+<section id="databasesView" class="db-manager" hidden aria-label="Databases Manager">
+  <aside class="dbm-sidebar">
+    <div class="dbm-side-head">
+      <span>Folders</span>
+      <button type="button" id="dbmNewFolderBtn" title="New folder in MyWork">+ Folder</button>
+    </div>
+    <div id="dbmFolderTree" class="dbm-folder-tree"></div>
+  </aside>
+
+  <div class="dbm-main">
+    <!-- Top: My Databases list -->
+    <div class="dbm-top">
+      <div class="dbm-bar">
+        <strong id="dbmSectionTitle">My Databases</strong>
+        <div class="tools">
+          <button type="button" id="dbmRefreshBtn">↻ Refresh</button>
+          <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Open Board →</button>
+        </div>
+      </div>
+      <div class="dbm-list-wrap">
+        <table class="games-table dbm-table">
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th style="text-align:right">Games / Size</th>
+              <th>Format</th>
+              <th>Path</th>
+            </tr>
+          </thead>
+          <tbody id="dbmDbList"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Bottom: Database Preview + Mini Board -->
+    <div class="dbm-bottom">
+      <div class="dbm-preview-left">
+        <div class="dbm-bar">
+          <strong id="dbmPreviewTitle">Database Preview: Baza (17.3M)</strong>
+          <div class="tools">
+            <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
+            <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…">
+            <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
+            <button type="button" id="dbmFilterModalBtn" title="Advanced Filter &amp; Position Search (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
+            <button type="button" id="dbmSearchGo">Apply</button>
+          </div>
+        </div>
+        <div class="dbm-preview-table-wrap">
+          <table class="games-table">
+            <thead>
+              <tr>
+                <th style="text-align:right">#</th>
+                <th>White</th>
+                <th style="text-align:right">Elo W</th>
+                <th>Black</th>
+                <th style="text-align:right">Elo B</th>
+                <th style="text-align:center">Result</th>
+                <th style="text-align:right">Moves</th>
+                <th>ECO</th>
+                <th>Tournament</th>
+                <th style="text-align:right">Year</th>
+              </tr>
+            </thead>
+            <tbody id="dbmPreviewGames"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="dbm-preview-right">
+        <div id="dbmMiniInfo" class="dbm-mini-info">Select a game to preview</div>
+        <div id="dbmMiniBoard" class="dbm-mini-board" tabindex="0" title="Use ← / → arrow keys to step through moves"></div>
+        <div id="dbmMiniNotation" class="dbm-mini-notation"></div>
+        <button type="button" id="dbmLoadSelectedBtn" class="primary-sm" style="width:100%" disabled>Open Game in Board</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ChessBase-Style Save Game As Dialog -->
+<dialog id="saveDialog" class="dialog-wide">
+  <form id="saveForm">
+    <h2>Save Game to MyWork</h2>
+    <div class="grid-2">
+      <label>Folder <span>e.g. 1. c4 or leave blank for root</span>
+        <input id="saveFolderInput" list="myworkFolderList" placeholder="e.g. 1. c4" autocomplete="off">
+        <datalist id="myworkFolderList"></datalist>
+      </label>
+      <label>Database / PGN File <span>Pick existing or type new name</span>
+        <input id="saveFileInput" list="myworkFileList" required placeholder="e.g. TotalRepertoire" autocomplete="off">
+        <datalist id="myworkFileList"></datalist>
+      </label>
+    </div>
+
+    <div class="save-mode-row">
+      <label class="radio-lbl"><input type="radio" name="saveMode" value="append" checked> Append as new game in this PGN database</label>
+      <label class="radio-lbl"><input type="radio" name="saveMode" value="replace"> Overwrite / save as single-game file</label>
+    </div>
+
+    <div class="grid-2">
+      <label>White<input id="saveWhite" type="text" placeholder="Player / Line Name"></label>
+      <label>Black<input id="saveBlack" type="text" placeholder="Opponent / Variation"></label>
+    </div>
+    <div class="grid-4">
+      <label>White Elo<input id="saveWhiteElo" type="number" min="0" max="4000" placeholder="2700"></label>
+      <label>Black Elo<input id="saveBlackElo" type="number" min="0" max="4000" placeholder="2700"></label>
+      <label>ECO<input id="saveEco" type="text" maxlength="4" placeholder="C54"></label>
+      <label>Result
+        <select id="saveResult">
+          <option value="*">*</option>
+          <option value="1-0">1-0</option>
+          <option value="1/2-1/2">1/2-1/2</option>
+          <option value="0-1">0-1</option>
+        </select>
+      </label>
+    </div>
+    <div class="grid-2">
+      <label>Tournament / Event<input id="saveEvent" type="text" placeholder="Repertoire / Tournament"></label>
+      <label>Site<input id="saveSite" type="text" placeholder="Location or Online"></label>
+    </div>
+    <div class="grid-3">
+      <label>Date (YYYY.MM.DD)<input id="saveDate" type="text" placeholder="2026.12.28"></label>
+      <label>Round<input id="saveRound" type="text" placeholder="?"></label>
+      <label>Annotator<input id="saveAnnotator" type="text" placeholder="awonder2"></label>
+    </div>
+
+    <p id="saveError" class="err-text" role="alert"></p>
+    <footer>
+      <button type="button" id="saveTodayBtn" style="margin-right:auto;border:1px solid var(--line)">Today</button>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Save Game</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Ctrl+F Advanced Filter & FEN/Board Position Search Dialog -->
+<dialog id="filterDialog" class="dialog-compact">
+  <form id="filterForm">
+    <div class="dlg-head">
+      <h2>Search &amp; Filter (Ctrl+F)</h2>
+      <div class="seg-tabs">
+        <button type="button" class="seg-tab active" data-ftab="fields">Game Data</button>
+        <button type="button" class="seg-tab" data-ftab="position">Position / FEN</button>
+      </div>
+    </div>
+
+    <div id="fTabFields">
+      <div class="grid-2">
+        <label>White<input id="fWhite" type="text" placeholder="e.g. Carlsen"></label>
+        <label>Black<input id="fBlack" type="text" placeholder="e.g. Caruana"></label>
+      </div>
+      <div class="grid-3">
+        <label>Event<input id="fEvent" type="text" placeholder="Tata Steel"></label>
+        <label>ECO<input id="fEco" type="text" maxlength="3" placeholder="B90"></label>
+        <label>Result
+          <select id="fResult">
+            <option value="any">Any</option>
+            <option value="1-0">1-0</option>
+            <option value="1/2-1/2">1/2-1/2</option>
+            <option value="0-1">0-1</option>
+          </select>
+        </label>
+      </div>
+      <div class="grid-4">
+        <label>Min Elo<input id="fMinElo" type="number" min="0" max="3800" step="50" value="2400"></label>
+        <label>Min Yr<input id="fMinYear" type="number" min="1400" max="2030" placeholder="2018"></label>
+        <label>Max Yr<input id="fMaxYear" type="number" min="1400" max="2030" placeholder="2026"></label>
+        <label>Sort By
+          <select id="fSort">
+            <option value="relevance">Recency + Elo</option>
+            <option value="elo">Highest Elo</option>
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div id="fTabPosition" hidden>
+      <label style="margin-top:4px">FEN
+        <input id="fFenInput" type="text" spellcheck="false" placeholder="Paste any FEN or edit on the board below">
+      </label>
+      <div class="setup-wrap">
+        <div id="fSetupBoard" class="setup-board"></div>
+        <div class="setup-controls">
+          <div class="setup-palette" id="fPalette"></div>
+          <div class="grid-2">
+            <label style="margin-top:0">Side to move
+              <select id="fTurn">
+                <option value="w">White</option>
+                <option value="b">Black</option>
+              </select>
+            </label>
+            <label style="margin-top:0">Castling
+              <div class="castle-row">
+                <label class="cbox"><input type="checkbox" id="fCastleK" checked>K</label>
+                <label class="cbox"><input type="checkbox" id="fCastleQ" checked>Q</label>
+                <label class="cbox"><input type="checkbox" id="fCastleBk" checked>k</label>
+                <label class="cbox"><input type="checkbox" id="fCastleBq" checked>q</label>
+              </div>
+            </label>
+          </div>
+          <div class="setup-btns">
+            <button type="button" id="fUseCurrentBtn">Current</button>
+            <button type="button" id="fStartPosBtn">Start Pos</button>
+            <button type="button" id="fClearBoardBtn">Clear</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <p id="filterError" class="err-text" role="alert"></p>
+    <footer style="margin-top:10px">
+      <button type="button" id="fResetBtn" style="margin-right:auto;border:1px solid var(--line)">Reset</button>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Search</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Engine CPUs & UCI Parameters Dialog -->
+<dialog id="engineParamsDialog" class="dialog-compact">
+  <form id="engineParamsForm">
+    <h2 id="engParamsTitle">Engine Parameters</h2>
+    <div id="sfParamsFields">
+      <div class="grid-2">
+        <label>Threads (CPUs)<input id="pSfThreads" type="number" min="1" max="128" value="8"></label>
+        <label>Hash (MB)<input id="pSfHash" type="number" min="16" max="32768" step="64" value="1024"></label>
+      </div>
+      <div class="grid-2">
+        <label>MultiPV Lines<input id="pSfMultiPv" type="number" min="1" max="10" value="3"></label>
+        <label>Move Overhead (ms)<input id="pSfOverhead" type="number" min="0" max="5000" value="10"></label>
+      </div>
+    </div>
+    <div id="lc0ParamsFields" hidden>
+      <div class="grid-2">
+        <label>Threads<input id="pLc0Threads" type="number" min="1" max="32" value="2"></label>
+        <label>MultiPV Lines<input id="pLc0MultiPv" type="number" min="1" max="10" value="3"></label>
+      </div>
+      <div class="grid-2">
+        <label>NNCacheSize<input id="pLc0Cache" type="number" min="10000" max="10000000" step="50000" value="200000"></label>
+        <label>MinibatchSize<input id="pLc0Batch" type="number" min="1" max="1024" value="256"></label>
+      </div>
+    </div>
+    <footer style="margin-top:12px">
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Apply</button>
+    </footer>
+  </form>
+</dialog>
 
 <!-- Import PGN / FEN Dialog -->
 <dialog id="importDialog">
@@ -243,19 +559,46 @@
   </form>
 </dialog>
 
-<!-- Bridge Connection Settings Dialog -->
+<!-- Cloud / Vast.ai SSH Connection Dialog -->
 <dialog id="connDialog">
   <form id="connForm">
-    <h2>Engine Bridge Connection</h2>
-    <label>Bridge URL <span>Leave blank to use current host (when served by chess-cloud-bridge)</span>
-      <input id="bridgeUrlInput" type="url" placeholder="http://127.0.0.1:8787">
-    </label>
-    <label>Bearer Token <span>Optional (only if BRIDGE_TOKEN is set)</span>
-      <input id="bridgeTokenInput" type="password" placeholder="Optional">
-    </label>
-    <p class="note">When running over Vast.ai SSH tunnel: <code>ssh -N -L 8787:127.0.0.1:8787 root@&lt;host&gt; -p &lt;port&gt;</code>, then open <code>http://127.0.0.1:8787</code>.</p>
+    <h2>Cloud Engine &amp; Vast.ai SSH</h2>
+    <div class="seg-tabs" style="margin-bottom:10px">
+      <button type="button" class="seg-tab active" data-conntab="ssh">Manual Vast.ai SSH</button>
+      <button type="button" class="seg-tab" data-conntab="api">Bridge &amp; Timer</button>
+    </div>
+
+    <div id="connTabSsh">
+      <label>Paste Vast.ai SSH Command or Host:Port <span>e.g. <code>ssh -p 12345 root@ssh4.vast.ai</code></span>
+        <input id="sshPasteInput" type="text" placeholder="ssh -p 12345 root@ssh4.vast.ai" autocomplete="off">
+      </label>
+      <label>SSH Tunnel Command (run in PowerShell to connect)
+        <div class="comment-row" style="margin-top:5px">
+          <input id="sshTunnelOut" type="text" readonly placeholder="Paste Vast.ai SSH string above…">
+          <button type="button" id="copySshTunnelBtn" style="border:1px solid var(--line);background:var(--lift)">Copy</button>
+        </div>
+      </label>
+      <p class="note">Once the tunnel is open in PowerShell, click <b>Connect</b> below (defaults to <code>http://127.0.0.1:8787</code>). Tip: with your Vast.ai API key in <code>.env</code>, <code>chess-cloud up</code> automates spinning up and gives you this command directly.</p>
+    </div>
+
+    <div id="connTabApi" hidden>
+      <label>Bridge URL <span>Leave blank for current host (<code>http://127.0.0.1:8787</code>)</span>
+        <input id="bridgeUrlInput" type="url" placeholder="http://127.0.0.1:8787">
+      </label>
+      <label>Bearer Token <span>Optional (only if BRIDGE_TOKEN is set)</span>
+        <input id="bridgeTokenInput" type="password" placeholder="Optional">
+      </label>
+      <div id="sessionStrip" class="session-strip" style="margin-top:12px">
+        <svg><use href="#clock"/></svg>
+        <span id="timerLabel">Auto-off: offline</span>
+        <button type="button" id="extendBtn">+60m</button>
+        <button type="button" id="timerToggleBtn">Manual</button>
+        <button type="button" id="shutdownBtn" class="danger-btn">Shutdown</button>
+      </div>
+    </div>
+
     <footer>
-      <button type="button" data-close>Cancel</button>
+      <button type="button" data-close>Close</button>
       <button type="submit" class="primary">Connect</button>
     </footer>
   </form>
@@ -268,16 +611,16 @@
     <label>ContemptMode
       <select id="cMode">
         <option value="disable">disable</option>
+        <option value="play">play</option>
         <option value="white_side_analysis">white_side_analysis</option>
         <option value="black_side_analysis">black_side_analysis</option>
-        <option value="play">play</option>
       </select>
     </label>
     <div class="grid-2">
-      <label>WDLCalibrationElo<input id="cElo" type="number" step="50" value="2700"></label>
-      <label>Contempt<input id="cVal" type="number" step="10" value="100"></label>
-      <label>WDLEvalObjectivity<input id="cObj" type="number" step="0.1" min="0" max="1" value="1.0"></label>
-      <label>DrawScore<input id="cDraw" type="number" step="0.1" min="-1" max="1" value="0.0"></label>
+      <label>WDLCalibrationElo<input id="cElo" type="number" value="3200" step="50"></label>
+      <label>Contempt (Elo)<input id="cVal" type="number" value="0" step="10"></label>
+      <label>WDLEvalObjectivity<input id="cObj" type="number" value="1.0" step="0.05" min="0" max="1"></label>
+      <label>DrawScore<input id="cDraw" type="number" value="0.0" step="0.05" min="-1" max="1"></label>
     </div>
     <footer>
       <button type="button" data-close>Cancel</button>
@@ -286,12 +629,34 @@
   </form>
 </dialog>
 
-<!-- Promotion Chooser Dialog -->
 <dialog id="promoteDialog">
-  <h2>Promote to</h2>
+  <h2>Promote Pawn</h2>
   <div id="promoteChoices"></div>
 </dialog>
 
-<div id="toast" role="status"></div>
+<div id="moveCtxMenu" class="ctx-menu" hidden role="menu">
+  <button type="button" data-ctx="promote" role="menuitem">↑ Promote Variation</button>
+  <button type="button" data-ctx="mainline" role="menuitem">⇑ Make Mainline</button>
+  <button type="button" data-ctx="comment" role="menuitem">✎ Add / Edit Comment</button>
+  <button type="button" data-ctx="clear-nag" role="menuitem">○ Clear Annotation</button>
+  <div class="ctx-sep"></div>
+  <button type="button" data-ctx="delete" class="ctx-danger" role="menuitem">✕ Delete Move / Line</button>
+</div>
+
+<div id="varPopup" class="var-popup" hidden role="dialog" aria-label="Choose variation">
+  <div class="var-popup-head">
+    <span>Variations</span>
+    <button type="button" id="varPopupClose" style="min-height:18px;padding:0 4px">✕</button>
+  </div>
+  <div id="varPopupList" class="var-popup-list"></div>
+  <div class="var-popup-foot">
+    <button type="button" id="varMoveUp">Move up</button>
+    <button type="button" id="varMoveDown">Move down</button>
+  </div>
+</div>
+
+<div id="genericCtxMenu" class="ctx-menu" hidden role="menu"></div>
+
+<div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

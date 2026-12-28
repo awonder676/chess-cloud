@@ -66,6 +66,12 @@ pub struct AnalyzeRequest {
     pub moves: Vec<String>,
     /// Number of principal variations to compute (default 3).
     pub multipv: Option<u32>,
+    /// Optional per-engine MultiPV override for Stockfish.
+    #[serde(default)]
+    pub stockfish_multipv: Option<u32>,
+    /// Optional per-engine MultiPV override for Lc0.
+    #[serde(default)]
+    pub lc0_multipv: Option<u32>,
     /// Optional depth limit (None = infinite until stopped).
     pub depth: Option<u32>,
     /// Optional time limit in milliseconds (None = infinite until stopped).

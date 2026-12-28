@@ -1,9 +1,11 @@
 mod engine;
+mod mywork;
 mod routes;
 mod watchdog;
 
 use anyhow::Result;
 use chess_cloud_core::{BridgeEvent, ContemptProfile, ContemptProfileId, EngineId};
+use chess_cloud_db::DbReader;
 use chrono::Utc;
 use engine::{EngineLaunchConfig, UciEngine};
 use routes::{router, AppState, CurrentPosition};
@@ -152,10 +154,45 @@ async fn main() -> Result<()> {
     let watchdog = SessionWatchdog::new(auto_shutdown_minutes, warning_lead_minutes, events.clone());
     watchdog.clone().spawn_monitor();
 
+    let db_dir = env::var("CHESS_CLOUD_DB_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let local_db = PathBuf::from("data/db");
+            local_db.join("meta.json").is_file().then_some(local_db)
+        });
+    let db = match db_dir {
+        Some(dir) => match DbReader::open(&dir) {
+            Ok(reader) => {
+                info!(path = %dir.display(), games = reader.total_games(), "Attached chess-cloud-db index");
+                Some(Arc::new(reader))
+            }
+            Err(err) => {
+                warn!(path = %dir.display(), error = %err, "Failed to open chess-cloud-db index");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mywork_dir = env::var("MYWORK_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/MyWork"));
+    if let Err(err) = mywork::ensure_root(&mywork_dir) {
+        warn!(path = %mywork_dir.display(), error = %err, "Failed to create MyWork directory");
+    } else {
+        info!(path = %mywork_dir.display(), "MyWork local PGN workspace ready");
+    }
+
     let state = AppState {
         started_at: Utc::now(),
         stockfish: stockfish.clone(),
         lc0: lc0.clone(),
+        db,
+        mywork_dir,
         current_position: Arc::new(Mutex::new(CurrentPosition::default())),
         lc0_contempt: Arc::new(Mutex::new(default_contempt)),
         watchdog: watchdog.clone(),

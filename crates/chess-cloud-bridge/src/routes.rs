@@ -1,15 +1,17 @@
 use crate::engine::UciEngine;
+use crate::mywork;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Query, State, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chess_cloud_core::{
     AnalyzeRequest, BridgeEvent, BridgeStatus, ContemptProfile, ContemptProfileId, EngineId,
     ExtendSessionRequest, SessionTimerRequest, ShutdownRequest, UpdateContemptRequest,
 };
+use chess_cloud_db::{CategoryFilter, CategoryFlags, DbReader};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -25,6 +27,8 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub stockfish: Arc<UciEngine>,
     pub lc0: Arc<UciEngine>,
+    pub db: Option<Arc<DbReader>>,
+    pub mywork_dir: PathBuf,
     pub current_position: Arc<Mutex<CurrentPosition>>,
     pub lc0_contempt: Arc<Mutex<ContemptProfile>>,
     pub watchdog: SessionWatchdog,
@@ -40,6 +44,8 @@ pub struct CurrentPosition {
     pub fen: Option<String>,
     pub moves: Vec<String>,
     pub multipv: u32,
+    pub stockfish_multipv: u32,
+    pub lc0_multipv: u32,
     pub depth: Option<u32>,
     pub movetime_ms: Option<u64>,
 }
@@ -95,10 +101,22 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/profiles", get(get_profiles))
         .route("/analyze", post(post_analyze))
         .route("/stop", post(post_stop))
+        .route("/engine/options", post(post_engine_options))
         .route("/lc0/contempt", post(post_lc0_contempt))
         .route("/session/extend", post(post_session_extend))
         .route("/session/timer", post(post_session_timer))
         .route("/shutdown", post(post_shutdown))
+        .route("/api/db/status", get(get_db_status))
+        .route("/api/db/lookup", get(get_db_lookup))
+        .route("/api/db/browse", get(get_db_browse))
+        .route("/api/db/game/{id}", get(get_db_game))
+        .route("/api/mywork/tree", get(get_mywork_tree))
+        .route("/api/mywork/folder", post(post_mywork_folder))
+        .route("/api/mywork/file", get(get_mywork_file).post(post_mywork_file))
+        .route("/api/mywork/append", post(post_mywork_append))
+        .route("/api/mywork/games", get(get_mywork_games))
+        .route("/api/mywork/item", delete(delete_mywork_item))
+        .route("/api/mywork/search", get(get_mywork_search))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -143,6 +161,8 @@ async fn post_analyze(
         .map_err(|s| (s, "unauthorized".to_string()))?;
 
     let multipv = req.multipv.unwrap_or(3).clamp(1, 10);
+    let sf_multipv = req.stockfish_multipv.unwrap_or(multipv).clamp(1, 10);
+    let lc0_multipv = req.lc0_multipv.unwrap_or(multipv).clamp(1, 10);
     let engines = req
         .engines
         .unwrap_or_else(|| vec![EngineId::Stockfish, EngineId::Lc0]);
@@ -152,6 +172,8 @@ async fn post_analyze(
         pos.fen = req.fen.clone();
         pos.moves = req.moves.clone();
         pos.multipv = multipv;
+        pos.stockfish_multipv = sf_multipv;
+        pos.lc0_multipv = lc0_multipv;
         pos.depth = req.depth;
         pos.movetime_ms = req.movetime_ms;
     }
@@ -162,7 +184,7 @@ async fn post_analyze(
             .start_analysis(
                 req.fen.as_deref(),
                 &req.moves,
-                multipv,
+                sf_multipv,
                 req.depth,
                 req.movetime_ms,
             )
@@ -178,7 +200,7 @@ async fn post_analyze(
             .start_analysis(
                 req.fen.as_deref(),
                 &req.moves,
-                multipv,
+                lc0_multipv,
                 req.depth,
                 req.movetime_ms,
             )
@@ -201,6 +223,55 @@ async fn post_stop(
 
     let _ = state.stockfish.stop().await;
     let _ = state.lc0.stop().await;
+    Ok(Json(state.status().await))
+}
+
+#[derive(Debug, Deserialize)]
+struct EngineOptionsRequest {
+    engine: EngineId,
+    #[serde(default)]
+    options: std::collections::HashMap<String, String>,
+    multipv: Option<u32>,
+}
+
+async fn post_engine_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EngineOptionsRequest>,
+) -> Result<Json<BridgeStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let eng = match req.engine {
+        EngineId::Stockfish => state.stockfish.clone(),
+        EngineId::Lc0 => state.lc0.clone(),
+    };
+    let was_running = eng.is_running().await;
+    let opts: Vec<(String, String)> = req.options.into_iter().collect();
+    eng.set_options(&opts, req.multipv)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(mpv) = req.multipv {
+        let mut pos = state.current_position.lock().await;
+        match req.engine {
+            EngineId::Stockfish => pos.stockfish_multipv = mpv.clamp(1, 10),
+            EngineId::Lc0 => pos.lc0_multipv = mpv.clamp(1, 10),
+        }
+    }
+
+    if was_running {
+        let pos = state.current_position.lock().await.clone();
+        let mpv = match req.engine {
+            EngineId::Stockfish => if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv },
+            EngineId::Lc0 => if pos.lc0_multipv == 0 { 3 } else { pos.lc0_multipv },
+        };
+        let _ = eng
+            .start_analysis(pos.fen.as_deref(), &pos.moves, mpv, pos.depth, pos.movetime_ms)
+            .await;
+    }
+
     Ok(Json(state.status().await))
 }
 
@@ -315,6 +386,295 @@ async fn post_shutdown(
         "status": "shutting_down",
         "destroy_vast_instance": destroy_vast
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DbLookupQuery {
+    fen: String,
+    include: Option<String>,
+    exclude: Option<String>,
+    min_elo: Option<u16>,
+    min_year: Option<u16>,
+    max_year: Option<u16>,
+    limit: Option<usize>,
+}
+
+async fn get_db_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<chess_cloud_db::DbMeta>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let Some(db) = state.db.as_ref() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(db.meta.clone()))
+}
+
+async fn get_db_lookup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DbLookupQuery>,
+) -> Result<Json<chess_cloud_db::LookupResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.db.clone() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let filter = CategoryFilter {
+        include: q
+            .include
+            .as_deref()
+            .map(CategoryFlags::parse_csv)
+            .unwrap_or(0),
+        // Always exclude FICS games from lookups.
+        exclude: q
+            .exclude
+            .as_deref()
+            .map(CategoryFlags::parse_csv)
+            .unwrap_or(0)
+            | CategoryFlags::FICS,
+        min_elo: q.min_elo.unwrap_or(0),
+        min_year: q.min_year.unwrap_or(0),
+        max_year: q.max_year.unwrap_or(0),
+    };
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    let fen = q.fen;
+    let resp = tokio::task::spawn_blocking(move || db.lookup(&fen, &filter, limit, 400_000))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct DbBrowseQuery {
+    player: Option<String>,
+    white: Option<String>,
+    black: Option<String>,
+    event: Option<String>,
+    eco: Option<String>,
+    result: Option<String>,
+    sort: Option<String>,
+    include: Option<String>,
+    exclude: Option<String>,
+    min_elo: Option<u16>,
+    min_year: Option<u16>,
+    max_year: Option<u16>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn get_db_browse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DbBrowseQuery>,
+) -> Result<Json<chess_cloud_db::BrowseResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.db.clone() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let filter = CategoryFilter {
+        include: q.include.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0),
+        exclude: q.exclude.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0)
+            | CategoryFlags::FICS,
+        min_elo: q.min_elo.unwrap_or(0),
+        min_year: q.min_year.unwrap_or(0),
+        max_year: q.max_year.unwrap_or(0),
+    };
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(80).clamp(1, 200);
+    let resp = tokio::task::spawn_blocking(move || {
+        db.browse_games(
+            &filter,
+            q.player.as_deref(),
+            q.white.as_deref(),
+            q.black.as_deref(),
+            q.event.as_deref(),
+            q.eco.as_deref(),
+            q.result.as_deref(),
+            q.sort.as_deref(),
+            offset,
+            limit,
+        )
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+async fn get_db_game(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u32>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.db.clone() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let pgn = tokio::task::spawn_blocking(move || db.game_pgn(id))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "id": id, "pgn": pgn })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkPathQuery {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkFolderReq {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkSaveReq {
+    path: String,
+    pgn: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkSearchQuery {
+    fen: String,
+}
+
+async fn get_mywork_tree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let nodes = tokio::task::spawn_blocking(move || mywork::list_tree(&root))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "root": state.mywork_dir.display().to_string(),
+        "nodes": nodes
+    })))
+}
+
+async fn post_mywork_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkFolderReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let created = tokio::task::spawn_blocking(move || mywork::create_folder(&root, &req.path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": created })))
+}
+
+async fn get_mywork_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkPathQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let path = q.path.clone();
+    let pgn = tokio::task::spawn_blocking(move || mywork::read_pgn(&root, &path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": q.path, "pgn": pgn })))
+}
+
+async fn post_mywork_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkSaveReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let saved = tokio::task::spawn_blocking(move || mywork::save_pgn(&root, &req.path, &req.pgn))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": saved })))
+}
+
+async fn post_mywork_append(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkSaveReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let saved = tokio::task::spawn_blocking(move || mywork::append_pgn(&root, &req.path, &req.pgn))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": saved })))
+}
+
+async fn get_mywork_games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkPathQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let path = q.path.clone();
+    let games = tokio::task::spawn_blocking(move || mywork::list_games_in_pgn(&root, &path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": q.path, "games": games })))
+}
+
+async fn delete_mywork_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkPathQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let path = q.path.clone();
+    tokio::task::spawn_blocking(move || mywork::delete_item(&root, &path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "deleted": q.path })))
+}
+
+async fn get_mywork_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkSearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let hits = tokio::task::spawn_blocking(move || mywork::search_position(&root, &q.fen))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "hits": hits })))
 }
 
 #[derive(Debug, Deserialize)]

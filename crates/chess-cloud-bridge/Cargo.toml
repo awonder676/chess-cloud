@@ -8,6 +8,8 @@ license.workspace = true
 anyhow.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 chess-cloud-core.workspace = true
+chess-cloud-db.workspace = true
+gigachess = "0.6.0"
 chrono.workspace = true
 futures-util = "0.3"
 reqwest.workspace = true

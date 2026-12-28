@@ -30,7 +30,7 @@ RUN make -j"$(nproc)" build ARCH=x86-64-avx2 \
 # ==============================================================================
 # Stage 2: Build latest Lc0 with native CUDA support
 # ==============================================================================
-FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS lc0-builder
+FROM nvidia/cuda:12.8.0-devel-ubuntu22.04 AS lc0-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LC0_REF=master
@@ -88,7 +88,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 # ==============================================================================
 # Stage 5: Minimal CUDA Runtime Image
 # ==============================================================================
-FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BRIDGE_BIND=0.0.0.0:8787 \
@@ -102,7 +102,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    libcublas-12-4 \
+    libcublas-12-8 \
     libgomp1 \
     openssh-server \
     zlib1g \

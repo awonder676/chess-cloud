@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/chess-cloud-core",
+    "crates/chess-cloud-db",
     "crates/chess-cloud-bridge",
     "crates/chess-cloud-cli",
 ]
@@ -10,7 +11,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/awonder676/chess-cloud"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -22,3 +22,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 chess-cloud-core = { path = "crates/chess-cloud-core" }
+chess-cloud-db = { path = "crates/chess-cloud-db" }
+
+[profile.dev.package.chess-cloud-db]
+opt-level = 2

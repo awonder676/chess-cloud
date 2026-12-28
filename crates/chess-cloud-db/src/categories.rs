@@ -1,0 +1,348 @@
+use crate::format::GameRecord;
+
+/// Compact 1-byte bitmask stored per game for instant include/exclude filtering.
+pub struct CategoryFlags;
+
+impl CategoryFlags {
+    pub const HUMAN: u8 = 1 << 0;
+    pub const ENGINE: u8 = 1 << 1;
+    pub const BLITZ: u8 = 1 << 2;
+    pub const RAPID: u8 = 1 << 3;
+    pub const ICCF: u8 = 1 << 4;
+    pub const ONLINE: u8 = 1 << 5;
+    pub const FICS: u8 = 1 << 6;
+
+    pub fn from_name(name: &str) -> u8 {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "human" => Self::HUMAN,
+            "engine" | "computer" | "comp" => Self::ENGINE,
+            "blitz" | "bullet" => Self::BLITZ,
+            "rapid" => Self::RAPID,
+            "iccf" | "corr" | "correspondence" => Self::ICCF,
+            "online" | "int" => Self::ONLINE,
+            "fics" | "freechess" => Self::FICS,
+            _ => 0,
+        }
+    }
+
+    pub fn parse_csv(csv: &str) -> u8 {
+        let mut mask = 0u8;
+        for part in csv.split(',') {
+            mask |= Self::from_name(part);
+        }
+        mask
+    }
+
+    pub fn primary_label(flags: u8) -> &'static str {
+        if (flags & Self::ENGINE) != 0 {
+            "Engine"
+        } else if (flags & Self::ICCF) != 0 {
+            "ICCF"
+        } else if (flags & Self::BLITZ) != 0 {
+            "Blitz"
+        } else if (flags & Self::RAPID) != 0 {
+            "Rapid"
+        } else if (flags & Self::ONLINE) != 0 {
+            "Online"
+        } else {
+            "Human"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CategoryFilter {
+    /// If non-zero, game must match at least one flag in `include`.
+    pub include: u8,
+    /// Game must match zero flags in `exclude`.
+    pub exclude: u8,
+    /// Minimum rating (checked against max(white_elo, black_elo)).
+    pub min_elo: u16,
+    /// Minimum year (0 = no lower bound).
+    pub min_year: u16,
+    /// Maximum year (0 = no upper bound).
+    pub max_year: u16,
+}
+
+impl CategoryFilter {
+    #[inline]
+    pub fn matches(&self, rec: &GameRecord) -> bool {
+        if (rec.flags & self.exclude) != 0 {
+            return false;
+        }
+        if self.include != 0 && (rec.flags & self.include) == 0 {
+            return false;
+        }
+        if self.min_elo > 0 {
+            let avg_elo = match (rec.white_elo, rec.black_elo) {
+                (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u16,
+                (w, 0) => w,
+                (0, b) => b,
+                _ => 0,
+            };
+            if avg_elo < self.min_elo {
+                return false;
+            }
+        }
+        if self.min_year > 0 && rec.year < self.min_year {
+            return false;
+        }
+        if self.max_year > 0 && rec.year > self.max_year {
+            return false;
+        }
+        true
+    }
+}
+
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    let limit = hb.len() - nb.len();
+    for i in 0..=limit {
+        let mut ok = true;
+        for j in 0..nb.len() {
+            if hb[i + j].to_ascii_lowercase() != nb[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_any_ci(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| contains_ci(haystack, n))
+}
+
+const ENGINE_PLAYER_MARKERS: &[&str] = &[
+    "computer",
+    "comp ",
+    "stockfish",
+    "lc0",
+    "leela",
+    "komodo",
+    "dragon ",
+    "torch ",
+    "houdini",
+    "rybka",
+    "fritz ",
+    "shredder",
+    "ethereal",
+    "berserk",
+    "rubichess",
+    "koivisto",
+    "seer ",
+    "caissa ",
+    "viridithas",
+    "obsidian ",
+    "clover ",
+    "alexandria ",
+    "revenge ",
+    "fat fritz",
+    "deep blue",
+    "alphazero",
+    "hiarcs",
+    "junior ",
+    "crafty",
+    "gull ",
+    "critter ",
+    "fire ",
+    "andscacs",
+    "booot",
+    "texel",
+    "rofchade",
+    "arasan",
+    "igel ",
+    "velvet ",
+    "stormphrax",
+    "integral ",
+    "plentychess",
+    " (comp)",
+    "(comp)",
+];
+
+const ENGINE_EVENT_MARKERS: &[&str] = &[
+    "tcec",
+    "ccrl",
+    "cegt",
+    "spcc",
+    "fgrl",
+    "wccc",
+    "icga",
+    "ccc ",
+    "ccc:",
+    "computer",
+    "computers",
+    "man-machine",
+    "engine",
+    "comp ",
+    "(comp)",
+];
+
+const ICCF_MARKERS: &[&str] = &[
+    "iccf",
+    "corr",
+    "iecg",
+    "lss ",
+    "email",
+    "e-mail",
+    "corresp",
+    "postal",
+];
+
+const BLITZ_MARKERS: &[&str] = &[
+    "blitz",
+    "bullet",
+    "lightning",
+    "titled tuesday",
+    "3+0",
+    "3-0",
+    "3+1",
+    "3+2",
+    "5+0",
+    "5+2",
+    "5+3",
+    "1+0",
+    "1+1",
+    "2+1",
+    "speed chess",
+    "hyperbullet",
+    "ultrabullet",
+    "titled arena",
+    "late titled",
+    "early titled",
+];
+
+const RAPID_MARKERS: &[&str] = &[
+    "rapid",
+    "15+10",
+    "15+5",
+    "10+0",
+    "10+5",
+    "10+2",
+    "25+10",
+    "airthings",
+    "meltwater",
+    "champions chess tour",
+    "cct ",
+];
+
+const ONLINE_MARKERS: &[&str] = &[
+    "chess.com",
+    "lichess",
+    " int",
+    "playchess",
+    "fics",
+    "tornelo",
+    "chess24",
+    "icc ",
+    "internet",
+];
+
+const FICS_MARKERS: &[&str] = &["fics", "freechess"];
+
+/// Classify a game into its 1-byte CategoryFlags bitmask from ChessBase/PGN headers.
+pub fn classify_game(
+    white: &str,
+    black: &str,
+    event: &str,
+    site: &str,
+    source: &str,
+) -> u8 {
+    let mut flags = 0u8;
+
+    let is_fics = contains_any_ci(event, FICS_MARKERS)
+        || contains_any_ci(site, FICS_MARKERS)
+        || contains_any_ci(source, FICS_MARKERS);
+    if is_fics {
+        flags |= CategoryFlags::FICS | CategoryFlags::ONLINE;
+    }
+
+    let is_engine = contains_any_ci(white, ENGINE_PLAYER_MARKERS)
+        || contains_any_ci(black, ENGINE_PLAYER_MARKERS)
+        || contains_any_ci(event, ENGINE_EVENT_MARKERS)
+        || contains_any_ci(site, ENGINE_EVENT_MARKERS)
+        || contains_any_ci(source, ENGINE_EVENT_MARKERS);
+
+    if is_engine {
+        flags |= CategoryFlags::ENGINE;
+    } else {
+        flags |= CategoryFlags::HUMAN;
+    }
+
+    if !is_engine
+        && (contains_any_ci(site, ICCF_MARKERS)
+            || contains_any_ci(source, ICCF_MARKERS)
+            || contains_any_ci(event, ICCF_MARKERS))
+    {
+        flags |= CategoryFlags::ICCF;
+    }
+
+    if contains_any_ci(event, BLITZ_MARKERS) || contains_any_ci(site, BLITZ_MARKERS) {
+        flags |= CategoryFlags::BLITZ;
+    } else if contains_any_ci(event, RAPID_MARKERS) || contains_any_ci(site, RAPID_MARKERS) {
+        flags |= CategoryFlags::RAPID;
+    }
+
+    if contains_any_ci(site, ONLINE_MARKERS) || contains_any_ci(event, ONLINE_MARKERS) {
+        flags |= CategoryFlags::ONLINE;
+    }
+
+    flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_iccf_blitz_engine_and_classical() {
+        let iccf = classify_game(
+            "Ordobàs Martínez, Vicenç",
+            "Salzmann, Stefan",
+            "6th MVM 0-2750 S 4 (BUL)",
+            "ICCF",
+            "Corr ICCF",
+        );
+        assert_ne!(iccf & CategoryFlags::ICCF, 0);
+        assert_ne!(iccf & CategoryFlags::HUMAN, 0);
+        assert_eq!(iccf & CategoryFlags::ENGINE, 0);
+
+        let blitz = classify_game(
+            "Roque Sola, Gisela",
+            "Zong, Davis Jr",
+            "Titled Tuesday intern op 09th Nov",
+            "Chess.com INT",
+            "ChessBase",
+        );
+        assert_ne!(blitz & CategoryFlags::BLITZ, 0);
+        assert_ne!(blitz & CategoryFlags::ONLINE, 0);
+        assert_ne!(blitz & CategoryFlags::HUMAN, 0);
+
+        let engine = classify_game(
+            "Stockfish 17",
+            "Lc0 0.31 BT4",
+            "TCEC Season 27 Superfinal",
+            "TCEC",
+            "",
+        );
+        assert_ne!(engine & CategoryFlags::ENGINE, 0);
+        assert_eq!(engine & CategoryFlags::HUMAN, 0);
+
+        let classical = classify_game(
+            "Kempinski, Robert",
+            "Fridman, Daniel",
+            "Bundesliga 1516",
+            "Germany",
+            "ChessBase",
+        );
+        assert_eq!(classical, CategoryFlags::HUMAN);
+    }
+}
