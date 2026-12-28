@@ -165,15 +165,23 @@ impl ContemptProfile {
             .collect()
     }
 
-    /// Generate the exact UCI `setoption` commands for Lc0.
+    /// Generate the exact UCI `setoption` commands for Lc0 (including Matthew Sadler's BT4 calibration).
     pub fn to_uci_commands(&self) -> Vec<String> {
-        vec![
+        let mut cmds = vec![
             format!("setoption name ContemptMode value {}", self.contempt_mode.as_uci_value()),
             format!("setoption name WDLCalibrationElo value {}", self.wdl_calibration_elo),
             format!("setoption name Contempt value {}", self.contempt),
             format!("setoption name WDLEvalObjectivity value {:.2}", self.wdl_eval_objectivity),
             format!("setoption name DrawScore value {:.2}", self.draw_score),
-        ]
+        ];
+        if self.contempt_mode != ContemptMode::Disable {
+            cmds.push("setoption name WDLDrawRateReference value 0.58".to_string());
+            cmds.push("setoption name WDLContemptAttenuation value 0.5".to_string());
+            cmds.push("setoption name ScoreType value WDL_mu".to_string());
+        } else {
+            cmds.push("setoption name ScoreType value centipawn".to_string());
+        }
+        cmds
     }
 }
 
@@ -185,7 +193,7 @@ mod tests {
     fn uci_commands_include_all_five_options() {
         let profile = ContemptProfile::preset(ContemptProfileId::WhitePrep);
         let cmds = profile.to_uci_commands();
-        assert_eq!(cmds.len(), 5);
+        assert!(cmds.len() >= 5);
         assert_eq!(cmds[0], "setoption name ContemptMode value white_side_analysis");
         assert_eq!(cmds[1], "setoption name WDLCalibrationElo value 2700");
         assert_eq!(cmds[2], "setoption name Contempt value 100");

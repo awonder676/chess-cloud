@@ -15,6 +15,8 @@ const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); 
 // --- Core State ---
 let cfg = Object.assign({
   bridgeUrl: '',
+  cloudUrl: 'http://127.0.0.1:8788',
+  engineSource: 'local', // 'local' | 'cloud'
   bridgeToken: '',
   fontSize: 14,
   multipv: 3,
@@ -31,6 +33,7 @@ let cfg = Object.assign({
   splitV: 46,
   splitHL: 62,
   splitHR: 56,
+  splitEng: 50,
   showDb: true,
   showNotation: true,
   showEngines: true,
@@ -38,6 +41,8 @@ let cfg = Object.assign({
 let boards = [];
 let activeBoardId = null;
 let boardSeq = 1;
+let frozenDbFen = null; // When set, DB lookups stay locked to this position
+let tempBoardBackup = null; // Snapshot of original board when previewing DB games in-place
 let activeEngParamsTarget = 'stockfish';
 let setupFenDirty = false;
 let activeMyWorkPath = null;
@@ -130,8 +135,15 @@ function localBaseUrl() {
   return 'http://127.0.0.1:8787';
 }
 
+function isCloudMode() {
+  return cfg.engineSource === 'cloud';
+}
+
 function bridgeBaseUrl() {
-  if (cfg.bridgeUrl && cfg.bridgeUrl.trim()) return cfg.bridgeUrl.trim().replace(/\/+$/, '');
+  if (isCloudMode()) {
+    const u = (cfg.cloudUrl || cfg.bridgeUrl || 'http://127.0.0.1:8788').trim().replace(/\/+$/, '');
+    return u || 'http://127.0.0.1:8788';
+  }
   return localBaseUrl();
 }
 
@@ -338,12 +350,12 @@ function closeBoardTab(id) {
   }
 }
 
-function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null) {
+function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetCursor = null) {
   const isCurrentBlank = study.line.length === 0 && !activeMyWorkPath && !activeGameHeaders.white && !activeGameHeaders.black;
   if (!isCurrentBlank) {
     createNewBoardTab(fallbackLabel || 'Game', true);
   }
-  importPgnText(pgnText, '');
+  importPgnText(pgnText, '', targetCursor);
   setActiveMyWorkFile(myworkPath);
   const cur = boards.find(b => b.id === activeBoardId);
   if (cur && !cur.customTitle) {
@@ -991,9 +1003,94 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') hideGenericC
   renderEngineArrows();
 }
 
+function syncTempRestoreUi() {
+  const inTemp = !!tempBoardBackup;
+  if ($('dbRestoreBtn')) $('dbRestoreBtn').hidden = !inTemp;
+  if ($('dbKeepTabBtn')) $('dbKeepTabBtn').hidden = !inTemp;
+}
+
+function findMatchingPly(pgnText, targetFen4) {
+  if (!targetFen4) return null;
+  const start = Study.extractFenHeader(pgnText) || Chess.START_FEN;
+  const sim = new Chess(start);
+  if (sim.fen().split(' ').slice(0, 4).join(' ') === targetFen4) return 0;
+  const main = Study.paths(pgnText || '')[0] || [];
+  for (let i = 0; i < main.length; i++) {
+    try {
+      sim.play(main[i]);
+      if (sim.fen().split(' ').slice(0, 4).join(' ') === targetFen4) return i + 1;
+    } catch { break; }
+  }
+  return null;
+}
+
+function previewDbGameInTemp(pgnText, label) {
+  // Target FEN to land on: frozen DB position if frozen, otherwise current board position
+  const targetFen = frozenDbFen || chess.fen();
+  const targetFen4 = targetFen.split(' ').slice(0, 4).join(' ');
+
+  // Save original board snapshot the first time we enter temp preview mode
+  if (!tempBoardBackup) {
+    snapshotActiveBoard();
+    const cur = boards.find(b => b.id === activeBoardId);
+    if (cur) {
+      tempBoardBackup = JSON.parse(JSON.stringify(cur));
+    }
+  }
+
+  const matchPly = findMatchingPly(pgnText, targetFen4);
+  importPgnText(pgnText, '', matchPly !== null ? matchPly : 0);
+  setActiveMyWorkFile(null);
+  const cur = boards.find(b => b.id === activeBoardId);
+  if (cur) {
+    cur.title = `👁 ${autoBoardTitle(activeGameHeaders, null, label || 'Preview')}`;
+  }
+  syncTempRestoreUi();
+  renderBoardsBar();
+}
+
+function restoreFromTempBoard() {
+  if (!tempBoardBackup) return;
+  const orig = tempBoardBackup;
+  tempBoardBackup = null;
+  const idx = boards.findIndex(b => b.id === activeBoardId);
+  if (idx >= 0) {
+    boards[idx] = orig;
+    activeBoardId = null;
+    switchToBoard(orig.id);
+  }
+  syncTempRestoreUi();
+  toast('Restored original board');
+}
+
+function keepTempAsPermanentTab() {
+  if (!tempBoardBackup) return;
+  snapshotActiveBoard();
+  const cur = boards.find(b => b.id === activeBoardId);
+  const orig = tempBoardBackup;
+  tempBoardBackup = null;
+  if (cur) {
+    // Restore original board into its own slot and keep preview as a new tab
+    const kept = JSON.parse(JSON.stringify(cur));
+    kept.id = `b-${Date.now()}-${boardSeq++}`;
+    kept.title = kept.title.replace(/^👁\s*/, '');
+    const idx = boards.findIndex(b => b.id === activeBoardId);
+    if (idx >= 0) boards[idx] = orig;
+    boards.push(kept);
+    activeBoardId = null;
+    switchToBoard(kept.id);
+  }
+  syncTempRestoreUi();
+  toast('Kept game in its own board tab');
+}
+
 // --- Opening Tree & Matching Games (Phase 3 ready) ---
-async function loadDatabase() {
-  const fen4 = chess.fen().split(' ').slice(0, 4).join(' ');
+async function loadDatabase(force = false) {
+  const queryFen = frozenDbFen || chess.fen();
+  if (frozenDbFen && !force && $('openingTree').children.length > 0) {
+    return;
+  }
+  const fen4 = queryFen.split(' ').slice(0, 4).join(' ');
   const include = Object.entries(dbFilters).filter(([, v]) => v === 'include').map(([k]) => k).join(',');
   const exclude = Object.entries(dbFilters).filter(([, v]) => v === 'exclude').map(([k]) => k).join(',');
   const minElo = $('filterElo').value || 0;
@@ -1001,7 +1098,7 @@ async function loadDatabase() {
 
   try {
     const res = await fetch(
-      `${localBaseUrl()}/api/db/lookup?fen=${encodeURIComponent(chess.fen())}&include=${include}&exclude=${exclude}&min_elo=${minElo}&min_year=${minYear}`,
+      `${localBaseUrl()}/api/db/lookup?fen=${encodeURIComponent(queryFen)}&include=${include}&exclude=${exclude}&min_elo=${minElo}&min_year=${minYear}`,
       { headers: authHeaders() }
     );
     if (res.ok) {
@@ -1103,23 +1200,35 @@ function renderDbResults(moves, games) {
         <td class="g-cat">${g.category || ''}</td>
       `;
       tr.onclick = async () => {
+        const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
         if (g.pgn) {
-          openGameInTab(g.pgn, null, `${shortSurname(g.white)} – ${shortSurname(g.black)}`);
+          previewDbGameInTemp(g.pgn, lbl);
           return;
         }
         try {
           const data = await bridgeFetch(`/api/db/game/${g.id}`);
           if (data.pgn) {
-            openGameInTab(data.pgn, null, `${shortSurname(g.white)} – ${shortSurname(g.black)}`);
-            toast(`Opened: ${g.white} – ${g.black}`);
+            previewDbGameInTemp(data.pgn, lbl);
+            toast(`Previewing: ${g.white} – ${g.black} (click ↩ Restore to go back)`);
           }
         } catch (err) {
           toast(`Failed to load game: ${err.message}`);
         }
       };
       tr.oncontextmenu = e => {
+        const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
         showContextMenu(e, [
-          { label: '♟ Open Game on Board', action: () => tr.click() },
+          { label: '👁 Preview in Temp Board (at this move)', action: () => tr.click() },
+          {
+            label: '♟ Open in New Board Tab',
+            action: async () => {
+              const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
+              if (pgn) {
+                const matchPly = findMatchingPly(pgn, (frozenDbFen || chess.fen()).split(' ').slice(0, 4).join(' '));
+                openGameInTab(pgn, null, lbl, matchPly !== null ? matchPly : 0);
+              }
+            },
+          },
           {
             label: '📋 Copy Full PGN',
             action: async () => {
@@ -1139,13 +1248,29 @@ function renderDbResults(moves, games) {
 function updateConnectionUi(isConnected, label = null) {
   connected = isConnected;
   $('connLed').className = 'led ' + (isConnected ? 'ok' : 'err');
-  $('connLabel').textContent = label || (isConnected ? 'Connected' : 'Disconnected');
+  const tag = isCloudMode() ? '☁ Cloud' : 'Local';
+  $('connLabel').textContent = label ? `${tag}: ${label}` : (isConnected ? `${tag}: Connected` : `${tag}: Disconnected`);
 }
 
 function renderSessionTimer() {
   const strip = $('sessionStrip');
   const label = $('timerLabel');
   const toggleBtn = $('timerToggleBtn');
+  const chip = $('cloudTimerChip');
+  if (chip) {
+    if (!connected || !isCloudMode()) {
+      chip.hidden = true;
+    } else if (!timerState.enabled) {
+      chip.hidden = false;
+      chip.classList.remove('warn');
+      chip.textContent = '☁ Manual';
+    } else {
+      const rem = Math.max(0, timerState.remaining_seconds ?? 0);
+      chip.hidden = false;
+      chip.classList.toggle('warn', timerState.warning_active || rem <= 300);
+      chip.textContent = `⏱ ${Math.floor(rem / 60)}m`;
+    }
+  }
   if (!connected) {
     strip.classList.remove('warning');
     label.textContent = 'Auto-off: offline';
@@ -1174,9 +1299,10 @@ function renderSessionTimer() {
 
 function applyBridgeStatus(st) {
   bridgeStatus = st;
-  $('sfName').textContent = st.stockfish?.name || 'Stockfish (CPU)';
+  const tag = isCloudMode() ? ' (Cloud)' : ' (Local)';
+  $('sfName').textContent = (st.stockfish?.name || 'Stockfish') + tag;
   $('sfLed').className = 'led ' + (st.stockfish?.available ? (st.stockfish.running ? 'running' : 'warn') : 'err');
-  $('lc0Name').textContent = st.lc0?.name || 'Lc0 BT4 (GPU)';
+  $('lc0Name').textContent = (st.lc0?.name || 'Lc0 BT4') + tag;
   $('lc0Led').className = 'led ' + (st.lc0?.available ? (st.lc0.running ? 'running' : 'warn') : 'err');
 
   if (st.lc0_contempt) highlightContempt(st.lc0_contempt.id);
@@ -1193,28 +1319,49 @@ function highlightContempt(profileId) {
   $('customContemptBtn').classList.toggle('active', profileId === 'custom');
 }
 
+const pendingEngineRender = { stockfish: false, lc0: false };
+function scheduleEngineRender(engineId) {
+  if (pendingEngineRender[engineId]) return;
+  pendingEngineRender[engineId] = true;
+  requestAnimationFrame(() => {
+    pendingEngineRender[engineId] = false;
+    renderEnginePane(engineId);
+  });
+}
+
 function connectBridge() {
   clearTimeout(wsReconnectTimer);
-  if (ws) { try { ws.close(); } catch {} ws = null; }
+  if (ws) {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    try { ws.close(); } catch {}
+    ws = null;
+  }
 
   const base = bridgeBaseUrl();
   const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   const url = cfg.bridgeToken ? `${wsBase}/ws?token=${encodeURIComponent(cfg.bridgeToken)}` : `${wsBase}/ws`;
 
   updateConnectionUi(false, 'Connecting…');
+  let sock;
   try {
-    ws = new WebSocket(url);
+    sock = new WebSocket(url);
+    ws = sock;
   } catch {
     updateConnectionUi(false, 'Disconnected');
     return;
   }
 
-  ws.onopen = () => {
+  sock.onopen = () => {
+    if (sock !== ws) return;
     updateConnectionUi(true, 'Connected');
     if (!analyzePaused) scheduleAnalyze();
   };
 
-  ws.onmessage = e => {
+  sock.onmessage = e => {
+    if (sock !== ws) return;
     let evt;
     try { evt = JSON.parse(e.data); } catch { return; }
     switch (evt.event) {
@@ -1222,8 +1369,10 @@ function connectBridge() {
         applyBridgeStatus(evt.status);
         break;
       case 'engine_info':
+        // Ignore currmove-only UCI info lines (no PV and no score) so they never wipe out Stockfish's real PV lines!
+        if ((!evt.info.pv || !evt.info.pv.length) && !evt.info.score) break;
         engineLines[evt.engine][evt.info.multipv || 1] = evt.info;
-        renderEnginePane(evt.engine);
+        scheduleEngineRender(evt.engine);
         break;
       case 'contempt_updated':
         highlightContempt(evt.profile.id);
@@ -1250,7 +1399,8 @@ function connectBridge() {
     }
   };
 
-  ws.onclose = () => {
+  sock.onclose = () => {
+    if (sock !== ws) return;
     updateConnectionUi(false, 'Reconnecting…');
     wsReconnectTimer = setTimeout(connectBridge, 3500);
   };
@@ -1331,16 +1481,20 @@ function buildRichPgnDocument(hdrs) {
   if (hdrs.blackElo) lines.push(`[BlackElo "${hdrs.blackElo}"]`);
   if (hdrs.eco) lines.push(`[ECO "${hdrs.eco}"]`);
   if (hdrs.annotator) lines.push(`[Annotator "${hdrs.annotator}"]`);
-  if (startFen && startFen !== Chess.START_FEN) {
+  const isCustomStart = startFen && startFen !== Chess.START_FEN;
+  if (isCustomStart) {
     lines.push('[SetUp "1"]');
     lines.push(`[FEN "${startFen}"]`);
   }
-  const body = study.pgn(startFen) || '';
+  const initialPly = isCustomStart
+    ? (Number(startFen.split(' ')[5]) - 1) * 2 + (startFen.split(' ')[1] === 'b' ? 1 : 0)
+    : 0;
+  const body = study.notation(initialPly, { pgn: true }) || '';
   return `${lines.join('\n')}\n\n${body}${body ? ' ' : ''}${hdrs.result || '*'}\n`;
 }
 
 // --- PGN Import / Export / Share ---
-function importPgnText(pgnText, fenText) {
+function importPgnText(pgnText, fenText, targetCursor = null) {
   activeGameHeaders = extractPgnHeaders(pgnText);
   const fen = (fenText || '').trim() || Study.extractFenHeader(pgnText) || Chess.START_FEN;
   const testChess = new Chess(fen); // validates FEN
@@ -1363,7 +1517,7 @@ function importPgnText(pgnText, fenText) {
   startFen = testChess.fen();
   study = nextStudy;
   study.select(mainPath);
-  cursor = mainPath.length;
+  cursor = targetCursor !== null ? Math.max(0, Math.min(targetCursor, mainPath.length)) : mainPath.length;
   selected = null;
   shapes = [];
   rebuildPosition();
@@ -1483,6 +1637,11 @@ function applySplits() {
     const k = b.dataset.paneToggle;
     const on = k === 'db' ? showDb : k === 'notation' ? showNot : showEng;
     b.classList.toggle('active', on);
+  }
+  if ($('sfPane') && $('lc0Pane') && !$('sfPane').hidden && !$('lc0Pane').hidden) {
+    const pct = cfg.splitEng || 50;
+    $('sfPane').style.flex = `0 0 ${pct}%`;
+    $('lc0Pane').style.flex = `1 1 ${100 - pct}%`;
   }
   fitBoardToPane();
 }
@@ -2126,6 +2285,7 @@ function wireSplitter(el, axis, cfgKey, containerEl, minPct, maxPct, defaultPct)
 wireSplitter($('splitV'), 'x', 'splitV', $('workspace'), 28, 72, 46);
 wireSplitter($('splitHL'), 'y', 'splitHL', $('colLeft'), 30, 80, 62);
 wireSplitter($('splitHR'), 'y', 'splitHR', $('colRight'), 25, 80, 56);
+wireSplitter($('splitEng'), 'x', 'splitEng', $('dualEnginesGrid'), 20, 80, 50);
 applySplits();
 
 // --- Notation Right-Click Context Menu ---
@@ -2592,6 +2752,36 @@ $('commentForm').onsubmit = e => {
   $('commentInput').blur();
 };
 
+// Local vs Cloud engine source 1-click toggle
+function syncEngineSourceUi() {
+  const cloud = isCloudMode();
+  if ($('engSrcLocal')) $('engSrcLocal').classList.toggle('active', !cloud);
+  if ($('engSrcCloud')) $('engSrcCloud').classList.toggle('active', cloud);
+}
+syncEngineSourceUi();
+
+if ($('engSrcLocal')) {
+  $('engSrcLocal').onclick = () => {
+    if (!isCloudMode()) return;
+    cfg.engineSource = 'local';
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineSourceUi();
+    connectBridge();
+    toast('Switched engines → Local PC (8787)');
+  };
+}
+if ($('engSrcCloud')) {
+  $('engSrcCloud').onclick = () => {
+    if (isCloudMode()) return;
+    cfg.engineSource = 'cloud';
+    if (!cfg.cloudUrl) cfg.cloudUrl = 'http://127.0.0.1:8788';
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineSourceUi();
+    connectBridge();
+    toast(`Switched engines → ☁ Cloud (${cfg.cloudUrl})`);
+  };
+}
+
 // Individual Engine Visibility & Start/Stop Switches
 function syncEngineTogglesUi() {
   const sfVis = cfg.sfVisible !== false;
@@ -2601,7 +2791,16 @@ function syncEngineTogglesUi() {
 
   $('sfPane').hidden = !sfVis;
   $('lc0Pane').hidden = !lc0Vis;
-  $('dualEnginesGrid').classList.toggle('single-engine', (sfVis ? 1 : 0) + (lc0Vis ? 1 : 0) <= 1);
+  if ($('splitEng')) $('splitEng').hidden = !(sfVis && lc0Vis);
+  if (sfVis && lc0Vis) {
+    const pct = cfg.splitEng || 50;
+    $('sfPane').style.flex = `0 0 ${pct}%`;
+    $('lc0Pane').style.flex = `1 1 ${100 - pct}%`;
+  } else if (sfVis) {
+    $('sfPane').style.flex = '1 1 100%';
+  } else if (lc0Vis) {
+    $('lc0Pane').style.flex = '1 1 100%';
+  }
   $('sfShowToggle').classList.toggle('active', sfVis);
   $('lc0ShowToggle').classList.toggle('active', lc0Vis);
   $('sfRunToggle').classList.toggle('on', sfOn);
@@ -2745,7 +2944,22 @@ for (const b of document.querySelectorAll('#contemptBar .cbtn[data-preset]')) {
   b.onclick = async () => {
     const preset = b.dataset.preset;
     highlightContempt(preset);
-    if (!connected) { toast('Connect to bridge to apply Contempt profile'); return; }
+    const chip = $('cloudTimerChip');
+  if (chip) {
+    if (!connected || !isCloudMode()) {
+      chip.hidden = true;
+    } else if (!timerState.enabled) {
+      chip.hidden = false;
+      chip.classList.remove('warn');
+      chip.textContent = '☁ Manual';
+    } else {
+      const rem = Math.max(0, timerState.remaining_seconds ?? 0);
+      chip.hidden = false;
+      chip.classList.toggle('warn', timerState.warning_active || rem <= 300);
+      chip.textContent = `⏱ ${Math.floor(rem / 60)}m`;
+    }
+  }
+  if (!connected) { toast('Connect to bridge to apply Contempt profile'); return; }
     try {
       await bridgeFetch('/lc0/contempt', { method: 'POST', body: JSON.stringify({ preset }) });
     } catch (err) {
@@ -2809,12 +3023,31 @@ $('warnManualBtn').onclick = async () => {
 $('shutdownBtn').onclick = requestShutdown;
 $('warnShutdownBtn').onclick = requestShutdown;
 
+// Freeze DB position + Temp board Restore / Keep as Tab
+$('dbFreezeBtn').onclick = () => {
+  if (frozenDbFen) {
+    frozenDbFen = null;
+    $('dbFreezeBtn').classList.remove('active');
+    $('dbFreezeBtn').textContent = '📌 Freeze';
+    loadDatabase(true);
+    toast('DB unfrozen (tracking board position)');
+  } else {
+    frozenDbFen = chess.fen();
+    $('dbFreezeBtn').classList.add('active');
+    $('dbFreezeBtn').textContent = '📌 Frozen';
+    loadDatabase(true);
+    toast('DB frozen at current position — browse games freely!');
+  }
+};
+$('dbRestoreBtn').onclick = restoreFromTempBoard;
+$('dbKeepTabBtn').onclick = keepTempAsPermanentTab;
+
 // Database filter chips (cycle include -> exclude -> include) + Elite ≥2400 toggle
 $('eliteToggle').onclick = () => {
   const on = !$('eliteToggle').classList.contains('active');
   $('eliteToggle').classList.toggle('active', on);
   $('filterElo').value = on ? '2400' : '0';
-  loadDatabase();
+  loadDatabase(true);
 };
 for (const chip of document.querySelectorAll('#dbFilters .chip[data-cat]')) {
   chip.onclick = () => {
@@ -2822,14 +3055,14 @@ for (const chip of document.querySelectorAll('#dbFilters .chip[data-cat]')) {
     dbFilters[cat] = dbFilters[cat] === 'include' ? 'exclude' : 'include';
     chip.classList.toggle('active', dbFilters[cat] === 'include');
     chip.classList.toggle('excluded', dbFilters[cat] === 'exclude');
-    loadDatabase();
+    loadDatabase(true);
   };
 }
 $('filterElo').onchange = () => {
   $('eliteToggle').classList.toggle('active', Number($('filterElo').value) >= 2400);
-  loadDatabase();
+  loadDatabase(true);
 };
-$('filterYear').onchange = loadDatabase;
+$('filterYear').onchange = () => loadDatabase(true);
 
 // Dialogs
 for (const btn of document.querySelectorAll('[data-close]')) {
@@ -2877,16 +3110,35 @@ $('copySshTunnelBtn').onclick = () => {
   if ($('sshTunnelOut').value) copyText($('sshTunnelOut').value, 'Copied SSH tunnel command');
 };
 
+if ($('cloudTimerChip')) {
+  $('cloudTimerChip').onclick = () => {
+    $('bridgeUrlInput').value = cfg.cloudUrl || cfg.bridgeUrl || 'http://127.0.0.1:8788';
+    $('bridgeTokenInput').value = cfg.bridgeToken || '';
+    for (const b of document.querySelectorAll('[data-conntab]')) b.classList.toggle('active', b.dataset.conntab === 'api');
+    $('connTabSsh').hidden = true;
+    $('connTabApi').hidden = false;
+    $('connDialog').showModal();
+  };
+}
+
 $('connBtn').onclick = () => {
-  $('bridgeUrlInput').value = cfg.bridgeUrl || '';
+  $('bridgeUrlInput').value = cfg.cloudUrl || cfg.bridgeUrl || 'http://127.0.0.1:8788';
   $('bridgeTokenInput').value = cfg.bridgeToken || '';
   $('connDialog').showModal();
 };
 $('connForm').onsubmit = e => {
   e.preventDefault();
-  cfg.bridgeUrl = $('bridgeUrlInput').value.trim();
+  const entered = $('bridgeUrlInput').value.trim();
+  cfg.bridgeUrl = entered;
+  if (entered) {
+    cfg.cloudUrl = entered;
+    cfg.engineSource = 'cloud';
+  } else {
+    cfg.engineSource = 'local';
+  }
   cfg.bridgeToken = $('bridgeTokenInput').value.trim();
   writeJSON(STORAGE_CFG, cfg);
+  syncEngineSourceUi();
   $('connDialog').close();
   connectBridge();
 };

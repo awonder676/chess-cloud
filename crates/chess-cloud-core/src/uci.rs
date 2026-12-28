@@ -128,7 +128,8 @@ impl EngineInfo {
             }
         }
 
-        if info.depth.is_none() && info.score.is_none() && info.pv.is_empty() {
+        // Drop currmove-only / empty info lines that have neither a score nor a PV.
+        if info.score.is_none() && info.pv.is_empty() {
             return None;
         }
         Some(info)

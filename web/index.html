@@ -124,6 +124,9 @@
           <button type="button" class="seg-tab" id="tabMyWork" data-dbtab="mywork">MyWork</button>
         </div>
         <div class="tools">
+          <button type="button" id="dbFreezeBtn" class="freeze-btn" title="Freeze DB list at current board position so you can step through games without changing the list">📌 Freeze</button>
+          <button type="button" id="dbRestoreBtn" class="restore-btn" hidden title="Restore your original board before previewing DB games">↩ Restore</button>
+          <button type="button" id="dbKeepTabBtn" class="keep-btn" hidden title="Keep this previewed game as its own permanent board tab">+ Tab</button>
           <span id="dbStatusBadge" class="db-badge">Loading…</span>
           <button type="button" class="pane-close" data-pane-hide="db" title="Hide Database pane">✕</button>
         </div>
@@ -225,12 +228,17 @@
       <div class="kib-toolbar">
         <div class="title-group">
           <span class="quad-title">Engines</span>
+          <div class="eng-vis-toggles" title="Switch between Local PC engines (8787) and Vast.ai Cloud engines (8788)">
+            <button type="button" id="engSrcLocal" class="ptog active">Local</button>
+            <button type="button" id="engSrcCloud" class="ptog">☁ Cloud</button>
+          </div>
           <div class="eng-vis-toggles">
             <button type="button" id="sfShowToggle" class="ptog active" title="Show or hide Stockfish pane">Stockfish</button>
             <button type="button" id="lc0ShowToggle" class="ptog active" title="Show or hide Lc0 pane">Lc0</button>
           </div>
         </div>
         <div class="tools">
+          <button type="button" id="cloudTimerChip" class="cloud-timer-chip" hidden title="Cloud auto-shutdown countdown — click to extend or manage">⏱ 60m</button>
           <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume active engines">
             <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
           </button>
@@ -252,11 +260,13 @@
               <span id="sfMultipvVal">3</span>
               <button id="sfLinesPlus" type="button">+</button>
             </div>
-            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish CPUs &amp; Parameters"><svg><use href="#gear"/></svg></button>
+            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish CPUs, Hash &amp; Parameters"><svg><use href="#gear"/></svg>CPUs</button>
           </div>
           <div id="sfWdl" class="wdl-bar" hidden></div>
           <div id="sfLines" class="kib-lines"></div>
         </div>
+
+        <div class="splitter splitter-v" id="splitEng" title="Drag to resize Stockfish / Lc0 · Double-click to reset"></div>
 
         <!-- Lc0 CUDA GPU Pane -->
         <div class="kib-pane" id="lc0Pane">
@@ -271,7 +281,7 @@
               <span id="lc0MultipvVal">3</span>
               <button id="lc0LinesPlus" type="button">+</button>
             </div>
-            <button type="button" id="lc0ParamsBtn" class="eng-cfg-btn" title="Lc0 Threads &amp; Parameters"><svg><use href="#gear"/></svg></button>
+            <button type="button" id="lc0ParamsBtn" class="eng-cfg-btn" title="Lc0 Threads, Cache &amp; Parameters"><svg><use href="#gear"/></svg>Opts</button>
           </div>
           <div class="contempt-bar" id="contemptBar" role="group" aria-label="Lc0 Contempt profiles">
             <button type="button" class="cbtn active" data-preset="objective">Objective</button>

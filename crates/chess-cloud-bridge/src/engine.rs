@@ -178,10 +178,9 @@ impl UciEngine {
         let Some(eng) = guard.as_mut() else {
             return Err(anyhow!("{} engine is not available", self.id));
         };
-        if eng.running {
-            eng.stdin.write_all(b"stop\n").await?;
-            eng.running = false;
-        }
+        // Always send `stop` before changing UCI options (no-op if idle; avoids race with async `bestmove`).
+        eng.stdin.write_all(b"stop\n").await?;
+        eng.running = false;
         for (name, value) in options {
             let line = format!("setoption name {name} value {value}\n");
             eng.stdin.write_all(line.as_bytes()).await?;
@@ -218,9 +217,8 @@ impl UciEngine {
             return Ok(());
         };
 
-        if eng.running {
-            eng.stdin.write_all(b"stop\n").await?;
-        }
+        // Always send `stop` before a new position/go so Stockfish never ignores `position` if `bestmove` cleared `running`.
+        eng.stdin.write_all(b"stop\n").await?;
 
         if eng.multipv != multipv {
             eng.multipv = multipv;
@@ -264,11 +262,9 @@ impl UciEngine {
     pub async fn stop(&self) -> Result<()> {
         let mut guard = self.inner.lock().await;
         if let Some(eng) = guard.as_mut() {
-            if eng.running {
-                eng.stdin.write_all(b"stop\n").await?;
-                eng.stdin.flush().await?;
-                eng.running = false;
-            }
+            eng.stdin.write_all(b"stop\n").await?;
+            eng.stdin.flush().await?;
+            eng.running = false;
         }
         Ok(())
     }
@@ -280,10 +276,8 @@ impl UciEngine {
             return Ok(());
         };
 
-        if eng.running {
-            eng.stdin.write_all(b"stop\n").await?;
-            eng.running = false;
-        }
+        eng.stdin.write_all(b"stop\n").await?;
+        eng.running = false;
         for cmd in profile.to_uci_commands() {
             eng.stdin.write_all(format!("{cmd}\n").as_bytes()).await?;
         }
