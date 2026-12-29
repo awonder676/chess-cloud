@@ -9,6 +9,7 @@ use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
 const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
+const VAST_API_V1: &str = "https://console.vast.ai/api/v1";
 pub const DEFAULT_CLOUD_IMAGE: &str = "ghcr.io/awonder676/chess-cloud-engine:latest";
 
 pub struct TunnelState {
@@ -171,6 +172,8 @@ pub struct OfferSearchParams {
     pub min_disk_bw: f64,
     #[serde(default = "default_true")]
     pub verified_only: bool,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -180,7 +183,8 @@ fn default_max_dph() -> f64 { 0.80 }
 fn default_min_down() -> f64 { 500.0 }
 fn default_min_disk_bw() -> f64 { 500.0 }
 fn default_true() -> bool { true }
-fn default_limit() -> usize { 60 }
+fn default_sort_by() -> String { "best".to_string() }
+fn default_limit() -> usize { 120 }
 
 #[derive(Debug, Serialize)]
 pub struct EnrichedOffer {
@@ -203,19 +207,56 @@ pub struct EnrichedOffer {
     pub disk_bw: f64,
     pub est_sf_min: u32,
     pub est_sf_max: u32,
+    pub pareto: bool,
+    pub score: f64,
+}
+
+fn closeness_score(geo: &str) -> f64 {
+    let g = geo.to_ascii_uppercase();
+    if g.ends_with(", US") || g.contains("UNITED STATES") {
+        1.0
+    } else if g.ends_with(", CA") || g.contains("CANADA") {
+        0.92
+    } else if g.ends_with(", MX") {
+        0.82
+    } else if g.ends_with(", GB") || g.ends_with(", UK") || g.ends_with(", IE") || g.ends_with(", IS") {
+        0.72
+    } else if g.ends_with(", NL") || g.ends_with(", DE") || g.ends_with(", FR") || g.ends_with(", BE") || g.ends_with(", NO") || g.ends_with(", SE") || g.ends_with(", CH") || g.ends_with(", ES") {
+        0.65
+    } else if g.ends_with(", PL") || g.ends_with(", SK") || g.ends_with(", CZ") || g.ends_with(", FI") || g.ends_with(", RO") || g.ends_with(", IT") || g.ends_with(", AT") {
+        0.55
+    } else {
+        0.35
+    }
+}
+
+fn boot_score(inet_down: f64, disk_bw: f64) -> f64 {
+    let d_norm = (inet_down.max(0.0) / 3000.0).min(1.0);
+    let k_norm = (disk_bw.max(0.0) / 4000.0).min(1.0);
+    0.55 * d_norm + 0.45 * k_norm
 }
 
 pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<Vec<EnrichedOffer>> {
     let client = Client::new();
+    let api_order = match params.sort_by.as_str() {
+        "speed" => json!([["cpu_cores_effective", "desc"]]),
+        "boot" => json!([["inet_down", "desc"]]),
+        _ => json!([["dph_total", "asc"]]),
+    };
+    let fetch_limit = if params.sort_by == "best" {
+        120
+    } else {
+        params.limit.clamp(10, 150)
+    };
     let mut query = json!({
-        "limit": params.limit.clamp(10, 150),
+        "limit": fetch_limit,
         "type": "on-demand",
         "rentable": { "eq": true },
         "rented": { "eq": false },
         "num_gpus": { "eq": 1 },
         "cpu_cores_effective": { "gte": params.min_cpus.max(1.0) },
         "dph_total": { "lte": params.max_dph.max(0.05) },
-        "order": [["dph_total", "asc"]]
+        "order": api_order
     });
     if params.verified_only {
         query["verified"] = json!({ "eq": true });
@@ -270,17 +311,98 @@ pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<
                 disk_bw: o.disk_bw.unwrap_or(0.0),
                 est_sf_min,
                 est_sf_max,
+                pareto: false,
+                score: 0.0,
             }
         })
         .collect();
-    out.sort_by(|a, b| a.dph_total.partial_cmp(&b.dph_total).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Compute 4D Pareto frontier (Speed, -Cost, Closeness, BootSpeed) & composite chess score
+    let metrics: Vec<(f64, f64, f64, f64)> = out
+        .iter()
+        .map(|o| {
+            let sf_mid = 0.5 * (o.est_sf_min as f64 + o.est_sf_max as f64);
+            let neg_cost = -o.dph_total;
+            let close = closeness_score(&o.geolocation);
+            let boot = boot_score(o.inet_down, o.disk_bw);
+            (sf_mid, neg_cost, close, boot)
+        })
+        .collect();
+
+    let max_sf = metrics.iter().map(|m| m.0).fold(1.0_f64, f64::max);
+    let max_val = out
+        .iter()
+        .zip(metrics.iter())
+        .map(|(o, m)| m.0 / o.dph_total.max(0.05))
+        .fold(1.0_f64, f64::max);
+
+    for i in 0..out.len() {
+        let a = metrics[i];
+        let mut dominated = false;
+        for (j, &b) in metrics.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let ge_all = b.0 >= a.0 && b.1 >= a.1 && b.2 >= a.2 && b.3 >= a.3;
+            let gt_any = b.0 > a.0 || b.1 > a.1 || b.2 > a.2 || b.3 > a.3;
+            if ge_all && gt_any {
+                dominated = true;
+                break;
+            }
+        }
+        out[i].pareto = !dominated;
+        let sf_norm = a.0 / max_sf;
+        let val_norm = (a.0 / out[i].dph_total.max(0.05)) / max_val;
+        let rel_bonus = if out[i].reliability >= 99.5 { 1.0 } else { 0.85 };
+        out[i].score =
+            (0.40 * val_norm + 0.25 * sf_norm + 0.20 * a.3 + 0.15 * a.2) * rel_bonus * 100.0;
+    }
+
+    match params.sort_by.as_str() {
+        "best" => {
+            out.sort_by(|a, b| {
+                b.pareto
+                    .cmp(&a.pareto)
+                    .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            out.truncate(10);
+        }
+        "speed" => {
+            out.sort_by(|a, b| b.est_sf_max.cmp(&a.est_sf_max).then_with(|| a.dph_total.partial_cmp(&b.dph_total).unwrap_or(std::cmp::Ordering::Equal)));
+        }
+        "value" => {
+            out.sort_by(|a, b| {
+                let va = (a.est_sf_min as f64 + a.est_sf_max as f64) / a.dph_total.max(0.05);
+                let vb = (b.est_sf_min as f64 + b.est_sf_max as f64) / b.dph_total.max(0.05);
+                vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        "boot" => {
+            out.sort_by(|a, b| {
+                boot_score(b.inet_down, b.disk_bw)
+                    .partial_cmp(&boot_score(a.inet_down, a.disk_bw))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        "closest" => {
+            out.sort_by(|a, b| {
+                closeness_score(&b.geolocation)
+                    .partial_cmp(&closeness_score(&a.geolocation))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.dph_total.partial_cmp(&b.dph_total).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        }
+        _ => {
+            out.sort_by(|a, b| a.dph_total.partial_cmp(&b.dph_total).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
     Ok(out)
 }
 
 pub async fn list_instances(api_key: &str) -> Result<Vec<VastInstance>> {
     let client = Client::new();
     let resp = client
-        .get(format!("{VAST_API_BASE}/instances/"))
+        .get(format!("{VAST_API_V1}/instances/"))
         .bearer_auth(api_key)
         .send()
         .await

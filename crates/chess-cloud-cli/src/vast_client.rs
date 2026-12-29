@@ -161,7 +161,7 @@ impl VastClient {
     pub async fn list_instances(&self) -> Result<Vec<VastInstance>> {
         let resp = self
             .http
-            .get(format!("{VAST_API_BASE}/instances/"))
+            .get("https://console.vast.ai/api/v1/instances/")
             .bearer_auth(&self.api_key)
             .send()
             .await

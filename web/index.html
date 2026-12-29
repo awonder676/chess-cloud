@@ -664,6 +664,16 @@
     <!-- Tab 1: ChessBase-style Cloud Engine Marketplace -->
     <div id="connTabMarket">
       <div class="cloud-filter-bar">
+        <label>Sort / Mode
+          <select id="vastSortBy" style="width:165px;padding:4px 6px;font-size:12px">
+            <option value="best" selected>★ Best (Pareto Top 10)</option>
+            <option value="cost">Cheapest ($/hr)</option>
+            <option value="value">Best Value (MN/s per $)</option>
+            <option value="speed">Fastest Stockfish (MN/s)</option>
+            <option value="boot">Fastest Boot (Down+Disk)</option>
+            <option value="closest">Closest (US/CA first)</option>
+          </select>
+        </label>
         <label>Min CPUs<input id="vastMinCpus" type="number" min="4" max="384" step="8" value="16"></label>
         <label>Max $/hr<input id="vastMaxDph" type="number" min="0.05" max="10" step="0.05" value="0.75"></label>
         <label>Min Down (Mbps)<input id="vastMinDown" type="number" min="0" max="10000" step="100" value="500"></label>

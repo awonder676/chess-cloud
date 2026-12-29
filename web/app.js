@@ -4473,6 +4473,7 @@ async function loadVastOffers() {
         min_down_mbps: Number($('vastMinDown')?.value) || 0,
         min_disk_bw: Number($('vastMinDisk')?.value) || 0,
         verified_only: Boolean($('vastVerified')?.checked),
+        sort_by: $('vastSortBy')?.value || 'best',
         limit: 60,
       }),
     });
@@ -4487,8 +4488,9 @@ async function loadVastOffers() {
       const downStr = o.inet_down >= 1000 ? `${(o.inet_down / 1000).toFixed(1)} Gbps` : `${Math.round(o.inet_down)} Mbps`;
       const diskStr = o.disk_bw >= 1000 ? `${(o.disk_bw / 1000).toFixed(1)} GB/s` : `${Math.round(o.disk_bw)} MB/s`;
       const threadsStr = o.cpu_cores ? `${Math.round(o.cpu_cores_effective)}/${o.cpu_cores}` : `${Math.round(o.cpu_cores_effective)}`;
+      const paretoBadge = o.pareto ? ' <span class="st-pill running" title="Pareto-optimal on Speed, Cost, Closeness &amp; Boot Speed">★ Pareto</span>' : '';
       tr.innerHTML = `
-        <td><b>${escHtml(o.cpu_name)}</b><span class="c-sub">${escHtml(o.gpu_name)} · ${Math.round(o.cpu_ram_gb)} GB RAM</span></td>
+        <td><b>${escHtml(o.cpu_name)}</b>${paretoBadge}<span class="c-sub">${escHtml(o.gpu_name)} · ${Math.round(o.cpu_ram_gb)} GB RAM</span></td>
         <td>${escHtml(o.geolocation)}</td>
         <td style="text-align:right;font-weight:650" title="≈ ${o.ducats_per_min.toFixed(3)} ChessBase Ducats/min">$${o.dph_total.toFixed(3)}</td>
         <td style="text-align:right;color:var(--win);font-weight:600">${o.est_sf_min}–${o.est_sf_max}</td>
@@ -4604,6 +4606,7 @@ $('vastSaveKeyBtn')?.addEventListener('click', async () => {
 });
 
 $('vastRefreshOffersBtn')?.addEventListener('click', loadVastOffers);
+$('vastSortBy')?.addEventListener('change', loadVastOffers);
 $('vastRefreshInstBtn')?.addEventListener('click', loadVastInstances);
 $('vastDisconnectTunnelBtn')?.addEventListener('click', async () => {
   await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
