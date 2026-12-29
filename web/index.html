@@ -35,8 +35,8 @@
     <div class="brand">
       <h1><img src="/logo.png" alt="" class="brand-logo">chess<span>-cloud</span></h1>
       <div class="view-switch" role="tablist" aria-label="Main views">
-        <button type="button" class="vtab active" id="viewBoardBtn" data-view="board">Board</button>
         <button type="button" class="vtab" id="viewDbBtn" data-view="databases">Databases</button>
+        <button type="button" class="vtab active" id="viewBoardBtn" data-view="board">Board</button>
       </div>
       <div class="pane-toggles" id="paneToggles" title="Toggle workspace panes">
         <button type="button" class="ptog active" data-pane-toggle="db">DB</button>
@@ -234,7 +234,8 @@
     <section class="quad q-notation panel" id="paneNotation" data-mobile-pane="notation" aria-label="Notation and eval graph">
       <div class="heading">
         <div class="title-group">
-          <span class="quad-title">Notation &amp; Variations</span>
+          <button type="button" id="notTitleBtn" class="not-title-btn" title="Click to edit game info or save">Notation</button>
+          <span id="notEcoTag" class="not-eco-tag" hidden></span>
           <span id="activeFileBadge" class="file-badge" hidden></span>
         </div>
         <div class="tools font-tools">
@@ -726,6 +727,10 @@
   <button type="button" data-ctx="mainline" role="menuitem">⇑ Make Mainline</button>
   <button type="button" data-ctx="comment" role="menuitem">✎ Add / Edit Comment</button>
   <button type="button" data-ctx="clear-nag" role="menuitem">○ Clear Annotation</button>
+  <button type="button" data-ctx="truncate" role="menuitem">] Truncate Here (Keep Ref)</button>
+  <div class="ctx-sep"></div>
+  <button type="button" data-ctx="copy-pgn" role="menuitem">📋 Copy PGN</button>
+  <button type="button" data-ctx="paste-pgn" role="menuitem">📥 Paste / Merge PGN</button>
   <div class="ctx-sep"></div>
   <button type="button" data-ctx="delete" class="ctx-danger" role="menuitem">✕ Delete Move / Line</button>
 </div>

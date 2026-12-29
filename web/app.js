@@ -852,10 +852,10 @@ function renderEngineArrows() {
     return;
   }
   if (sfTop && sfTop.length >= 4) {
-    parts.push(arrowSvg(sfTop.slice(0, 2), sfTop.slice(2, 4), '#75d9cf', 0.72));
+    parts.push(arrowSvg(sfTop.slice(0, 2), sfTop.slice(2, 4), '#75d9cf', 0.56));
   }
   if (lc0Top && lc0Top.length >= 4) {
-    parts.push(arrowSvg(lc0Top.slice(0, 2), lc0Top.slice(2, 4), '#ffb666', sfTop === lc0Top ? 0.45 : 0.72));
+    parts.push(arrowSvg(lc0Top.slice(0, 2), lc0Top.slice(2, 4), '#ffb666', sfTop === lc0Top ? 0.36 : 0.56));
   }
   $('arrows').innerHTML = parts.join('');
 }
@@ -944,9 +944,15 @@ $('board').addEventListener('pointerdown', e => {
       }
       return;
     }
-    rdrag = { from: cell.dataset.square, to: cell.dataset.square, color: shapeColor(e), id: e.pointerId };
+    rdrag = {
+      from: cell.dataset.square,
+      to: cell.dataset.square,
+      color: shapeColor(e),
+      id: e.pointerId,
+      mod: e.shiftKey || e.ctrlKey || e.altKey || e.metaKey,
+    };
     cell.setPointerCapture(e.pointerId);
-    renderShapes({ ...rdrag, preview: true });
+    if (rdrag.mod) renderShapes({ ...rdrag, preview: true });
     return;
   }
   if (e.button !== 0) return;
@@ -992,8 +998,14 @@ $('board').addEventListener('pointermove', e => {
 
 $('board').addEventListener('pointerup', e => {
   if (rdrag && rdrag.id === e.pointerId) {
-    toggleShape(rdrag.from, rdrag.to, rdrag.color);
+    const rd = rdrag;
     rdrag = null;
+    if (rd.from !== rd.to || rd.mod) {
+      toggleShape(rd.from, rd.to, rd.color);
+    } else {
+      renderShapes();
+      showBoardContextMenu(e, rd.from);
+    }
     return;
   }
   if (!drag || drag.id !== e.pointerId) return;
@@ -1082,7 +1094,13 @@ function renderNotation() {
           for (const alt of alts) {
             const vb = document.createElement('div');
             const isCollapsed = collapsedVars.has(alt);
-            vb.className = 'var-block' + (isCollapsed ? ' collapsed' : '');
+            const hasActiveInSubtree = (function checkActive(n) {
+              if (!n) return false;
+              if (activePathSet.has(n)) return true;
+              for (const ch of (n.children || [])) if (checkActive(ch)) return true;
+              return false;
+            })(alt);
+            vb.className = 'var-block' + (isCollapsed ? ' collapsed' : '') + (hasActiveInSubtree ? ' active-var' : '');
 
             const bar = document.createElement('button');
             bar.type = 'button';
@@ -1537,20 +1555,51 @@ function mergeNodeTree(dstParent, srcNode) {
   return child;
 }
 
+function findMatchingNodeInMainPath(mainPath, srcStartFen, targetFen4) {
+  if (!targetFen4 || !mainPath?.length) return null;
+  const sim = new Chess(srcStartFen || Chess.START_FEN);
+  for (let i = 0; i < mainPath.length; i++) {
+    try {
+      sim.play(mainPath[i].move);
+    } catch { break; }
+    if (sim.fen().split(' ').slice(0, 4).join(' ') === targetFen4) {
+      return mainPath[i];
+    }
+  }
+  return null;
+}
+
 function mergeGamesIntoCurrentStudy(entries) {
   if (!entries || !entries.length) return;
+  pushUndoState();
+  const curNode = cursor > 0 ? currentNode() : null;
+  const targetFen4 = curNode ? chess.fen().split(' ').slice(0, 4).join(' ') : null;
   let mergedCount = 0;
+  let transposedCount = 0;
   for (const entry of entries) {
     if (!entry.pgn) continue;
-    const { study: srcStudy, mainPath } = Study.parsePgn(entry.pgn, Chess, startFen);
+    const srcStart = Study.extractFenHeader(entry.pgn) || startFen;
+    const { study: srcStudy, mainPath } = Study.parsePgn(entry.pgn, Chess, srcStart);
     if (!mainPath.length) continue;
     const citation = formatGameCitation(entry.pgn, entry.meta, mainPath.length);
     const leaf = mainPath[mainPath.length - 1];
     if (citation && (!leaf.comment || !leaf.comment.includes(citation))) {
       leaf.comment = leaf.comment ? `${leaf.comment} ${citation}` : citation;
     }
-    for (const rootChild of srcStudy.root.children) {
-      mergeNodeTree(study.root, rootChild);
+    const matchNode = curNode ? findMatchingNodeInMainPath(mainPath, srcStart, targetFen4) : null;
+    if (matchNode && curNode) {
+      if (matchNode.children?.length) {
+        for (const ch of matchNode.children) {
+          mergeNodeTree(curNode, ch);
+        }
+      } else if (matchNode.comment && (!curNode.comment || !curNode.comment.includes(matchNode.comment))) {
+        curNode.comment = curNode.comment ? `${curNode.comment} ${matchNode.comment}` : matchNode.comment;
+      }
+      transposedCount++;
+    } else {
+      for (const rootChild of srcStudy.root.children) {
+        mergeNodeTree(study.root, rootChild);
+      }
     }
     mergedCount++;
   }
@@ -1559,11 +1608,14 @@ function mergeGamesIntoCurrentStudy(entries) {
     markBoardDirty(true);
     saveLocalStudy();
     renderAll();
-    toast(`Merged ${mergedCount} game${mergedCount === 1 ? '' : 's'} into notation`);
+    const where = transposedCount === mergedCount && curNode ? ' at current position' : '';
+    toast(`Merged ${mergedCount} game${mergedCount === 1 ? '' : 's'} into notation${where}`);
   }
 }
 
 const dbSelectedGames = new Map();
+let lastDbSelectedIdx = -1;
+let draggedDbGames = null;
 function updateDbMergeBtn() {
   const btn = $('dbMergeSelBtn');
   if (!btn) return;
@@ -1571,20 +1623,56 @@ function updateDbMergeBtn() {
   btn.hidden = n === 0;
   btn.textContent = `⊕ Merge (${n})`;
 }
+async function mergeDbGameObjects(items) {
+  if (!items || !items.length) return;
+  const entries = [];
+  for (const g of items) {
+    const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
+    if (pgn) entries.push({ pgn, meta: g });
+  }
+  mergeGamesIntoCurrentStudy(entries);
+}
 if ($('dbMergeSelBtn')) {
   $('dbMergeSelBtn').onclick = async () => {
     const items = [...dbSelectedGames.values()];
     if (!items.length) return;
-    const entries = [];
-    for (const g of items) {
-      const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
-      if (pgn) entries.push({ pgn, meta: g });
-    }
-    mergeGamesIntoCurrentStudy(entries);
+    await mergeDbGameObjects(items);
     dbSelectedGames.clear();
     updateDbMergeBtn();
     for (const cb of document.querySelectorAll('#matchingGames .row-check')) cb.checked = false;
+    for (const r of document.querySelectorAll('#matchingGames tbody tr.selected-row')) r.classList.remove('selected-row');
   };
+}
+
+// Drag-and-drop DB games directly onto the Notation pane to merge them!
+if ($('paneNotation')) {
+  $('paneNotation').addEventListener('dragover', e => {
+    if (!draggedDbGames?.length) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    $('paneNotation').classList.add('drop-target-active');
+  });
+  $('paneNotation').addEventListener('dragleave', e => {
+    if (!$('paneNotation').contains(e.relatedTarget)) {
+      $('paneNotation').classList.remove('drop-target-active');
+    }
+  });
+  $('paneNotation').addEventListener('drop', async e => {
+    $('paneNotation').classList.remove('drop-target-active');
+    if (!draggedDbGames?.length) return;
+    e.preventDefault();
+    const items = draggedDbGames;
+    draggedDbGames = null;
+    try {
+      await mergeDbGameObjects(items);
+      dbSelectedGames.clear();
+      updateDbMergeBtn();
+      for (const cb of document.querySelectorAll('#matchingGames .row-check')) cb.checked = false;
+      for (const r of document.querySelectorAll('#matchingGames tbody tr.selected-row')) r.classList.remove('selected-row');
+    } catch (err) {
+      toast(`Merge failed: ${err.message}`);
+    }
+  });
 }
 
 // --- Opening Tree & Matching Games (Phase 3 ready) ---
@@ -1692,9 +1780,12 @@ function renderDbResults(moves, games) {
     `;
     const tbody = table.querySelector('tbody');
     const capped = games.slice(0, 500);
-  for (const g of capped) {
+    lastDbSelectedIdx = -1;
+    for (let rowIdx = 0; rowIdx < capped.length; rowIdx++) {
+      const g = capped[rowIdx];
       const tr = document.createElement('tr');
-      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Click to preview · Right-click to merge`;
+      tr.draggable = true;
+      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Drag to Notation to merge · Ctrl/Shift+Click to multi-select`;
       const shortRes = g.result === '1/2-1/2' ? '½-½' : g.result;
       tr.innerHTML = `
         <td style="text-align:center;width:20px"><input type="checkbox" class="row-check" title="Select to merge into notation"></td>
@@ -1709,13 +1800,52 @@ function renderDbResults(moves, games) {
         <td class="g-cat">${escHtml(g.category || '')}</td>
       `;
       const cb = tr.querySelector('.row-check');
+      const setRowSelected = on => {
+        cb.checked = on;
+        tr.classList.toggle('selected-row', on);
+        if (on) dbSelectedGames.set(g.id, g);
+        else dbSelectedGames.delete(g.id);
+      };
+      if (dbSelectedGames.has(g.id)) setRowSelected(true);
       cb.onclick = e => e.stopPropagation();
       cb.onchange = () => {
-        if (cb.checked) dbSelectedGames.set(g.id, g);
-        else dbSelectedGames.delete(g.id);
+        setRowSelected(cb.checked);
+        lastDbSelectedIdx = rowIdx;
         updateDbMergeBtn();
       };
-      tr.onclick = async () => {
+      tr.ondragstart = e => {
+        const multi = dbSelectedGames.has(g.id) && dbSelectedGames.size > 1;
+        draggedDbGames = multi ? [...dbSelectedGames.values()] : [g];
+        e.dataTransfer.effectAllowed = 'copy';
+        e.dataTransfer.setData('text/plain', multi ? `${draggedDbGames.length} games` : `${g.white} - ${g.black}`);
+      };
+      tr.ondragend = () => {
+        $('paneNotation')?.classList.remove('drop-target-active');
+        setTimeout(() => { draggedDbGames = null; }, 50);
+      };
+      tr.onclick = async e => {
+        if (e.ctrlKey || e.metaKey) {
+          setRowSelected(!cb.checked);
+          lastDbSelectedIdx = rowIdx;
+          updateDbMergeBtn();
+          return;
+        }
+        if (e.shiftKey && lastDbSelectedIdx >= 0) {
+          const lo = Math.min(lastDbSelectedIdx, rowIdx);
+          const hi = Math.max(lastDbSelectedIdx, rowIdx);
+          const rows = tbody.querySelectorAll('tr');
+          for (let i = lo; i <= hi; i++) {
+            const gi = capped[i];
+            const ri = rows[i];
+            if (!gi || !ri) continue;
+            const cbi = ri.querySelector('.row-check');
+            if (cbi) cbi.checked = true;
+            ri.classList.add('selected-row');
+            dbSelectedGames.set(gi.id, gi);
+          }
+          updateDbMergeBtn();
+          return;
+        }
         const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
         if (g.pgn) {
           previewDbGameInTemp(g.pgn, lbl);
@@ -1733,13 +1863,27 @@ function renderDbResults(moves, games) {
       };
       tr.oncontextmenu = e => {
         const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
-        showContextMenu(e, [
+        const items = [];
+        if (dbSelectedGames.size > 1) {
+          items.push({
+            label: `⊕ Merge ${dbSelectedGames.size} Selected Games into Notation`,
+            action: async () => {
+              await mergeDbGameObjects([...dbSelectedGames.values()]);
+              dbSelectedGames.clear();
+              updateDbMergeBtn();
+              for (const c of document.querySelectorAll('#matchingGames .row-check')) c.checked = false;
+              for (const r of document.querySelectorAll('#matchingGames tbody tr.selected-row')) r.classList.remove('selected-row');
+            },
+          });
+        }
+        items.push(
           {
             label: '⊕ Merge into Current Notation',
-            action: async () => {
-              const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
-              if (pgn) mergeGamesIntoCurrentStudy([{ pgn, meta: g }]);
-            },
+            action: async () => { await mergeDbGameObjects([g]); },
+          },
+          {
+            label: cb.checked ? '☐ Deselect Game' : '☑ Select Game (for Multi-Merge)',
+            action: () => { setRowSelected(!cb.checked); lastDbSelectedIdx = rowIdx; updateDbMergeBtn(); },
           },
           { label: '👁 Preview in Temp Board (at this move)', action: () => tr.click() },
           {
@@ -1759,8 +1903,9 @@ function renderDbResults(moves, games) {
               const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
               if (pgn) copyText(pgn, 'Copied game PGN');
             },
-          },
-        ]);
+          }
+        );
+        showContextMenu(e, items);
       };
       tbody.append(tr);
     }
@@ -2048,31 +2193,49 @@ function importPgnText(pgnText, fenText, targetCursor = null) {
 
 function renderGameHeaderBanner() {
   const box = $('gameHeaderBanner');
-  if (!box) return;
+  const titleBtn = $('notTitleBtn');
+  const ecoTag = $('notEcoTag');
   const h = activeGameHeaders || {};
-  const hasPlayers = (h.white && h.white !== '?') || (h.black && h.black !== '?');
-  const hasMeta = h.event || h.site || h.date || h.eco;
-  if (!hasPlayers && !hasMeta) {
+  const hasWhite = h.white && h.white !== '?' && h.white !== 'Enter New Game';
+  const hasBlack = h.black && h.black !== '?';
+  const isRealGame = (hasWhite && hasBlack) || Boolean(h.whiteElo || h.blackElo || (h.event && h.event !== '?'));
+
+  if (titleBtn) {
+    if (hasWhite && hasBlack) titleBtn.textContent = `${h.white} – ${h.black}`;
+    else if (hasWhite) titleBtn.textContent = h.white;
+    else titleBtn.textContent = 'Notation';
+  }
+  if (ecoTag) {
+    if (h.eco) {
+      ecoTag.textContent = h.eco;
+      ecoTag.hidden = false;
+    } else {
+      ecoTag.hidden = true;
+    }
+  }
+
+  if (!box) return;
+  if (!isRealGame) {
     box.hidden = true;
     return;
   }
   box.hidden = false;
   const wName = h.white || '?';
   const bName = h.black || '?';
-  const wElo = h.whiteElo ? ` <span class="gh-elo">${h.whiteElo}</span>` : '';
-  const bElo = h.blackElo ? ` <span class="gh-elo">${h.blackElo}</span>` : '';
-  const res = h.result ? `<span class="gh-res">${h.result}</span>` : '';
-  $('ghPlayers').innerHTML = `${wName}${wElo} – ${bName}${bElo}${res}`;
+  const wElo = h.whiteElo ? ` <span class="gh-elo">${escHtml(h.whiteElo)}</span>` : '';
+  const bElo = h.blackElo ? ` <span class="gh-elo">${escHtml(h.blackElo)}</span>` : '';
+  const res = h.result && h.result !== '*' ? `<span class="gh-res">${escHtml(h.result)}</span>` : '';
+  $('ghPlayers').innerHTML = `${escHtml(wName)}${wElo} – ${escHtml(bName)}${bElo}${res}`;
 
   const parts = [];
-  if (h.event) parts.push(h.event);
-  if (h.site && h.site !== h.event) parts.push(h.site);
-  if (h.round && h.round !== '?') parts.push(`Rd ${h.round}`);
-  if (h.date && !h.date.startsWith('????')) parts.push(h.date);
-  const ecoSpan = h.eco ? `<span class="gh-eco">${h.eco}</span>` : '';
-  $('ghMeta').innerHTML = `${ecoSpan}${parts.join(' · ')}`;
+  if (h.event && h.event !== '?') parts.push(escHtml(h.event));
+  if (h.site && h.site !== '?' && h.site !== h.event) parts.push(escHtml(h.site));
+  if (h.round && h.round !== '?') parts.push(`Rd ${escHtml(h.round)}`);
+  if (h.date && !h.date.startsWith('????')) parts.push(escHtml(h.date));
+  $('ghMeta').innerHTML = parts.join(' · ');
 }
 if ($('gameHeaderBanner')) $('gameHeaderBanner').onclick = () => openSaveDialog();
+if ($('notTitleBtn')) $('notTitleBtn').onclick = () => openSaveDialog();
 
 function renderAll() {
   renderBoard();
@@ -2191,6 +2354,7 @@ for (const b of document.querySelectorAll('.pane-close[data-pane-hide]')) {
 // --- Top-Level View Switcher (Board vs ChessBase-style Databases Window) ---
 function switchMainView(view) {
   const isDb = view === 'databases';
+  try { sessionStorage.setItem('chessCloudActiveView', isDb ? 'databases' : 'board'); } catch {}
   $('workspace').hidden = isDb;
   $('databasesView').hidden = !isDb;
   $('paneToggles').hidden = isDb;
@@ -2203,7 +2367,8 @@ function switchMainView(view) {
   }
 }
 $('viewBoardBtn').onclick = () => switchMainView('board');
-$('viewDbBtn').onclick = () => switchMainView('databases');
+$('viewDbBtn').onclick = () => // Keep current view on Ctrl+Shift+R reload; default to Databases on fresh launch
+switchMainView(sessionStorage.getItem('chessCloudActiveView') || 'databases');
 $('dbmOpenBoardBtn').onclick = () => switchMainView('board');
 
 // --- Non-Intrusive Variation Chooser Popup (on ArrowRight at branch point) ---
@@ -2415,15 +2580,18 @@ if ($('dbmMergeSelBtn')) {
 
 let dbmCurrentMyWorkPath = null;
 let dbmCurrentMyWorkGames = [];
+let dbmFocusPane = 'dblist';
 
 function openDatabaseFullView() {
   $('databasesView')?.classList.add('db-opened');
   if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
+  dbmFocusPane = 'games';
 }
 
 function closeDatabaseFullView() {
   $('databasesView')?.classList.remove('db-opened');
   if ($('dbmBackBtn')) $('dbmBackBtn').hidden = true;
+  dbmFocusPane = 'dblist';
 }
 
 if ($('dbmBackBtn')) $('dbmBackBtn').onclick = closeDatabaseFullView;
@@ -2470,6 +2638,7 @@ function renderPreviewGamesRows(games, isMyWorkPath = null, showAll = false) {
       updateDbmMergeBtn();
     };
     tr.onclick = async () => {
+      dbmFocusPane = 'games';
       for (const r of tbody.querySelectorAll('tr')) r.classList.remove('active-row');
       tr.classList.add('active-row');
       $('dbmMiniInfo').textContent = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) [${g.result}] · ${g.event || ''} (${g.year || ''})`;
@@ -2667,10 +2836,12 @@ async function loadDatabasesWindow() {
       <td class="g-ev" style="max-width:260px">${escHtml(path)}</td>
     `;
     tr.onclick = () => {
+      dbmFocusPane = 'dblist';
       for (const r of listEl.querySelectorAll('tr')) r.classList.remove('active-row');
       tr.classList.add('active-row');
       onSelect();
     };
+    tr._onOpen = onOpen;
     tr.ondblclick = onOpen;
     listEl.append(tr);
     return tr;
@@ -3085,9 +3256,140 @@ if (moveCtxMenu) {
     } else if (act === 'clear-nag') {
       const node = currentNode();
       if (node) { node.nag = ''; saveLocalStudy(); renderNotation(); }
+    } else if (act === 'truncate') {
+      truncateAfterCurrentKeepRef();
+    } else if (act === 'copy-pgn') {
+      copyText(study.pgnDocument('chess-cloud Analysis', startFen), 'Copied PGN');
+    } else if (act === 'paste-pgn') {
+      navigator.clipboard?.readText().then(txt => { if (txt) handlePastedPgnText(txt); }).catch(() => toast('Press Ctrl+V to paste PGN'));
     }
   });
 }
+
+function truncateAfterCurrentKeepRef() {
+  pushUndoState();
+  if (study.deleteAfter(cursor)) {
+    rebuildPosition();
+    markBoardDirty(true);
+    saveLocalStudy();
+    renderAll();
+    scheduleAnalyze();
+    toast('Deleted moves after current position (kept game citation)');
+  }
+}
+
+// --- Universal Context Menus (never show default browser Refresh/Print/Inspect) ---
+const BOARD_THEME_MENU_ITEMS = [
+  ['wood', 'Classic Wood'],
+  ['green', 'Tournament Green'],
+  ['slate', 'Slate Blue'],
+  ['walnut', 'Dark Walnut'],
+  ['obsidian', 'Obsidian'],
+  ['marble', 'Marble'],
+];
+
+function showBoardContextMenu(e, sq = null) {
+  const curTheme = cfg.boardTheme || 'wood';
+  const items = [
+    { label: '⇅ Flip Board (F)', action: () => { flipped = !flipped; renderBoard(); } },
+    { label: compareState.active ? '✕ Exit Compare Mode' : '⇄ Twin-Board Compare', action: () => $('compareToggleBtn')?.click() },
+    { label: sandboxMode ? '↩ Exit Sandbox Mode' : '✎ Sandbox / What-If Mode', action: () => $('sandboxToggleBtn')?.click() },
+    { label: threatMode ? '⚡ Clear Threat Arrow (X)' : '⚡ Show Threat Arrow (X)', action: () => toggleThreatMode() },
+  ];
+  if (sq) {
+    items.push({ label: `◎ Highlight ${sq.toUpperCase()}`, action: () => toggleShape(sq, sq, 'green') });
+  }
+  if (shapes.length) {
+    items.push({ label: '✕ Clear Arrows & Circles', action: () => { shapes = []; const n = currentNode() || study.root; if (n) n.shapes = undefined; renderShapes(); saveLocalStudy(); } });
+  }
+  items.push('sep');
+  for (const [id, label] of BOARD_THEME_MENU_ITEMS) {
+    items.push({
+      label: `${curTheme === id ? '✓ ' : '   '}🎨 ${label}`,
+      action: () => {
+        cfg.boardTheme = id;
+        writeJSON(STORAGE_CFG, cfg);
+        applyBoardTheme(id);
+      },
+    });
+  }
+  items.push(
+    'sep',
+    { label: '📋 Copy FEN', action: () => copyText(chess.fen(), 'Copied FEN') },
+    { label: (cfg.uiTheme === 'light') ? '🌙 Switch to Dark Mode' : '☀ Switch to Light Mode', action: () => $('uiThemeToggle')?.click() }
+  );
+  showContextMenu(e, items);
+}
+
+document.addEventListener('contextmenu', e => {
+  if (e.defaultPrevented) return;
+  if (e.target.closest('input, textarea, select')) return;
+  hideMoveCtxMenu();
+
+  if (e.target.closest('#paneBoard')) {
+    showBoardContextMenu(e, null);
+    return;
+  }
+  if (e.target.closest('#paneDb')) {
+    const items = [];
+    if (dbSelectedGames.size > 0) {
+      items.push({ label: `⊕ Merge ${dbSelectedGames.size} Selected into Notation`, action: () => $('dbMergeSelBtn')?.click() });
+    }
+    items.push(
+      { label: frozenDbFen ? '📌 Unfreeze DB Position' : '📌 Freeze DB at Current Position', action: () => $('dbFreezeBtn')?.click() },
+      { label: '★ Toggle Elite ≥2400', action: () => $('eliteToggle')?.click() },
+      { label: '🔍 Advanced Filter (Ctrl+F)', action: () => $('dbmFilterModalBtn')?.click() },
+      'sep',
+      { label: '↻ Refresh Database', action: () => loadDatabase(true) }
+    );
+    showContextMenu(e, items);
+    return;
+  }
+  if (e.target.closest('#paneNotation')) {
+    showContextMenu(e, [
+      { label: '📋 Copy PGN', action: () => copyText(study.pgnDocument('chess-cloud Analysis', startFen), 'Copied PGN') },
+      { label: '📥 Paste / Merge PGN (Ctrl+V)', action: () => navigator.clipboard?.readText().then(t => t && handlePastedPgnText(t)).catch(() => toast('Press Ctrl+V to paste')) },
+      { label: '💾 Save Game to MyWork (Ctrl+S)', action: () => openSaveDialog() },
+      { label: '⬆ Import PGN / FEN', action: () => $('importBtn')?.click() },
+      'sep',
+      { label: 'A+ Bigger Notation Font', action: () => $('biggerBtn')?.click() },
+      { label: 'A− Smaller Notation Font', action: () => $('smallerBtn')?.click() },
+    ]);
+    return;
+  }
+  if (e.target.closest('#paneKib')) {
+    showContextMenu(e, [
+      { label: analyzePaused ? '▶ Resume Engines' : '⏸ Pause Engines', action: () => $('analyzeToggleBtn')?.click() },
+      { label: '⚙ Stockfish Parameters', action: () => $('sfParamsBtn')?.click() },
+      { label: threatMode ? '⚡ Clear Threat Arrow (X)' : '⚡ Show Threat Arrow (X)', action: () => toggleThreatMode() },
+      { label: isCloudMode() ? '💻 Switch to Local Engines' : '☁ Switch to Cloud Engines', action: () => (isCloudMode() ? $('engSrcLocal') : $('engSrcCloud'))?.click() },
+      'sep',
+      { label: 'A+ Bigger Engine Font', action: () => $('engFontBigger')?.click() },
+      { label: 'A− Smaller Engine Font', action: () => $('engFontSmaller')?.click() },
+    ]);
+    return;
+  }
+  if (e.target.closest('#databasesView')) {
+    showContextMenu(e, [
+      { label: '＋ New PGN Database', action: () => $('dbmNewDbBtn')?.click() },
+      { label: '📁 New Folder', action: () => $('dbmNewFolderBtn')?.click() },
+      { label: '🔍 Search & Filter (Ctrl+F)', action: () => $('dbmFilterModalBtn')?.click() },
+      { label: '↻ Refresh Databases', action: () => $('dbmRefreshBtn')?.click() },
+      'sep',
+      { label: '♟ Open Board View', action: () => $('dbmOpenBoardBtn')?.click() },
+    ]);
+    return;
+  }
+  // Global fallback (header, tab bar, margins)
+  showContextMenu(e, [
+    { label: '＋ New Board Tab', action: () => $('addBoardTabBtn')?.click() },
+    { label: '💾 Save Game (Ctrl+S)', action: () => openSaveDialog() },
+    { label: '📋 Copy PGN', action: () => copyText(study.pgnDocument('chess-cloud Analysis', startFen), 'Copied PGN') },
+    { label: '📋 Copy FEN', action: () => copyText(chess.fen(), 'Copied FEN') },
+    'sep',
+    { label: (cfg.uiTheme === 'light') ? '🌙 Switch to Dark Mode' : '☀ Switch to Light Mode', action: () => $('uiThemeToggle')?.click() },
+  ]);
+});
 document.addEventListener('click', e => {
   if (moveCtxMenu && !moveCtxMenu.hidden && !moveCtxMenu.contains(e.target)) hideMoveCtxMenu();
 });
@@ -3655,10 +3957,11 @@ if (isCloudMode()) stopBridgeAt(localBaseUrl());
 
 // Individual Engine Visibility & Start/Stop Switches
 function syncEngineTogglesUi() {
-  const sfVis = cfg.sfVisible !== false;
-  const lc0Vis = cfg.lc0Visible !== false;
   const sfOn = cfg.sfEnabled !== false;
   const lc0On = cfg.lc0Enabled !== false;
+  // Auto-expand the running engine to 100% width when the other engine is disabled
+  const sfVis = (cfg.sfVisible !== false) && (sfOn || !lc0On);
+  const lc0Vis = (cfg.lc0Visible !== false) && (lc0On || !sfOn);
 
   $('sfPane').hidden = !sfVis;
   $('lc0Pane').hidden = !lc0Vis;
@@ -3672,8 +3975,8 @@ function syncEngineTogglesUi() {
   } else if (lc0Vis) {
     $('lc0Pane').style.flex = '1 1 100%';
   }
-  $('sfShowToggle').classList.toggle('active', sfVis);
-  $('lc0ShowToggle').classList.toggle('active', lc0Vis);
+  $('sfShowToggle').classList.toggle('active', sfVis && sfOn);
+  $('lc0ShowToggle').classList.toggle('active', lc0Vis && lc0On);
   $('sfRunToggle').classList.toggle('on', sfOn);
   $('sfRunToggle').setAttribute('aria-checked', String(sfOn));
   $('lc0RunToggle').classList.toggle('on', lc0On);
@@ -3687,21 +3990,24 @@ function syncEngineTogglesUi() {
 syncEngineTogglesUi();
 
 $('sfShowToggle').onclick = () => {
-  cfg.sfVisible = cfg.sfVisible === false;
-  if (!cfg.sfVisible) cfg.sfEnabled = false;
+  const currentlyActive = (cfg.sfVisible !== false) && (cfg.sfEnabled !== false);
+  cfg.sfVisible = !currentlyActive;
+  cfg.sfEnabled = !currentlyActive;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
   scheduleAnalyze();
 };
 $('lc0ShowToggle').onclick = () => {
-  cfg.lc0Visible = cfg.lc0Visible === false;
-  if (!cfg.lc0Visible) cfg.lc0Enabled = false;
+  const currentlyActive = (cfg.lc0Visible !== false) && (cfg.lc0Enabled !== false);
+  cfg.lc0Visible = !currentlyActive;
+  cfg.lc0Enabled = !currentlyActive;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
   scheduleAnalyze();
 };
 $('sfRunToggle').onclick = () => {
   cfg.sfEnabled = cfg.sfEnabled === false;
+  if (cfg.sfEnabled) cfg.sfVisible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
   if (cfg.sfEnabled && analyzePaused) {
@@ -3713,6 +4019,7 @@ $('sfRunToggle').onclick = () => {
 };
 $('lc0RunToggle').onclick = () => {
   cfg.lc0Enabled = cfg.lc0Enabled === false;
+  if (cfg.lc0Enabled) cfg.lc0Visible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
   if (cfg.lc0Enabled && analyzePaused) {
@@ -4111,8 +4418,20 @@ document.addEventListener('keydown', e => {
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !e.target.matches('input, textarea, select')) {
-    e.preventDefault();
-    redoStudy();
+    if ($('databasesView').hidden && cursor > 0) {
+      e.preventDefault();
+      pushUndoState();
+      const kept = study.deleteLine(cursor);
+      if (kept) {
+        cursor = kept.length;
+        rebuildPosition();
+        markBoardDirty(true);
+        saveLocalStudy();
+        renderAll();
+        scheduleAnalyze();
+        toast('Deleted variation (Ctrl+Y)');
+      }
+    }
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
@@ -4135,12 +4454,40 @@ document.addEventListener('keydown', e => {
   }
   if (!$('databasesView').hidden) {
     if (e.target.matches('input, textarea, select')) return;
-    if (e.key === 'Escape' && sandboxMode) {
-    e.preventDefault();
-    exitSandboxMode();
-    return;
-  }
-  if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(miniCursor - 1); }
+    const isFullDb = $('databasesView').classList.contains('db-opened');
+    const moveTableSelection = (tbodyId, delta) => {
+      const tb = $(tbodyId);
+      if (!tb) return;
+      const rows = [...tb.querySelectorAll('tr')].filter(r => r.children.length > 1);
+      if (!rows.length) return;
+      const curIdx = rows.findIndex(r => r.classList.contains('active-row'));
+      const nextIdx = curIdx < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, curIdx + delta));
+      const target = rows[nextIdx];
+      if (target) {
+        target.click();
+        target.scrollIntoView({ block: 'nearest' });
+      }
+    };
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      moveTableSelection((isFullDb || dbmFocusPane === 'games') ? 'dbmPreviewGames' : 'dbmDbList', 1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveTableSelection((isFullDb || dbmFocusPane === 'games') ? 'dbmPreviewGames' : 'dbmDbList', -1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (isFullDb || dbmFocusPane === 'games') {
+        const activeGameRow = $('dbmPreviewGames')?.querySelector('tr.active-row');
+        if (activeGameRow) activeGameRow.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        else $('dbmLoadSelectedBtn')?.click();
+      } else {
+        const activeDbRow = $('dbmDbList')?.querySelector('tr.active-row');
+        if (activeDbRow && activeDbRow._onOpen) activeDbRow._onOpen();
+      }
+    } else if ((e.key === 'Escape' || e.key === 'Backspace') && isFullDb) {
+      e.preventDefault();
+      closeDatabaseFullView();
+    } else if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(miniCursor - 1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); stepMiniGame(miniCursor + 1); }
     else if (e.key === 'Home') { e.preventDefault(); stepMiniGame(0); }
     else if (e.key === 'End') { e.preventDefault(); stepMiniGame(miniGameMoves.length - 1); }
@@ -4192,15 +4539,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'End') { e.preventDefault(); go(study.line.length); }
   else if (e.key === ']') {
     e.preventDefault();
-    pushUndoState();
-    if (study.deleteAfter(cursor)) {
-      rebuildPosition();
-      markBoardDirty(true);
-      saveLocalStudy();
-      renderAll();
-      scheduleAnalyze();
-      toast('Deleted moves after current position (kept game citation)');
-    }
+    truncateAfterCurrentKeepRef();
   }
   else if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
@@ -4278,13 +4617,9 @@ if ($('pasteMergeBtn')) $('pasteMergeBtn').onclick = () => {
   } catch (err) { toast(`Merge failed: ${err.message}`); }
 };
 
-document.addEventListener('paste', e => {
-  if (!$('databasesView').hidden) return;
-  if (e.target && e.target.matches('input, textarea, select')) return;
-  const text = (e.clipboardData?.getData('text') || '').trim();
+function handlePastedPgnText(rawText) {
+  const text = (rawText || '').trim();
   if (!text) return;
-  e.preventDefault();
-
   if (looksLikeFen(text)) {
     try {
       importPgnText('', text);
@@ -4292,7 +4627,6 @@ document.addEventListener('paste', e => {
     } catch (err) { toast(`Invalid FEN: ${err.message}`); }
     return;
   }
-
   if (study.line.length > 0) {
     pendingPastePgn = text;
     $('pasteChoiceDialog').showModal();
@@ -4302,6 +4636,15 @@ document.addEventListener('paste', e => {
       toast('Pasted PGN onto board');
     } catch (err) { toast(`Could not parse clipboard PGN: ${err.message}`); }
   }
+}
+
+document.addEventListener('paste', e => {
+  if (!$('databasesView').hidden) return;
+  if (e.target && e.target.matches('input, textarea, select')) return;
+  const text = (e.clipboardData?.getData('text') || '').trim();
+  if (!text) return;
+  e.preventDefault();
+  handlePastedPgnText(text);
 });
 
 // --- Dark / ChessBase Light Theme Toggle ---
@@ -4975,4 +5318,5 @@ restoreLocalStudy();
 renderAll();
 loadDatabase();
 connectBridge();
-switchMainView('databases');
+// Keep current view on Ctrl+Shift+R reload; default to Databases on fresh launch
+switchMainView(sessionStorage.getItem('chessCloudActiveView') || 'databases');
