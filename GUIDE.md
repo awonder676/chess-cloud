@@ -83,7 +83,56 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
 
 ---
 
-## 3. Compiling from Source (Windows, macOS, Linux)
+## 3. Setting Up Cloud Engines (Vast.ai & Any Linux/RunPod Box)
+
+Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.10–\$0.35/hr** for ~40–60 MN/s Stockfish + GPU Lc0 together) using our public pre-baked Docker image (`ghcr.io/awonder676/chess-cloud-engine:latest`).
+
+### Part A: One-Time Vast.ai Setup (~5 minutes)
+
+1. **Create an account & add credit:** Sign up at [vast.ai](https://vast.ai) and add \$5–\$10 of credit (lasts dozens of hours).
+2. **Add an SSH Key (so Talon can tunnel securely with 1 click):**
+   - Open PowerShell (Windows) or Terminal (macOS/Linux) and run:
+     ```bash
+     ssh-keygen -t ed25519
+     ```
+     *(Just press **Enter** 3 times to accept the default path and no passphrase.)*
+   - Print your **public** key:
+     - **Windows PowerShell:** `Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub`
+     - **macOS / Linux:** `cat ~/.ssh/id_ed25519.pub`
+   - Copy the single line starting with `ssh-ed25519 ...` and paste it into **Vast.ai → Account → SSH Keys → Add SSH Key**. *(Always paste the `.pub` public key — never your private key!)*
+3. **Connect your Vast.ai API Key in Talon:**
+   - Copy your API key from **Vast.ai → Account → API Key**.
+   - In Talon, click **Cloud / SSH** (top-right) → **API Key / SSH** tab → paste your key → click **Save Key**.
+   - *(Stored locally in `data/.vast_api_key` on your machine only; never uploaded or committed.)*
+
+### Part B: Renting & Connecting in 1 Click
+
+1. Click **Cloud / SSH** → **Marketplace** tab → click **Search Offers**.
+2. **How to pick a fast, cheap box:**
+   - **Sort by:** `Best Value (Pareto)` or `Cheapest $/hr`.
+   - **Target price:** **\$0.10 – \$0.35 / hr**.
+   - **Download speed:** Pick **≥ 500 Mbps** so the engine Docker image downloads in ~1–2 minutes (slow internet hosts can take 4–5 minutes to boot).
+   - **CPU / GPU:** 32–128 CPU threads for Stockfish (~40–60 MN/s) + any RTX GPU (3060 / 3090 / 4090) for Lc0.
+3. Click **Rent** on a box → switch to the **My Instances** tab → click **↻ Refresh** until the status says **Running** (usually 1–2 minutes on first boot while Docker pulls the image).
+4. Click **Connect** — Talon opens the SSH tunnel silently in the background and switches your engine pane to **Cloud** automatically.
+
+### Billing Safety (No Surprise Overnight Bills)
+- **Auto-shutdown timer:** Cloud containers automatically destroy themselves after **60 minutes** of inactivity (you get a 5-minute warning banner and can click **+60m** anytime).
+- **Auto-destroy on exit:** When you close Talon, it automatically destroys instances you rented through Talon so billing stops immediately.
+- You can also click **Destroy** directly inside **Cloud / SSH → My Instances** whenever you're done.
+
+### Part C: Using RunPod, Hetzner, or Any Other Linux Box (Manual SSH)
+Talon isn't locked to Vast.ai — it works with **any** server that can run Docker + SSH:
+1. On your server (RunPod, Hetzner, AWS, home Linux PC), run our public engine container:
+   ```bash
+   docker run -d -p 127.0.0.1:8787:8787 ghcr.io/awonder676/chess-cloud-engine:latest
+   ```
+2. In Talon, open **Cloud / SSH → API Key / SSH** tab and paste your server's SSH string (e.g. `ssh -p 2222 root@your-server-ip`).
+3. Talon generates the exact local tunnel command (`ssh -N -L 8788:127.0.0.1:8787 ...`). Run it in a terminal, then click **Connect Manual URL** (`http://127.0.0.1:8788`).
+
+---
+
+## 4. Compiling from Source (Windows, macOS, Linux)
 
 ### Common Prerequisites (All Platforms)
 - **Rust toolchain (1.80+):** Install via [rustup.rs](https://rustup.rs/)
@@ -159,7 +208,7 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
 
 ---
 
-## 4. Packaging & Publishing a GitHub Release
+## 5. Packaging & Publishing a GitHub Release
 
 ### Minimum Portable Bundle Layout (per OS)
 
