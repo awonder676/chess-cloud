@@ -45,16 +45,32 @@
 
 Talon stores all personal databases as standard multi-game `.pgn` files inside `data/MyWork/` (supporting nested folders, full variation trees, comments, NAGs, and ChessBase/Lichess `[%cal]`/`[%csl]` arrows & colored squares).
 
-### ChessBase → Talon (Import your repertoire & databases)
+### ChessBase → Talon (Programmatic CLI — Fast, Read-Only, Supports `.cbh` & `.2cbh`)
+
+Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase `.cbh` and `.2cbh` databases **read-only** directly (never modifying your original files):
+
+1. **Huge Reference Databases (MegaBase, Baza, 10M+ games) → Direct Zobrist Index (recommended):**
+   Instead of converting a 15M-game MegaBase to a giant `.pgn`, index it directly into Talon's fast binary Zobrist DB (`data/db/`):
+   ```powershell
+   .\chess-cloud-cli.exe db build-cbh "C:\path\to\Mega2025.2cbh" --out data\db --threads 8
+   ```
+   *(You can also keep it updated weekly via TWIC: `.\chess-cloud-cli.exe db update-twic 1600 1610 --out data\db`)*
+
+2. **Convert a Single `.cbh` / `.2cbh` Database → Full Annotated `.pgn`:**
+   ```powershell
+   .\chess-cloud-cli.exe db cbh-to-pgn "C:\path\to\TotalRepertoire.2cbh" "data\MyWork\TotalRepertoire.pgn"
+   ```
+
+3. **Batch-Convert an Entire `MyWork` Folder of `.cbh`/`.2cbh` Files:**
+   ```powershell
+   .\scripts\convert-cbh-folder.ps1 -SourceDir "C:\Users\you\Documents\ChessBase\MyWork" -DestDir "data\MyWork"
+   ```
+
+### ChessBase → Talon (Manual Export via ChessBase GUI)
 
 1. In **ChessBase**, open the database (`.cbh` / `.cbv` / `.2cbh`) you want to transfer.
-2. Select all games (`Ctrl+A`), then right-click → **Output** → **Selection to Text File** → choose **PGN** (or **File → Save As → PGN**).
-   - Tip: Keep **Variations**, **Commentary**, and **Graphic Symbols** checked so all your prep, notes, and arrows transfer cleanly.
-3. Copy or drag the exported `.pgn` file(s) (or your entire `MyWork` folder of `.pgn` files) into:
-   ```text
-   <talon-folder>/data/MyWork/
-   ```
-4. Click **↻ Refresh** in Talon's `All Databases` screen. Talon immediately indexes your files for instant opening lookup, transposition radar, and `Ctrl+F` position search.
+2. Select all games (`Ctrl+A`), then right-click → **Output** → **Selection to Text File** → choose **PGN** (keep **Variations**, **Commentary**, and **Graphic Symbols** checked).
+3. Copy or drag the exported `.pgn` file(s) into `<talon-folder>/data/MyWork/` and click **↻ Refresh** in Talon.
 
 ### Talon → ChessBase (Export back to ChessBase)
 
