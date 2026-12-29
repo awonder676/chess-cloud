@@ -66,9 +66,9 @@ impl VastOffer {
         let (lo, hi) = if name.contains("9995") || name.contains("9985") || name.contains("9965") || name.contains("9950") {
             (0.90, 1.25) // Zen 5 AVX-512 / VNNI512
         } else if name.contains("7995") || name.contains("7985") || name.contains("7975") || name.contains("7965") || name.contains("7950") {
-            (0.85, 1.15) // Zen 4 Threadripper / Ryzen
+            (1.05, 1.35) // Zen 4 Threadripper / Ryzen (measured: 7950X 15t -> 20.1 MN/s on vnni512)
         } else if name.contains("9654") || name.contains("9754") || name.contains("9554") || name.contains("9354") || name.contains("epyc 9") {
-            (0.52, 0.78) // Zen 4 EPYC Genoa / Bergamo
+            (0.50, 0.65) // Zen 4 EPYC Genoa / Bergamo (measured: 9124 63t -> 35.0 MN/s, 9654 376t -> 170.0 MN/s)
         } else if name.contains("5995") || name.contains("5975") || name.contains("5965") || name.contains("7763") || name.contains("7713") || name.contains("7b13") || name.contains("7c13") || name.contains("7j13") || name.contains("7y83") {
             (0.38, 0.54) // Zen 3 Milan / Threadripper PRO 5000 (AVX2)
         } else if name.contains("3990") || name.contains("3970") || name.contains("7742") || name.contains("7662") || name.contains("7k62") || name.contains("7v12") || name.contains("7542") {

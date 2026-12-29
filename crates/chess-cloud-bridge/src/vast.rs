@@ -218,7 +218,7 @@ pub struct OfferSearchParams {
 fn default_min_cpus() -> f64 { 16.0 }
 fn default_max_dph() -> f64 { 0.80 }
 fn default_min_down() -> f64 { 500.0 }
-fn default_min_disk_bw() -> f64 { 500.0 }
+fn default_min_disk_bw() -> f64 { 1000.0 }
 fn default_true() -> bool { true }
 fn default_sort_by() -> String { "best".to_string() }
 fn default_limit() -> usize { 120 }
@@ -269,8 +269,9 @@ fn closeness_score(geo: &str) -> f64 {
 
 fn boot_score(inet_down: f64, disk_bw: f64) -> f64 {
     let d_norm = (inet_down.max(0.0) / 3000.0).min(1.0);
-    let k_norm = (disk_bw.max(0.0) / 4000.0).min(1.0);
-    0.55 * d_norm + 0.45 * k_norm
+    let k_norm = (disk_bw.max(0.0) / 4500.0).min(1.0);
+    let slow_disk_penalty = if disk_bw < 800.0 { 0.6 } else { 1.0 };
+    (0.45 * d_norm + 0.55 * k_norm) * slow_disk_penalty
 }
 
 pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<Vec<EnrichedOffer>> {
@@ -392,7 +393,7 @@ pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<
         let val_norm = (a.0 / out[i].dph_total.max(0.05)) / max_val;
         let rel_bonus = if out[i].reliability >= 99.5 { 1.0 } else { 0.85 };
         out[i].score =
-            (0.40 * val_norm + 0.25 * sf_norm + 0.20 * a.3 + 0.15 * a.2) * rel_bonus * 100.0;
+            (0.35 * val_norm + 0.25 * sf_norm + 0.25 * a.3 + 0.15 * a.2) * rel_bonus * 100.0;
     }
 
     match params.sort_by.as_str() {

@@ -85,7 +85,7 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
 
 ## 3. Setting Up Cloud Engines (Vast.ai & Any Linux/RunPod Box)
 
-Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.10–\$0.35/hr** for ~40–60 MN/s Stockfish + GPU Lc0 together) using our public pre-baked Docker image (`ghcr.io/awonder676/chess-cloud-engine:latest`).
+Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.20–\$0.40/hr** for ~20–35 MN/s, or **~\$1.90/hr** for a 384-thread **~170 MN/s** EPYC Genoa mega box) using our public pre-baked Docker image (`ghcr.io/awonder676/chess-cloud-engine:latest`).
 
 ### Part A: One-Time Vast.ai Setup (~5 minutes)
 
@@ -102,19 +102,19 @@ Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.1
    - Copy the single line starting with `ssh-ed25519 ...` and paste it into **Vast.ai → Account → SSH Keys → Add SSH Key**. *(Always paste the `.pub` public key — never your private key!)*
 3. **Connect your Vast.ai API Key in Talon:**
    - Copy your API key from **Vast.ai → Account → API Key**.
-   - In Talon, click **Cloud / SSH** (top-right) → **API Key / SSH** tab → paste your key → click **Save Key**.
+   - In Talon, click **Cloud / SSH** (top-right) → **API Key & Manual SSH** tab → paste your key → click **Save Key**.
    - *(Stored locally in `data/.vast_api_key` on your machine only; never uploaded or committed.)*
 
 ### Part B: Renting & Connecting in 1 Click
 
-1. Click **Cloud / SSH** → **Marketplace** tab → click **Search Offers**.
-2. **How to pick a fast, cheap box:**
-   - **Sort by:** `Best Value (Pareto)` or `Cheapest $/hr`.
-   - **Target price:** **\$0.10 – \$0.35 / hr**.
-   - **Download speed:** Pick **≥ 500 Mbps** so the engine Docker image downloads in ~1–2 minutes (slow internet hosts can take 4–5 minutes to boot).
-   - **CPU / GPU:** 32–128 CPU threads for Stockfish (~40–60 MN/s) + any RTX GPU (3060 / 3090 / 4090) for Lc0.
-3. Click **Rent** on a box → switch to the **My Instances** tab → click **↻ Refresh** until the status says **Running** (usually 1–2 minutes on first boot while Docker pulls the image).
-4. Click **Connect** — Talon opens the SSH tunnel silently in the background and switches your engine pane to **Cloud** automatically.
+1. Click **Cloud / SSH** → **Marketplace** tab → pick a preset (**⚡ Budget**, **★ Balanced (Pareto)**, **🚀 High Speed**, or **🔥 Mega Box**) or click **↻ Refresh**.
+2. **How to pick a fast, cheap box (real measured speeds):**
+   - **Budget (~\$0.20–\$0.40/hr):** 16t Ryzen 9 7950X or 64t EPYC — **~20–35 MN/s** Stockfish, ~50–60s cold boot.
+   - **High Speed (~\$1.30–\$1.50/hr):** 64–128t EPYC Genoa / Xeon — **~35–60 MN/s**, ~50–75s cold boot.
+   - **Mega Box (~\$1.90–\$3.00/hr):** 192–384t Dual EPYC 9654 Genoa — **~100–170 MN/s**, ~70s cold boot.
+   - **Fast-boot tip:** Keep **Min Down ≥ 500 Mbps** and **Min Disk ≥ 1000 MB/s** (NVMe) — slow disks (< 500 MB/s) can triple first-boot time.
+3. Click **▶ Launch** on a box → Talon switches to **My Instances**, waits for **Running** (~50–75s on NVMe hosts), and opens the background SSH tunnel automatically.
+4. Use the **Cloud Instance Control Bar** in the Engines pane anytime to **Disconnect**, **Stop (Save)** (pauses compute billing; warm restarts take ~20–35s), or **Destroy** (\$0/hr).
 
 ### Billing Safety (No Surprise Overnight Bills)
 - **Auto-shutdown timer:** Cloud containers automatically destroy themselves after **60 minutes** of inactivity (you get a 5-minute warning banner and can click **+60m** anytime).

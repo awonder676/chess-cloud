@@ -714,6 +714,13 @@
 
     <!-- Tab 1: ChessBase-style Cloud Engine Marketplace -->
     <div id="connTabMarket">
+      <div class="pill-row" style="margin-bottom:8px;gap:6px;flex-wrap:wrap;align-items:center">
+        <span style="font-size:11px;color:var(--muted);font-weight:600;margin-right:2px">Presets:</span>
+        <button type="button" class="style-pill vast-preset-btn" data-preset="budget" title="Low-cost fast-boot boxes (~$0.20–$0.50/hr, ~20–35 MN/s)">⚡ Budget (&le;$0.50)</button>
+        <button type="button" class="style-pill vast-preset-btn active" data-preset="balanced" title="Pareto-optimal balance of speed, cost, closeness &amp; boot speed (&le;$0.80/hr)">★ Balanced (Pareto)</button>
+        <button type="button" class="style-pill vast-preset-btn" data-preset="fast" title="64+ threads, high-speed NVMe (~$0.80–$1.60/hr, ~35–70 MN/s)">🚀 High Speed (&le;$1.60)</button>
+        <button type="button" class="style-pill vast-preset-btn" data-preset="mega" title="128–384 thread EPYC Genoa mega boxes (~$1.50–$3.00/hr, up to 170 MN/s)">🔥 Mega Box (100–170 MN/s)</button>
+      </div>
       <div class="cloud-filter-bar">
         <label>Sort / Mode
           <select id="vastSortBy" style="width:165px;padding:4px 6px;font-size:12px">
@@ -726,9 +733,9 @@
           </select>
         </label>
         <label>Min CPUs<input id="vastMinCpus" type="number" min="4" max="384" step="8" value="16"></label>
-        <label>Max $/hr<input id="vastMaxDph" type="number" min="0.05" max="10" step="0.05" value="0.75"></label>
+        <label>Max $/hr<input id="vastMaxDph" type="number" min="0.05" max="10" step="0.05" value="0.80"></label>
         <label>Min Down (Mbps)<input id="vastMinDown" type="number" min="0" max="10000" step="100" value="500"></label>
-        <label>Min Disk (MB/s)<input id="vastMinDisk" type="number" min="0" max="20000" step="250" value="500"></label>
+        <label>Min Disk (MB/s)<input id="vastMinDisk" type="number" min="0" max="20000" step="250" value="1000"></label>
         <label class="cbox" style="margin-top:14px"><input id="vastVerified" type="checkbox" checked>Verified</label>
         <button type="button" id="vastRefreshOffersBtn" class="primary-sm" style="margin-left:auto;margin-top:12px">↻ Refresh</button>
       </div>

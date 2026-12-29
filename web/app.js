@@ -6969,10 +6969,10 @@ function estimateVastBootSeconds(o) {
   } else if (/(asia|japan|korea|singapore|taiwan|india|australia)/.test(geo)) {
     regionFactor = 1.75;
   }
-  // ~2.6 GB compressed Docker image (~21,000 Mb) + disk unpack + ~16s container startup
-  const pullSecs = (21000 / down) * regionFactor;
-  const unpackSecs = 2800 / disk;
-  return Math.round(Math.max(22, pullSecs + unpackSecs + 16));
+  // Calibrated to real ghcr.io Vast.ai boots (Ohio 56s, Texas 50s, Taiwan 72s, NJ 361MB/s disk 169s)
+  const pullSecs = (18000 / down) * regionFactor;
+  const unpackSecs = 32000 / disk;
+  return Math.round(Math.max(35, pullSecs + unpackSecs + 38));
 }
 
 function formatBootEstHtml(secs) {
@@ -7042,7 +7042,7 @@ async function loadVastOffers() {
       method: 'POST',
       body: JSON.stringify({
         min_cpus: Number($('vastMinCpus')?.value) || 16,
-        max_dph: Number($('vastMaxDph')?.value) || 0.75,
+        max_dph: Number($('vastMaxDph')?.value) || 0.80,
         min_down_mbps: Number($('vastMinDown')?.value) || 0,
         min_disk_bw: Number($('vastMinDisk')?.value) || 0,
         verified_only: Boolean($('vastVerified')?.checked),
@@ -7074,7 +7074,7 @@ async function loadVastOffers() {
         <td style="text-align:right"><button type="button" class="primary-sm vast-rent-btn">▶ Launch</button></td>
       `;
       tr.querySelector('.vast-rent-btn').onclick = async () => {
-        if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\nSafety: Auto-destroys after 60 min or when you close chess-cloud.exe.`)) return;
+        if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\nSafety: Auto-destroys after 60 min or when you close Talon.`)) return;
         try {
           setVastBanner(`Renting offer #${o.id} ($${o.dph_total.toFixed(3)}/hr · ${o.cpu_name})…`);
           const res = await localApiFetch('/api/vast/rent', {
@@ -7185,6 +7185,26 @@ $('vastSaveKeyBtn')?.addEventListener('click', async () => {
 
 $('vastRefreshOffersBtn')?.addEventListener('click', loadVastOffers);
 $('vastSortBy')?.addEventListener('change', loadVastOffers);
+document.querySelectorAll('.vast-preset-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const presets = {
+      budget:   { sort: 'best',  cpus: 16,  dph: 0.50, down: 500, disk: 1000, verified: true },
+      balanced: { sort: 'best',  cpus: 16,  dph: 0.80, down: 500, disk: 1000, verified: true },
+      fast:     { sort: 'speed', cpus: 64,  dph: 1.60, down: 500, disk: 1000, verified: true },
+      mega:     { sort: 'speed', cpus: 128, dph: 3.00, down: 500, disk: 1000, verified: true },
+    };
+    const p = presets[btn.dataset.preset];
+    if (!p) return;
+    document.querySelectorAll('.vast-preset-btn').forEach(b => b.classList.toggle('active', b === btn));
+    if ($('vastSortBy')) $('vastSortBy').value = p.sort;
+    if ($('vastMinCpus')) $('vastMinCpus').value = p.cpus;
+    if ($('vastMaxDph')) $('vastMaxDph').value = p.dph.toFixed(2);
+    if ($('vastMinDown')) $('vastMinDown').value = p.down;
+    if ($('vastMinDisk')) $('vastMinDisk').value = p.disk;
+    if ($('vastVerified')) $('vastVerified').checked = p.verified;
+    loadVastOffers();
+  });
+});
 $('vastRefreshInstBtn')?.addEventListener('click', loadVastInstances);
 $('vastDisconnectTunnelBtn')?.addEventListener('click', async () => {
   stopVastHealthPoll();
