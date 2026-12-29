@@ -34,6 +34,7 @@ pub struct AppState {
     pub lc0: Arc<UciEngine>,
     pub db: Option<Arc<DbReader>>,
     pub mywork_dir: PathBuf,
+    pub mywork_index: Arc<mywork::MyWorkIndex>,
     pub current_position: Arc<Mutex<CurrentPosition>>,
     pub lc0_contempt: Arc<Mutex<ContemptProfile>>,
     pub watchdog: SessionWatchdog,
@@ -137,6 +138,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/file", get(get_mywork_file).post(post_mywork_file))
         .route("/api/mywork/append", post(post_mywork_append))
         .route("/api/mywork/replace-game", post(post_mywork_replace_game))
+        .route("/api/mywork/delete-games", post(post_mywork_delete_games))
         .route("/api/mywork/games", get(get_mywork_games))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
@@ -571,6 +573,7 @@ async fn post_shutdown(
 #[derive(Debug, Deserialize)]
 struct DbLookupQuery {
     fen: String,
+    anchor_fen: Option<String>,
     include: Option<String>,
     exclude: Option<String>,
     min_elo: Option<u16>,
@@ -620,7 +623,10 @@ async fn get_db_lookup(
     };
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let fen = q.fen;
-    let resp = tokio::task::spawn_blocking(move || db.lookup(&fen, &filter, limit, 400_000))
+    let anchor_fen = q.anchor_fen;
+    let resp = tokio::task::spawn_blocking(move || {
+        db.lookup_with_continuation(&fen, anchor_fen.as_deref(), &filter, limit, 400_000)
+    })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -727,6 +733,12 @@ struct MyWorkReplaceGameReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct MyWorkDeleteGamesReq {
+    path: String,
+    indices: Vec<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MyWorkSearchQuery {
     fen: String,
 }
@@ -795,7 +807,11 @@ async fn post_mywork_file(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "path": saved })))
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let root_bg = state.mywork_dir.clone();
+    let saved_bg = saved.clone();
+    tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
+    Ok(Json(serde_json::json!({ "path": saved, "index": 0 })))
 }
 
 async fn post_mywork_append(
@@ -812,6 +828,10 @@ async fn post_mywork_append(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let root_bg = state.mywork_dir.clone();
+    let saved_bg = saved.clone();
+    tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
     Ok(Json(serde_json::json!({ "path": saved, "index": index })))
 }
 
@@ -830,7 +850,37 @@ async fn post_mywork_replace_game(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let root_bg = state.mywork_dir.clone();
+    let saved_bg = saved.clone();
+    tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
     Ok(Json(serde_json::json!({ "path": saved, "index": index })))
+}
+
+async fn post_mywork_delete_games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkDeleteGamesReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let (saved, deleted, remaining) = tokio::task::spawn_blocking(move || {
+        mywork::delete_games_in_pgn(&root, &req.path, &req.indices)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let root_bg = state.mywork_dir.clone();
+    let saved_bg = saved.clone();
+    tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
+    Ok(Json(serde_json::json!({
+        "path": saved,
+        "deleted": deleted,
+        "remaining": remaining,
+    })))
 }
 
 async fn get_mywork_games(
@@ -860,10 +910,15 @@ async fn delete_mywork_item(
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let root = state.mywork_dir.clone();
     let path = q.path.clone();
-    tokio::task::spawn_blocking(move || mywork::delete_item(&root, &path))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let idx_ref = Arc::clone(&state.mywork_index);
+    tokio::task::spawn_blocking(move || {
+        mywork::delete_item(&root, &path)?;
+        idx_ref.remove_path(&path);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(serde_json::json!({ "deleted": q.path })))
 }
 
@@ -875,12 +930,17 @@ async fn get_mywork_search(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let root = state.mywork_dir.clone();
-    let hits = tokio::task::spawn_blocking(move || mywork::search_position(&root, &q.fen))
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let fen = q.fen.clone();
+    let (hits, ready, indexed_games) = tokio::task::spawn_blocking(move || idx_ref.lookup_fen(&fen))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "hits": hits })))
+    Ok(Json(serde_json::json!({
+        "hits": hits,
+        "ready": ready,
+        "indexed_games": indexed_games,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1025,6 +1085,7 @@ async fn get_vast_instances(
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     let mut t = state.vast_tunnel.lock().await;
     let running = t.is_running();
+    let last_error = t.last_error_string();
     Ok(Json(serde_json::json!({
         "instances": instances,
         "tunnel": {
@@ -1033,6 +1094,7 @@ async fn get_vast_instances(
             "ssh_port": t.ssh_port,
             "instance_id": t.instance_id,
             "local_port": t.local_port,
+            "last_error": last_error,
         }
     })))
 }
@@ -1214,11 +1276,13 @@ async fn get_vast_tunnel_status(
     state.check_auth(&headers, None)?;
     let mut t = state.vast_tunnel.lock().await;
     let running = t.is_running();
+    let last_error = t.last_error_string();
     Ok(Json(serde_json::json!({
         "running": running,
         "ssh_host": t.ssh_host,
         "ssh_port": t.ssh_port,
         "instance_id": t.instance_id,
         "local_port": t.local_port,
+        "last_error": last_error,
     })))
 }

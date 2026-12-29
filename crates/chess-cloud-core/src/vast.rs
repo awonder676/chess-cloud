@@ -54,31 +54,37 @@ impl VastOffer {
         dollars_per_hour_to_ducats_per_min(self.dph_total)
     }
 
-    /// Rough Stockfish NNUE MN/s range estimate based on CPU architecture & effective threads.
+    /// Stockfish dev NNUE MN/s range estimate calibrated to real Vast.ai & ChessBase Engine Cloud benchmarks.
     pub fn estimated_sf_mnps_range(&self) -> (u32, u32) {
         let threads = self.cpu_cores_effective.max(1.0);
         let name = self.cpu_name.as_deref().unwrap_or("").to_ascii_lowercase();
-        // Per-thread MN/s multipliers (low, high)
-        let (lo, hi) = if name.contains("9995") || name.contains("9985") || name.contains("9654") || name.contains("9754") || name.contains("9554") || name.contains("9354") || name.contains("epyc 9") {
-            (1.25, 1.85) // Zen 4/5 AVX-512 / VNNI512
-        } else if name.contains("7995") || name.contains("7985") || name.contains("7975") || name.contains("7965") || name.contains("7950") || name.contains("9950") {
-            (1.30, 1.90) // Zen 4/5 Threadripper/Ryzen
+        // Per-thread MN/s multipliers (low, high) calibrated to Stockfish dev (NNUE):
+        //  - EPYC 7B13/7763 Milan (AVX2): ~0.38-0.54 MN/s/t (128t -> 43-60 MN/s, 62t -> 24-33 MN/s)
+        //  - EPYC 9654/9754 Genoa/Bergamo (AVX-512): ~0.52-0.78 MN/s/t (168t -> 74-110 MN/s)
+        //  - EPYC 9965/9995 Zen 5 & Ryzen 9950X: ~0.90-1.25 MN/s/t
+        //  - Ryzen 7950X / TR 7000 Zen 4: ~0.85-1.15 MN/s/t
+        let (lo, hi) = if name.contains("9995") || name.contains("9985") || name.contains("9965") || name.contains("9950") {
+            (0.90, 1.25) // Zen 5 AVX-512 / VNNI512
+        } else if name.contains("7995") || name.contains("7985") || name.contains("7975") || name.contains("7965") || name.contains("7950") {
+            (0.85, 1.15) // Zen 4 Threadripper / Ryzen
+        } else if name.contains("9654") || name.contains("9754") || name.contains("9554") || name.contains("9354") || name.contains("epyc 9") {
+            (0.52, 0.78) // Zen 4 EPYC Genoa / Bergamo
         } else if name.contains("5995") || name.contains("5975") || name.contains("5965") || name.contains("7763") || name.contains("7713") || name.contains("7b13") || name.contains("7c13") || name.contains("7j13") || name.contains("7y83") {
-            (0.85, 1.25) // Zen 3 Milan / Threadripper PRO 5000
+            (0.38, 0.54) // Zen 3 Milan / Threadripper PRO 5000 (AVX2)
         } else if name.contains("3990") || name.contains("3970") || name.contains("7742") || name.contains("7662") || name.contains("7k62") || name.contains("7v12") || name.contains("7542") {
-            (0.65, 0.95) // Zen 2 Rome / Threadripper 3000
+            (0.30, 0.44) // Zen 2 Rome / Threadripper 3000
         } else if name.contains("7551") || name.contains("epyc 7") {
-            (0.45, 0.70) // Zen 1 Naples / older EPYC
+            (0.22, 0.34) // Zen 1 Naples / older EPYC
         } else if name.contains("v4") || name.contains("v3") || name.contains("e5-") || name.contains("e7-") {
-            (0.30, 0.50) // Broadwell/Haswell Xeon
+            (0.24, 0.36) // Broadwell/Haswell Xeon
         } else if name.contains("xeon") {
-            (0.60, 0.95) // Modern Xeon
+            (0.42, 0.62) // Modern Xeon (AVX-512)
         } else {
-            (0.60, 0.95)
+            (0.35, 0.55)
         };
-        // Slight sub-linear scaling above 64 threads
+        // Sub-linear NUMA/contention scaling above 64 threads
         let scale = if threads > 64.0 {
-            64.0 + (threads - 64.0) * 0.72
+            64.0 + (threads - 64.0) * 0.75
         } else {
             threads
         };

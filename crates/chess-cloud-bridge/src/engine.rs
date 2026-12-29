@@ -27,34 +27,63 @@ struct RunningEngine {
 /// Thread-safe handle to a single UCI engine process (Stockfish or Lc0).
 pub struct UciEngine {
     id: EngineId,
+    cfg: EngineLaunchConfig,
+    events: broadcast::Sender<BridgeEvent>,
     inner: Arc<Mutex<Option<RunningEngine>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl UciEngine {
-    pub async fn spawn(
+    /// Create a lazy engine handle that uses 0 MB RAM until the first `start_analysis` or `set_options` call.
+    pub fn new_lazy(
         cfg: EngineLaunchConfig,
         events: broadcast::Sender<BridgeEvent>,
     ) -> Self {
         let id = cfg.id;
-        let inner = Arc::new(Mutex::new(None));
-        let last_error = Arc::new(Mutex::new(None));
-
-        match Self::start_process(&cfg, events.clone(), inner.clone()).await {
-            Ok(engine) => {
-                info!(%id, name = %engine.name, "UCI engine initialized");
-                *inner.lock().await = Some(engine);
-            }
-            Err(err) => {
-                warn!(%id, binary = %cfg.binary, error = %err, "UCI engine unavailable");
-                *last_error.lock().await = Some(err.to_string());
-            }
-        }
-
+        let last_error = if cfg.binary.trim().is_empty() {
+            Some("not configured".to_string())
+        } else {
+            None
+        };
         Self {
             id,
-            inner,
-            last_error,
+            cfg,
+            events,
+            inner: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(last_error)),
+        }
+    }
+
+    pub async fn spawn(
+        cfg: EngineLaunchConfig,
+        events: broadcast::Sender<BridgeEvent>,
+    ) -> Self {
+        let eng = Self::new_lazy(cfg, events);
+        let _ = eng.ensure_started().await;
+        eng
+    }
+
+    async fn ensure_started(&self) -> Result<()> {
+        {
+            if self.inner.lock().await.is_some() {
+                return Ok(());
+            }
+        }
+        if self.cfg.binary.trim().is_empty() {
+            return Err(anyhow!("{} engine binary not configured", self.id));
+        }
+        match Self::start_process(&self.cfg, self.events.clone(), self.inner.clone()).await {
+            Ok(engine) => {
+                info!(id = %self.id, name = %engine.name, "UCI engine initialized");
+                *self.inner.lock().await = Some(engine);
+                *self.last_error.lock().await = None;
+                Ok(())
+            }
+            Err(err) => {
+                warn!(id = %self.id, binary = %self.cfg.binary, error = %err, "UCI engine unavailable");
+                *self.last_error.lock().await = Some(err.to_string());
+                Err(err)
+            }
         }
     }
 
@@ -162,18 +191,26 @@ impl UciEngine {
                 multipv: eng.multipv,
                 last_error: err,
             },
-            None => EngineState {
-                id: self.id,
-                name: self.id.to_string(),
-                available: false,
-                running: false,
-                multipv: 3,
-                last_error: err,
-            },
+            None => {
+                let configured = !self.cfg.binary.trim().is_empty();
+                EngineState {
+                    id: self.id,
+                    name: if configured {
+                        format!("{} (idle)", self.id)
+                    } else {
+                        self.id.to_string()
+                    },
+                    available: configured && err.is_none(),
+                    running: false,
+                    multipv: 3,
+                    last_error: err,
+                }
+            }
         }
     }
 
     pub async fn set_options(&self, options: &[(String, String)], multipv: Option<u32>) -> Result<()> {
+        self.ensure_started().await?;
         let mut guard = self.inner.lock().await;
         let Some(eng) = guard.as_mut() else {
             return Err(anyhow!("{} engine is not available", self.id));
@@ -212,6 +249,9 @@ impl UciEngine {
         depth: Option<u32>,
         movetime_ms: Option<u64>,
     ) -> Result<()> {
+        if self.ensure_started().await.is_err() {
+            return Ok(());
+        }
         let mut guard = self.inner.lock().await;
         let Some(eng) = guard.as_mut() else {
             return Ok(());

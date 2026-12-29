@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
-<title>chess-cloud · Dual Engine Analysis</title>
+<title>Talon · Dual Engine Analysis</title>
 <link rel="stylesheet" href="/styles.css">
 <script src="/chess.js" defer></script>
 <script src="/study.js" defer></script>
@@ -33,15 +33,12 @@
 <header>
   <div class="wrap top">
     <div class="brand">
-      <h1><img src="/logo.png" alt="" class="brand-logo">chess<span>-cloud</span></h1>
-      <div class="view-switch" role="tablist" aria-label="Main views">
-        <button type="button" class="vtab" id="viewDbBtn" data-view="databases">Databases</button>
-        <button type="button" class="vtab active" id="viewBoardBtn" data-view="board">Board</button>
-      </div>
+      <h1><img src="/logo.png" alt="" class="brand-logo">Talon</h1>
       <div class="pane-toggles" id="paneToggles" title="Toggle workspace panes">
         <button type="button" class="ptog active" data-pane-toggle="db">DB</button>
         <button type="button" class="ptog active" data-pane-toggle="notation">Notation</button>
         <button type="button" class="ptog active" data-pane-toggle="engines">Engines</button>
+        <button type="button" class="ptog" id="layoutPresetBtn" title="Switch layout preset (Classic ↔ Studio) · Tip: drag any pane header onto another pane to snap/swap">⊞ Layout</button>
       </div>
     </div>
 
@@ -206,8 +203,9 @@
           <label class="filter-input">Yr≥<input id="filterYear" type="number" min="1400" max="2030" step="1" value="0"></label>
         </div>
 
-        <div class="db-body">
+        <div class="db-body" id="dbBody">
           <div id="openingTree" class="db-tree"></div>
+          <div class="splitter splitter-v" id="splitDb" title="Drag to resize · Double-click to reset"></div>
           <div id="matchingGames" class="db-games"></div>
         </div>
       </div>
@@ -237,6 +235,10 @@
           <button type="button" id="notTitleBtn" class="not-title-btn" title="Click to edit game info or save">Notation</button>
           <span id="notEcoTag" class="not-eco-tag" hidden></span>
           <span id="activeFileBadge" class="file-badge" hidden></span>
+          <div class="transp-wrap" id="transpWrap" hidden>
+            <button type="button" id="transpBadge" class="transp-badge" title="This position also appears in other MyWork files/games"></button>
+            <div id="transpMenu" class="transp-menu" hidden></div>
+          </div>
         </div>
         <div class="tools font-tools">
           <button id="smallerBtn" title="Smaller notation">A−</button>
@@ -247,6 +249,17 @@
           <button id="makeMainBtn" disabled title="Make main line">⇑ Main</button>
           <button id="deleteLineBtn" disabled title="Delete variation or truncate">✕ Del</button>
           <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
+          <div class="not-settings-wrap" id="notSettingsWrap">
+            <button type="button" id="notSettingsBtn" title="Notation display settings"><svg><use href="#gear"/></svg></button>
+            <div id="notSettingsMenu" class="not-settings-menu" hidden>
+              <div class="not-settings-head">Notation Settings</div>
+              <label class="not-set-row"><input type="checkbox" id="notOptPathHl" checked><span>Highlight active path</span></label>
+              <label class="not-set-row"><input type="checkbox" id="notOptActiveHl" checked><span>Highlight selected move</span></label>
+              <label class="not-set-row"><input type="checkbox" id="notOptCompact"><span>Compact spacing</span></label>
+              <label class="not-set-row"><input type="checkbox" id="notOptComments" checked><span>Show comments</span></label>
+              <label class="not-set-row"><input type="checkbox" id="notOptRadar" checked><span>Transposition radar</span></label>
+            </div>
+          </div>
           <button type="button" class="pane-close" data-pane-hide="notation" title="Hide Notation pane">✕</button>
         </div>
       </div>
@@ -417,10 +430,12 @@
         <div class="dbm-bar">
           <div class="title-group">
             <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to My Databases list">← All Databases</button>
+            <button type="button" id="dbmNewBoardBtn" class="keep-btn" title="Open a new Board pre-bound to this database (Ctrl+S saves straight here)">+ New Board</button>
             <strong id="dbmPreviewTitle">Database Preview: Baza (17.3M)</strong>
           </div>
           <div class="tools">
             <button type="button" id="dbmMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current Board notation">⊕ Merge into Board</button>
+            <button type="button" id="dbmDeleteSelBtn" class="danger-btn" hidden title="Delete checked games from this MyWork PGN database">🗑 Delete</button>
             <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
             <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…">
             <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
@@ -429,20 +444,22 @@
           </div>
         </div>
         <div class="dbm-preview-table-wrap">
-          <table class="games-table">
+          <table class="games-table resizable-table" id="dbmPreviewTable">
             <thead>
               <tr>
-                <th style="width:22px"></th>
-                <th style="text-align:right">#</th>
-                <th>White</th>
-                <th style="text-align:right">Elo W</th>
-                <th>Black</th>
-                <th style="text-align:right">Elo B</th>
-                <th style="text-align:center">Result</th>
-                <th style="text-align:right">Moves</th>
-                <th>ECO</th>
-                <th>Tournament</th>
-                <th style="text-align:right">Year</th>
+                <th style="width:24px"></th>
+                <th style="width:42px;text-align:right">#</th>
+                <th style="width:155px">White</th>
+                <th style="width:52px;text-align:right">Elo W</th>
+                <th style="width:155px">Black</th>
+                <th style="width:52px;text-align:right">Elo B</th>
+                <th style="width:50px;text-align:center">Result</th>
+                <th style="width:52px;text-align:right">Moves</th>
+                <th style="width:86px" title="Variations, Comments, and Symbols (ChessBase VCS)">Vars / VCS</th>
+                <th style="width:46px">ECO</th>
+                <th style="width:155px">Tournament</th>
+                <th style="width:86px;text-align:right">Date</th>
+                <th style="width:92px">Annotator</th>
               </tr>
             </thead>
             <tbody id="dbmPreviewGames"></tbody>
@@ -557,9 +574,17 @@
     </div>
 
     <div id="fTabPosition" hidden>
-      <label style="margin-top:4px">FEN
-        <input id="fFenInput" type="text" spellcheck="false" placeholder="Paste any FEN or edit on the board below">
-      </label>
+      <div class="grid-2" style="margin-top:4px">
+        <label style="margin-top:0">FEN
+          <input id="fFenInput" type="text" spellcheck="false" placeholder="Paste any FEN or edit on the board below">
+        </label>
+        <label style="margin-top:0">Search In
+          <select id="fPosTarget">
+            <option value="baza">17M Baza DB (Zobrist)</option>
+            <option value="mywork">MyWork PGNs (Zobrist)</option>
+          </select>
+        </label>
+      </div>
       <div class="setup-wrap">
         <div id="fSetupBoard" class="setup-board"></div>
         <div class="setup-controls">
@@ -581,8 +606,9 @@
             </label>
           </div>
           <div class="setup-btns">
-            <button type="button" id="fUseCurrentBtn">Current</button>
-            <button type="button" id="fStartPosBtn">Start Pos</button>
+            <button type="button" id="fUseCurrentBtn" title="Load FEN from active board">Current</button>
+            <button type="button" id="fPasteFenBtn" title="Paste FEN from clipboard">Paste FEN</button>
+            <button type="button" id="fStartPosBtn">Start</button>
             <button type="button" id="fClearBoardBtn">Clear</button>
           </div>
         </div>

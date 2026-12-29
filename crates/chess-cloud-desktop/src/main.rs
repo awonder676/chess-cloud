@@ -11,6 +11,7 @@ use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::{Icon, WindowBuilder};
 use wry::{WebContext, WebViewBuilder};
 
+#[cfg(not(windows))]
 const APP_ICON_RGBA: &[u8] = include_bytes!("icon_64.rgba");
 
 #[cfg(windows)]
@@ -160,7 +161,7 @@ fn spawn_bridge_if_needed(root: &Path) -> Option<Child> {
             cmd.env("STOCKFISH_THREADS", "8");
         }
         if env::var("STOCKFISH_HASH_MB").is_err() {
-            cmd.env("STOCKFISH_HASH_MB", "1024");
+            cmd.env("STOCKFISH_HASH_MB", "128");
         }
     } else {
         cmd.env("STOCKFISH_BIN", "");
@@ -200,19 +201,42 @@ fn webview_data_dir() -> PathBuf {
     env::temp_dir().join("chess-cloud-webview")
 }
 
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut tk = Command::new("taskkill");
+        tk.args(["/F", "/T", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn main() -> wry::Result<()> {
     let root = find_project_root();
     let mut bridge_child = spawn_bridge_if_needed(&root);
 
     let event_loop = EventLoop::new();
-    let app_icon = Icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64).ok();
-    let window = WindowBuilder::new()
-        .with_title("chess-cloud")
-        .with_window_icon(app_icon)
+    let wb = WindowBuilder::new()
+        .with_title("Talon")
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
-        .with_maximized(true)
+        .with_maximized(true);
+    #[cfg(not(windows))]
+    let wb = {
+        if let Ok(app_icon) = Icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64) {
+            wb.with_window_icon(Some(app_icon))
+        } else {
+            wb
+        }
+    };
+    let window = wb
         .build(&event_loop)
-        .expect("failed to create chess-cloud window");
+        .expect("failed to create Talon window");
 
     let data_dir = webview_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
@@ -225,16 +249,22 @@ fn main() -> wry::Result<()> {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            if let Some(mut child) = bridge_child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if let Some(mut child) = bridge_child.take() {
+                    kill_process_tree(&mut child);
+                }
+                *control_flow = ControlFlow::Exit;
             }
-            *control_flow = ControlFlow::Exit;
+            Event::LoopDestroyed => {
+                if let Some(mut child) = bridge_child.take() {
+                    kill_process_tree(&mut child);
+                }
+            }
+            _ => {}
         }
     });
 }

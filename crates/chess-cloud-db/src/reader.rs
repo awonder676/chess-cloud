@@ -356,6 +356,210 @@ impl DbReader {
         })
     }
 
+    /// Look up a FEN position, with a 0-disk-cost smart continuation fallback past `max_ply` (move 20).
+    /// When the Zobrist index has 0 hits (e.g. ply > 40) and `anchor_fen` is supplied (an earlier
+    /// indexed position along the current line), scans the candidate games from `anchor_fen` in
+    /// `moves.bin` to follow deep theory all the way to move 40-100+ in <5ms.
+    pub fn lookup_with_continuation(
+        &self,
+        fen: &str,
+        anchor_fen: Option<&str>,
+        filter: &CategoryFilter,
+        max_games: usize,
+        max_scan: usize,
+    ) -> Result<LookupResponse> {
+        let resp = self.lookup(fen, filter, max_games, max_scan)?;
+        if resp.matched_games > 0 {
+            return Ok(resp);
+        }
+        let Some(anc) = anchor_fen.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(resp);
+        };
+        let t0 = std::time::Instant::now();
+        let target_board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
+        let target_z = target_board.zobrist();
+        let Ok(anchor_board) = parse_fen(anc) else {
+            return Ok(resp);
+        };
+        let anchor_z = anchor_board.zobrist();
+        if anchor_z == target_z {
+            return Ok(resp);
+        }
+        let Some(shard) = self.get_shard(shard_for_hash(anchor_z)) else {
+            return Ok(resp);
+        };
+        let Some(de) = Self::binary_search_dir(&shard.dir, anchor_z) else {
+            return Ok(resp);
+        };
+
+        // Cap candidate scan to 4,000 filtered games (at move 20 there are typically 5-200)
+        const MAX_CANDIDATE_GAMES: usize = 4_000;
+        let count = de.count as usize;
+        let base_off = de.postings_offset as usize;
+
+        #[derive(Default)]
+        struct MoveAgg {
+            games: u64,
+            w: u64,
+            d: u64,
+            l: u64,
+            elo_sum: u64,
+            elo_cnt: u64,
+        }
+        let mut agg: HashMap<u16, MoveAgg> = HashMap::with_capacity(16);
+        let mut seen_games: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut top_games: Vec<(u32, u32)> = Vec::with_capacity(max_games + 1);
+        let mut min_top_score = 0u32;
+        let mut matched_total: u64 = 0;
+
+        for idx in 0..count {
+            if seen_games.len() >= MAX_CANDIDATE_GAMES {
+                break;
+            }
+            let p_off = base_off + idx * POSTING_SIZE;
+            if p_off + POSTING_SIZE > shard.post.len() {
+                break;
+            }
+            let posting = Posting::from_bytes(&shard.post[p_off..p_off + POSTING_SIZE]);
+            let Some(rec) = self.get_record(posting.game_id) else {
+                continue;
+            };
+            if !filter.matches(&rec) || !seen_games.insert(posting.game_id) {
+                continue;
+            }
+            let byte_start = rec.moves_offset as usize;
+            let n_moves = rec.moves_len as usize;
+            let byte_end = byte_start.saturating_add(n_moves * 2);
+            if byte_end > self.moves.len() {
+                continue;
+            }
+            let raw = &self.moves[byte_start..byte_end];
+            let mut b = gigachess::Board::startpos();
+            let mut found_next: Option<Option<u16>> = None;
+            for ply in 0..n_moves {
+                let word = u16::from_le_bytes([raw[ply * 2], raw[ply * 2 + 1]]);
+                let mv = Move::from_word(word);
+                if b.play(mv).is_err() {
+                    break;
+                }
+                if b.zobrist() == target_z {
+                    let next_word = if ply + 1 < n_moves {
+                        Some(u16::from_le_bytes([
+                            raw[(ply + 1) * 2],
+                            raw[(ply + 1) * 2 + 1],
+                        ]))
+                    } else {
+                        None
+                    };
+                    found_next = Some(next_word);
+                    break;
+                }
+            }
+            let Some(next_opt) = found_next else {
+                continue;
+            };
+            matched_total += 1;
+            let elo = match (rec.white_elo, rec.black_elo) {
+                (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u64,
+                (w, 0) if w > 0 => w as u64,
+                (0, b) if b > 0 => b as u64,
+                _ => 0,
+            };
+            if let Some(next_w) = next_opt {
+                let entry = agg.entry(next_w).or_default();
+                entry.games += 1;
+                match rec.result {
+                    RESULT_WHITE_WIN => entry.w += 1,
+                    RESULT_DRAW => entry.d += 1,
+                    RESULT_BLACK_WIN => entry.l += 1,
+                    _ => {}
+                }
+                if elo > 0 {
+                    entry.elo_sum += elo;
+                    entry.elo_cnt += 1;
+                }
+            }
+            if max_games > 0 {
+                let score = (elo as u32)
+                    .min(3150)
+                    .saturating_add((rec.year.saturating_sub(1990) as u32).min(60) * 35);
+                if top_games.len() < max_games || score > min_top_score {
+                    top_games.push((score, posting.game_id));
+                    top_games.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    if top_games.len() > max_games {
+                        top_games.pop();
+                    }
+                    min_top_score = top_games.last().map(|x| x.0).unwrap_or(0);
+                }
+            }
+        }
+
+        let mut moves: Vec<LookupMove> = agg
+            .into_iter()
+            .map(|(word, st)| {
+                let mv = Move::from_word(word);
+                let san = move_to_san(&target_board, mv)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| mv.to_uci_string());
+                let uci = mv.to_uci_string();
+                let decided = st.w + st.d + st.l;
+                let (w_pct, d_pct, l_pct) = if decided > 0 {
+                    let w = ((st.w * 100) / decided) as u8;
+                    let d = ((st.d * 100) / decided) as u8;
+                    let l = 100u8.saturating_sub(w).saturating_sub(d);
+                    (w, d, l)
+                } else {
+                    (33, 34, 33)
+                };
+                let avg_elo = if st.elo_cnt > 0 {
+                    (st.elo_sum / st.elo_cnt) as u16
+                } else {
+                    0
+                };
+                LookupMove {
+                    san,
+                    uci,
+                    games: st.games,
+                    w: w_pct,
+                    d: d_pct,
+                    l: l_pct,
+                    elo: avg_elo,
+                }
+            })
+            .collect();
+        moves.sort_unstable_by(|a, b| b.games.cmp(&a.games));
+
+        let games: Vec<LookupGame> = top_games
+            .into_iter()
+            .filter_map(|(_, gid)| {
+                let rec = self.get_record(gid)?;
+                Some(LookupGame {
+                    id: gid,
+                    white: self.get_string(rec.white_id).to_string(),
+                    black: self.get_string(rec.black_id).to_string(),
+                    white_elo: rec.white_elo,
+                    black_elo: rec.black_elo,
+                    result: rec.result_str().to_string(),
+                    event: self.get_string(rec.event_id).to_string(),
+                    site: self.get_string(rec.site_id).to_string(),
+                    year: rec.year,
+                    eco: rec.eco_string(),
+                    moves: (rec.moves_len + 1) / 2,
+                    category: CategoryFlags::primary_label(rec.flags).to_string(),
+                })
+            })
+            .collect();
+
+        Ok(LookupResponse {
+            total_games: self.total_games(),
+            matched_games: matched_total,
+            sampled: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            moves,
+            games,
+        })
+    }
+
     /// Browse games with optional player/white/black/event/eco/result filters and sorting.
     #[allow(clippy::too_many_arguments)]
     pub fn browse_games(

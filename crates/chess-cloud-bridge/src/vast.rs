@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
@@ -18,6 +21,8 @@ pub struct TunnelState {
     pub ssh_port: Option<u16>,
     pub instance_id: Option<u64>,
     pub local_port: u16,
+    /// Latest stderr error line from the background `ssh` process (e.g. Permission denied).
+    pub last_error: Arc<Mutex<Option<String>>>,
     /// Instances launched from this desktop session that should be auto-destroyed on timeout or app close.
     pub managed_instances: Vec<u64>,
     pub auto_destroy_on_exit: bool,
@@ -31,6 +36,7 @@ impl Default for TunnelState {
             ssh_port: None,
             instance_id: None,
             local_port: 8788,
+            last_error: Arc::new(Mutex::new(None)),
             managed_instances: Vec::new(),
             auto_destroy_on_exit: true,
         }
@@ -38,6 +44,10 @@ impl Default for TunnelState {
 }
 
 impl TunnelState {
+    pub fn last_error_string(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn is_running(&mut self) -> bool {
         if let Some(ref mut ch) = self.child {
             match ch.try_wait() {
@@ -58,6 +68,9 @@ impl TunnelState {
         self.ssh_host = None;
         self.ssh_port = None;
         self.instance_id = None;
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = None;
+        }
     }
 
     pub async fn connect(
@@ -86,15 +99,39 @@ impl TunnelState {
             "-p",
             &ssh_port.to_string(),
             &format!("root@{ssh_host}"),
-        ]);
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn ssh tunnel to root@{ssh_host}:{ssh_port}"))?;
+        if let Some(stderr) = child.stderr.take() {
+            let err_slot = Arc::clone(&self.last_error);
+            let host_label = format!("{ssh_host}:{ssh_port}");
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    // Skip benign host-key acceptance notices
+                    if trimmed.starts_with("Warning: Permanently added") {
+                        continue;
+                    }
+                    warn!(%host_label, ssh_stderr = %trimmed, "Vast.ai SSH tunnel stderr");
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = Some(trimmed.to_string());
+                    }
+                }
+            });
+        }
         info!(%ssh_host, ssh_port, local_port, "Started background Vast.ai SSH tunnel");
         self.child = Some(child);
         self.ssh_host = Some(ssh_host);

@@ -138,23 +138,26 @@ async fn main() -> Result<()> {
         "Starting chess-cloud-bridge"
     );
 
-    let stockfish = Arc::new(
-        UciEngine::spawn(
-            EngineLaunchConfig {
-                id: EngineId::Stockfish,
-                binary: sf_bin.clone(),
-                args: vec![],
-                init_options: vec![
-                    ("Threads".to_string(), sf_threads.to_string()),
-                    ("Hash".to_string(), sf_hash_mb.to_string()),
-                    ("MultiPV".to_string(), "3".to_string()),
-                    ("UCI_ShowWDL".to_string(), "true".to_string()),
-                ],
-            },
-            events.clone(),
-        )
-        .await,
-    );
+    // Lazy-spawn engines on local desktop (0 MB RAM until you turn an engine ON);
+    // eager-spawn on cloud containers (AUTO_SHUTDOWN_MINUTES > 0) so Vast.ai is pre-warmed.
+    let lazy_engines = auto_shutdown_minutes == 0 && env::var("EAGER_ENGINES").is_err();
+
+    let sf_cfg = EngineLaunchConfig {
+        id: EngineId::Stockfish,
+        binary: sf_bin.clone(),
+        args: vec![],
+        init_options: vec![
+            ("Threads".to_string(), sf_threads.to_string()),
+            ("Hash".to_string(), sf_hash_mb.to_string()),
+            ("MultiPV".to_string(), "3".to_string()),
+            ("UCI_ShowWDL".to_string(), "true".to_string()),
+        ],
+    };
+    let stockfish = Arc::new(if lazy_engines {
+        UciEngine::new_lazy(sf_cfg, events.clone())
+    } else {
+        UciEngine::spawn(sf_cfg, events.clone()).await
+    });
 
     let default_contempt = ContemptProfile::preset(ContemptProfileId::Objective);
     let mut lc0_options = vec![
@@ -172,18 +175,17 @@ async fn main() -> Result<()> {
         lc0_options.insert(0, ("WeightsFile".to_string(), lc0_weights));
     }
 
-    let lc0 = Arc::new(
-        UciEngine::spawn(
-            EngineLaunchConfig {
-                id: EngineId::Lc0,
-                binary: lc0_bin,
-                args: vec![],
-                init_options: lc0_options,
-            },
-            events.clone(),
-        )
-        .await,
-    );
+    let lc0_cfg = EngineLaunchConfig {
+        id: EngineId::Lc0,
+        binary: lc0_bin,
+        args: vec![],
+        init_options: lc0_options,
+    };
+    let lc0 = Arc::new(if lazy_engines {
+        UciEngine::new_lazy(lc0_cfg, events.clone())
+    } else {
+        UciEngine::spawn(lc0_cfg, events.clone()).await
+    });
 
     let watchdog = SessionWatchdog::new(auto_shutdown_minutes, warning_lead_minutes, events.clone());
     watchdog.clone().spawn_monitor();
@@ -221,6 +223,28 @@ async fn main() -> Result<()> {
         info!(path = %mywork_dir.display(), "MyWork local PGN workspace ready");
     }
 
+    let mywork_index = Arc::new(mywork::MyWorkIndex::new());
+    {
+        let idx = Arc::clone(&mywork_index);
+        let dir = mywork_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let t0 = std::time::Instant::now();
+            match idx.build_from_dir(&dir) {
+                Ok((games, positions)) => {
+                    info!(
+                        games,
+                        positions,
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "MyWork transposition index ready"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to build MyWork transposition index");
+                }
+            }
+        });
+    }
+
     let state = AppState {
         started_at: Utc::now(),
         stockfish: stockfish.clone(),
@@ -231,6 +255,7 @@ async fn main() -> Result<()> {
         lc0: lc0.clone(),
         db,
         mywork_dir,
+        mywork_index,
         current_position: Arc::new(Mutex::new(CurrentPosition::default())),
         lc0_contempt: Arc::new(Mutex::new(default_contempt)),
         watchdog: watchdog.clone(),
