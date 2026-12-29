@@ -37,14 +37,13 @@ RUN make net \
 # ==============================================================================
 # Stage 2: Build Lc0 with native CUDA-FP16 (NO cuDNN bloat!) + OpenBLAS fallback
 #          Supports RTX A2000/3090/4090/5090 + Turing/Ampere/Ada/Blackwell + CPU
-#          + Compact Nets (T1-256x10 Distilled Contempt + Maia-1900)
+#          + Compact Net (T1-256x10 Distilled Contempt)
 # ==============================================================================
 FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS lc0-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LC0_REF=master
 ARG LC0_WEIGHTS_URL="https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz"
-ARG MAIA_WEIGHTS_URL="https://github.com/CSSLab/maia-chess/releases/download/v1.0/maia-1900.pb.gz"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -80,8 +79,7 @@ RUN meson setup build --buildtype=release \
     && ninja -C build lc0 \
     && strip build/lc0 \
     && mkdir -p /out/weights \
-    && curl -fsSL "${LC0_WEIGHTS_URL}" -o /out/weights/t1-256x10-contempt.pb.gz \
-    && curl -fsSL "${MAIA_WEIGHTS_URL}" -o /out/weights/maia-1900.pb.gz
+    && curl -fsSL "${LC0_WEIGHTS_URL}" -o /out/weights/t1-256x10-contempt.pb.gz
 
 # ==============================================================================
 # Stage 3: Build Rust chess-cloud-bridge (stripped)
