@@ -49,7 +49,7 @@ Talon stores all personal databases as standard multi-game `.pgn` files inside `
 
 Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase `.cbh` and `.2cbh` databases **read-only** directly (never modifying your original files):
 
-1. **Huge Reference Databases (MegaBase, Baza, 10M+ games) → Direct Zobrist Index (recommended):**
+1. **Huge Reference Databases (MegaBase, 10M+ games) → Direct Zobrist Index (recommended):**
    Instead of converting a 15M-game MegaBase to a giant `.pgn`, index it directly into Talon's fast binary Zobrist DB (`data/db/`):
    ```powershell
    .\chess-cloud-cli.exe db build-cbh "C:\path\to\Mega2025.2cbh" --out data\db --threads 8
