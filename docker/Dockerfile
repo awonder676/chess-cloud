@@ -25,13 +25,13 @@ WORKDIR /src/stockfish/src
 RUN make net \
     && mkdir -p /out/bin \
     && cp nn-*.nnue /out/bin/ \
-    && make -j"$(nproc)" build ARCH=x86-64-avx2 CXXFLAGS+="-DNNUE_EMBEDDING_OFF" \
+    && make -j"$(nproc)" build ARCH=x86-64-avx2 EXTRACXXFLAGS="-DNNUE_EMBEDDING_OFF" \
     && strip stockfish && cp stockfish /out/bin/stockfish-avx2 \
     && make clean \
-    && make -j"$(nproc)" build ARCH=x86-64-avx512 CXXFLAGS+="-DNNUE_EMBEDDING_OFF" \
+    && make -j"$(nproc)" build ARCH=x86-64-avx512 EXTRACXXFLAGS="-DNNUE_EMBEDDING_OFF" \
     && strip stockfish && cp stockfish /out/bin/stockfish-avx512 \
     && make clean \
-    && make -j"$(nproc)" build ARCH=x86-64-vnni512 CXXFLAGS+="-DNNUE_EMBEDDING_OFF" \
+    && make -j"$(nproc)" build ARCH=x86-64-vnni512 EXTRACXXFLAGS="-DNNUE_EMBEDDING_OFF" \
     && strip stockfish && cp stockfish /out/bin/stockfish-vnni512
 
 # ==============================================================================
@@ -65,12 +65,18 @@ RUN git clone --depth 1 --recurse-submodules --branch "${LC0_REF}" \
 
 WORKDIR /src/lc0
 
-# Native cuda-fp16 + cuda (no cuDNN needed!) + CPU blas/eigen fallback
+# Native cuda-fp16 + cuda (no cuDNN needed, portable across all GPUs/CPUs) + OpenBLAS fallback
 RUN meson setup build --buildtype=release \
     -Dgtest=false \
     -Dcudnn=false \
+    -Dplain_cuda=true \
+    -Dcutlass=false \
+    -Dnative_arch=false \
+    -Dnative_cuda=false \
+    -Dispc=false \
+    -Donnx=false \
     -Dblas=true \
-    -Deigen=true \
+    -Dopenblas=true \
     && ninja -C build lc0 \
     && strip build/lc0 \
     && mkdir -p /out/weights \
