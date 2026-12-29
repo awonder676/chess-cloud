@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build Stockfish (AVX2 + AVX512 + VNNI512) with 1 SHARED NNUE (~65 MB)
 # ==============================================================================
-FROM ubuntu:24.04 AS stockfish-builder
+FROM ubuntu:22.04 AS stockfish-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG STOCKFISH_REF=master
@@ -39,7 +39,7 @@ RUN make net \
 #          Supports RTX A2000/3090/4090/5090 + Turing/Ampere/Ada/Blackwell + CPU
 #          + Compact Nets (T1-256x10 Distilled Contempt + Maia-1900)
 # ==============================================================================
-FROM nvidia/cuda:12.4.1-devel-ubuntu24.04 AS lc0-builder
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS lc0-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LC0_REF=master
@@ -86,7 +86,7 @@ RUN meson setup build --buildtype=release \
 # ==============================================================================
 # Stage 3: Build Rust chess-cloud-bridge (stripped)
 # ==============================================================================
-FROM rust:bookworm AS rust-builder
+FROM rust:bullseye AS rust-builder
 
 WORKDIR /src/chess-cloud
 COPY Cargo.toml Cargo.lock ./
@@ -99,7 +99,7 @@ RUN cargo build --release -p chess-cloud-bridge \
 # Stage 4: Lean Multi-Engine Runtime (~320 MB compressed — 7x smaller than full CUDA)
 #          Full RTX CUDA-FP16 Lc0 + Stockfish (shared NNUE) + CPU fallback
 # ==============================================================================
-FROM nvidia/cuda:12.4.1-base-ubuntu24.04
+FROM nvidia/cuda:12.4.1-base-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BRIDGE_BIND=0.0.0.0:8787 \
