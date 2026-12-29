@@ -1,4 +1,6 @@
 /target
+/dist
+*.zip
 crates/chess-cloud-desktop/target
 *.exe
 **/*.rs.bk

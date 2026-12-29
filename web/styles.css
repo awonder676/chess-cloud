@@ -825,6 +825,13 @@ body.vertical-tabs > #boardsBar > .sidebar-resizer {
 }
 body.vertical-tabs > #boardsBar > .sidebar-resizer:hover,
 body.vertical-tabs > #boardsBar > .sidebar-resizer.dragging { background: var(--accent); }
+.marquee-select-box {
+  position: fixed; pointer-events: none; z-index: 9999;
+  border: 1.5px dashed var(--accent);
+  background: rgba(99, 102, 241, 0.14);
+  border-radius: 3px;
+}
+body.marquee-dragging, body.marquee-dragging * { user-select: none !important; }
 #meterFill, #meterFillB { transition: height 0.25s cubic-bezier(0.22, 1, 0.36, 1); }
 .db-game-nav { display: inline-flex; align-items: center; gap: 2px; margin-left: 2px; flex-shrink: 0; }
 .db-game-nav button {

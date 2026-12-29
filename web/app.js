@@ -440,22 +440,36 @@ function renderBoardsBar() {
     wrap.style.setProperty('--grp-color', isBaza ? '#3b82f6' : boardGroupColor(grpName));
     if (!isBaza) {
       wrap.ondragover = e => {
-        if (!draggedBoardTabId) return;
+        if (!draggedBoardTabId && !draggedMultiGameEntries?.length && !draggedDbGames?.length) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
+        e.dataTransfer.dropEffect = draggedBoardTabId ? 'move' : 'copy';
         wrap.classList.add('group-drop-target');
       };
       wrap.ondragleave = e => {
         if (!wrap.contains(e.relatedTarget)) wrap.classList.remove('group-drop-target');
       };
-      wrap.ondrop = e => {
+      wrap.ondrop = async e => {
         wrap.classList.remove('group-drop-target');
-        if (!draggedBoardTabId) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const id = draggedBoardTabId;
-        draggedBoardTabId = null;
-        moveBoardToGroup(id, dbPath);
+        if (draggedBoardTabId) {
+          e.preventDefault();
+          e.stopPropagation();
+          const id = draggedBoardTabId;
+          draggedBoardTabId = null;
+          moveBoardToGroup(id, dbPath);
+          return;
+        }
+        const entries = draggedMultiGameEntries?.length ? draggedMultiGameEntries.slice()
+          : (draggedDbGames?.length ? draggedDbGames.map(g => ({
+              g,
+              loadPgn: async () => g.pgn || (g._myworkPath ? fetchSingleMyWorkGamePgn(g._myworkPath, g._myworkGameIndex) : (await bridgeFetch(`/api/db/game/${g.id}`)).pgn),
+            })) : null);
+        if (entries && entries.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          draggedMultiGameEntries = null;
+          draggedDbGames = null;
+          await appendGameEntriesToMyWorkDb(dbPath, entries);
+        }
       };
     }
 
@@ -2580,8 +2594,9 @@ function renderDbResults(moves, games) {
     for (let rowIdx = 0; rowIdx < capped.length; rowIdx++) {
       const g = capped[rowIdx];
       const tr = document.createElement('tr');
-      tr.draggable = true;
-      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Drag to Notation to merge · Ctrl/Shift+Click to multi-select`;
+      tr.draggable = false;
+      tr._boardDbGame = g;
+      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Drag box to multi-select · Drag selected rows to Notation or a DB tab`;
       const shortRes = g.result === '1/2-1/2' ? '½-½' : g.result;
       tr.innerHTML = `
         <td style="text-align:center;width:20px"><input type="checkbox" class="row-check" title="Select to merge into notation"></td>
@@ -2599,6 +2614,7 @@ function renderDbResults(moves, games) {
       const setRowSelected = on => {
         cb.checked = on;
         tr.classList.toggle('selected-row', on);
+        tr.draggable = on;
         if (on) dbSelectedGames.set(g.id, g);
         else dbSelectedGames.delete(g.id);
       };
@@ -4051,12 +4067,24 @@ function makeDbmGameRow(g, isMyWorkPath, tbody) {
     return gd.pgn;
   };
   const cb = tr.querySelector('.row-check');
+  tr.classList.toggle('selected-row', isChecked);
+  tr.draggable = isChecked;
+  tr._dbmRowInfo = { rowKey, g, loadPgn, mwPath, cb };
   cb.onclick = e => e.stopPropagation();
   cb.onchange = () => {
     if (cb.checked) dbmCheckedGames.set(rowKey, { g, loadPgn, mwPath });
     else dbmCheckedGames.delete(rowKey);
+    tr.classList.toggle('selected-row', cb.checked);
+    tr.draggable = cb.checked;
     updateDbmMergeBtn();
   };
+  tr.ondragstart = e => {
+    if (!dbmCheckedGames.has(rowKey)) { e.preventDefault(); return; }
+    draggedMultiGameEntries = [...dbmCheckedGames.values()];
+    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.setData('text/plain', `${draggedMultiGameEntries.length} game(s)`);
+  };
+  tr.ondragend = () => { setTimeout(() => { draggedMultiGameEntries = null; }, 50); };
   tr.onclick = async () => {
     dbmFocusPane = 'games';
     dbmVirtState.activeKey = rowKey;
@@ -7380,11 +7408,236 @@ function handlePastedPgnText(rawText) {
   }
 }
 
-document.addEventListener('paste', e => {
-  if (!$('databasesView').hidden) return;
+let draggedMultiGameEntries = null;
+let copiedGamesPgnBuffer = '';
+
+async function appendGameEntriesToMyWorkDb(targetPath, entries) {
+  if (!targetPath || !entries || !entries.length) return;
+  try {
+    const pgns = [];
+    for (const item of entries) {
+      const p = await item.loadPgn();
+      if (p && p.trim()) pgns.push(p.trim());
+    }
+    if (!pgns.length) { toast('No valid PGNs to append'); return; }
+    const combined = pgns.join('\n\n') + '\n';
+    await bridgeFetch('/api/mywork/append', {
+      method: 'POST',
+      body: JSON.stringify({ path: targetPath, pgn: combined }),
+    });
+    invalidateMyWorkCache(targetPath);
+    if (dbmCurrentMyWorkPath === targetPath && !$('databasesView').hidden) {
+      await loadMyWorkDatabasePreview(targetPath, true, true);
+    } else if (!$('databasesView').hidden) {
+      loadDatabasesWindow();
+    }
+    loadMyWorkTree();
+    toast(`✓ Appended ${pgns.length} game${pgns.length === 1 ? '' : 's'} to ${targetPath}`);
+  } catch (err) {
+    toast(`Append failed: ${err.message}`);
+  }
+}
+
+async function copySelectedGamesToClipboard() {
+  const inDbView = !$('databasesView').hidden;
+  let entries = [];
+  if (inDbView && dbmCheckedGames.size > 0) {
+    entries = [...dbmCheckedGames.values()];
+  } else if (!inDbView && dbSelectedGames.size > 0) {
+    entries = [...dbSelectedGames.values()].map(g => ({
+      g,
+      loadPgn: async () => g.pgn || (g._myworkPath ? fetchSingleMyWorkGamePgn(g._myworkPath, g._myworkGameIndex) : (await bridgeFetch(`/api/db/game/${g.id}`)).pgn),
+    }));
+  }
+  if (!entries.length) return false;
+  try {
+    const pgns = [];
+    for (const item of entries) {
+      const p = await item.loadPgn();
+      if (p && p.trim()) pgns.push(p.trim());
+    }
+    if (!pgns.length) return false;
+    copiedGamesPgnBuffer = pgns.join('\n\n') + '\n';
+    try { await navigator.clipboard.writeText(copiedGamesPgnBuffer); } catch {}
+    toast(`📋 Copied ${pgns.length} game${pgns.length === 1 ? '' : 's'} — press Ctrl+V in any MyWork DB to append`);
+    return true;
+  } catch (err) {
+    toast(`Copy failed: ${err.message}`);
+    return false;
+  }
+}
+
+// ChessBase-style dashed marquee rubber-band box selection for game tables
+function wireMarqueeTableSelection(containerEl, mode) {
+  if (!containerEl || containerEl.dataset.marqueeWired) return;
+  containerEl.dataset.marqueeWired = '1';
+  let boxEl = null;
+  let startX = 0, startY = 0;
+  let active = false;
+  let additive = false;
+  let suppressClickUntil = 0;
+
+  containerEl.addEventListener('click', e => {
+    if (performance.now() < suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  containerEl.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    if (e.target.closest('thead, input, button, a, .col-resizer')) return;
+    const hitTr = e.target.closest('tr');
+    // If starting a drag on an already-checked row, let native HTML5 drag-and-drop move the games to a DB tab!
+    if (hitTr && hitTr.classList.contains('selected-row')) return;
+
+    startX = e.clientX;
+    startY = e.clientY;
+    active = false;
+    additive = e.ctrlKey || e.metaKey || e.shiftKey;
+
+    const onMove = ev => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!active && Math.hypot(dx, dy) < 6) return;
+      if (!active) {
+        active = true;
+        document.body.classList.add('marquee-dragging');
+        boxEl = document.createElement('div');
+        boxEl.className = 'marquee-select-box';
+        document.body.append(boxEl);
+        if (!additive) {
+          if (mode === 'dbm') {
+            dbmCheckedGames.clear();
+            for (const r of containerEl.querySelectorAll('tbody tr:not(.virt-spacer)')) {
+              const cb = r.querySelector('.row-check');
+              if (cb) cb.checked = false;
+              r.classList.remove('selected-row');
+              r.draggable = false;
+            }
+          } else {
+            dbSelectedGames.clear();
+            for (const r of containerEl.querySelectorAll('tbody tr')) {
+              const cb = r.querySelector('.row-check');
+              if (cb) cb.checked = false;
+              r.classList.remove('selected-row');
+            }
+          }
+        }
+      }
+      const left = Math.min(startX, ev.clientX);
+      const top = Math.min(startY, ev.clientY);
+      const width = Math.abs(ev.clientX - startX);
+      const height = Math.abs(ev.clientY - startY);
+      boxEl.style.left = `${left}px`;
+      boxEl.style.top = `${top}px`;
+      boxEl.style.width = `${width}px`;
+      boxEl.style.height = `${height}px`;
+      const right = left + width;
+      const bottom = top + height;
+
+      const rows = containerEl.querySelectorAll('tbody tr:not(.virt-spacer)');
+      for (const r of rows) {
+        const rect = r.getBoundingClientRect();
+        const hit = !(rect.right < left || rect.left > right || rect.bottom < top || rect.top > bottom);
+        const cb = r.querySelector('.row-check');
+        if (mode === 'dbm' && r._dbmRowInfo) {
+          const info = r._dbmRowInfo;
+          if (hit) {
+            dbmCheckedGames.set(info.rowKey, { g: info.g, loadPgn: info.loadPgn, mwPath: info.mwPath });
+            if (cb) cb.checked = true;
+            r.classList.add('selected-row');
+            r.draggable = true;
+          } else if (!additive) {
+            dbmCheckedGames.delete(info.rowKey);
+            if (cb) cb.checked = false;
+            r.classList.remove('selected-row');
+            r.draggable = false;
+          }
+        } else if (mode === 'boardDb' && r._boardDbGame) {
+          const g = r._boardDbGame;
+          if (hit) {
+            dbSelectedGames.set(g.id, g);
+            if (cb) cb.checked = true;
+            r.classList.add('selected-row');
+            r.draggable = true;
+          } else if (!additive) {
+            dbSelectedGames.delete(g.id);
+            if (cb) cb.checked = false;
+            r.classList.remove('selected-row');
+            r.draggable = false;
+          }
+        }
+      }
+      if (mode === 'dbm') updateDbmMergeBtn();
+      else updateDbMergeBtn();
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (active) {
+        active = false;
+        document.body.classList.remove('marquee-dragging');
+        if (boxEl) { boxEl.remove(); boxEl = null; }
+        suppressClickUntil = performance.now() + 180;
+        const cnt = mode === 'dbm' ? dbmCheckedGames.size : dbSelectedGames.size;
+        if (cnt > 0) toast(`Selected ${cnt} game${cnt === 1 ? '' : 's'} (Ctrl+C to copy, or drag onto a DB tab)`);
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+}
+
+wireMarqueeTableSelection(document.querySelector('.dbm-preview-table-wrap'), 'dbm');
+wireMarqueeTableSelection($('matchingGames'), 'boardDb');
+
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'c') {
+    if (e.target && e.target.matches('input, textarea, select')) return;
+    const selTxt = window.getSelection?.().toString();
+    if (selTxt && selTxt.trim()) return;
+    const hasSelected = (!$('databasesView').hidden && dbmCheckedGames.size > 0)
+      || ($('databasesView').hidden && dbSelectedGames.size > 0);
+    if (hasSelected) {
+      e.preventDefault();
+      copySelectedGamesToClipboard();
+    }
+  }
+});
+
+document.addEventListener('paste', async e => {
   if (e.target && e.target.matches('input, textarea, select')) return;
-  const text = (e.clipboardData?.getData('text') || '').trim();
+  const text = (e.clipboardData?.getData('text') || copiedGamesPgnBuffer || '').trim();
   if (!text) return;
+  if (!$('databasesView').hidden) {
+    if (!dbmCurrentMyWorkPath) {
+      toast('Open or select a MyWork database to paste games into');
+      return;
+    }
+    e.preventDefault();
+    try {
+      await bridgeFetch('/api/mywork/append', {
+        method: 'POST',
+        body: JSON.stringify({ path: dbmCurrentMyWorkPath, pgn: text + '\n' }),
+      });
+      invalidateMyWorkCache(dbmCurrentMyWorkPath);
+      if ($('databasesView').classList.contains('db-opened')) {
+        await loadMyWorkDatabasePreview(dbmCurrentMyWorkPath, true, true);
+      } else {
+        loadDatabasesWindow();
+      }
+      loadMyWorkTree();
+      const approx = Math.max(1, (text.match(/\[Event\s+"/g) || []).length);
+      toast(`✓ Appended ${approx} game${approx === 1 ? '' : 's'} to ${dbmCurrentMyWorkPath}`);
+    } catch (err) {
+      toast(`Paste failed: ${err.message}`);
+    }
+    return;
+  }
   e.preventDefault();
   handlePastedPgnText(text);
 });
