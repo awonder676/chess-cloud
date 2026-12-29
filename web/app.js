@@ -6834,14 +6834,32 @@ $('importForm').onsubmit = e => {
 // Cloud / Vast.ai API Marketplace, Instances & Auto-Tunnel Dialog
 let vastKeyConfigured = false;
 let vastPollTimer = null;
+let vastPollTickTimer = null;
 let vastHealthTimer = null;
+let vastHealthTickTimer = null;
 let vastBootStartedAt = 0;
 
+function stopVastPollTimers() {
+  if (vastPollTimer) { clearInterval(vastPollTimer); vastPollTimer = null; }
+  if (vastPollTickTimer) { clearInterval(vastPollTickTimer); vastPollTickTimer = null; }
+}
+
 function stopVastHealthPoll() {
-  if (vastHealthTimer) {
-    clearInterval(vastHealthTimer);
-    vastHealthTimer = null;
-  }
+  if (vastHealthTimer) { clearInterval(vastHealthTimer); vastHealthTimer = null; }
+  if (vastHealthTickTimer) { clearInterval(vastHealthTickTimer); vastHealthTickTimer = null; }
+}
+
+function isTransientSshBootError(msg) {
+  const m = String(msg || '').toLowerCase();
+  return (
+    m.includes('connection refused') ||
+    m.includes('connection reset') ||
+    m.includes('connection closed') ||
+    m.includes('kex_exchange_identification') ||
+    m.includes('banner exchange') ||
+    m.includes('timed out') ||
+    m.includes('broken pipe')
+  );
 }
 
 async function probeCloudBridgeReady(cloudUrl, instId) {
@@ -6854,9 +6872,19 @@ async function probeCloudBridgeReady(cloudUrl, instId) {
   }
 }
 
-function startCloudHealthPoll(cloudUrl, instId) {
+function startCloudHealthPoll(cloudUrl, instId, instMeta = null) {
   stopVastHealthPoll();
   if (!vastBootStartedAt) vastBootStartedAt = Date.now();
+  let statusPrefix = `⏳ Tunnel open → waiting for cloud Stockfish on ${cloudUrl}…`;
+  let lastReconnectAt = Date.now();
+
+  const renderTick = () => {
+    const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
+    setVastBanner(`${statusPrefix} (${elapsed}s)`);
+  };
+  renderTick();
+  vastHealthTickTimer = setInterval(renderTick, 1000);
+
   const check = async () => {
     const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
     const st = await probeCloudBridgeReady(cloudUrl, instId);
@@ -6869,24 +6897,43 @@ function startCloudHealthPoll(cloudUrl, instId) {
       vastBootStartedAt = 0;
       return;
     }
-    // Check local SSH tunnel health so auth/network errors surface immediately
+    // Check local SSH tunnel health: auto-retry every 5s on transient boot errors (e.g. sshd still starting),
+    // and only fail immediately on real auth/key errors.
     try {
       const ts = await localApiFetch('/api/vast/tunnel/status');
-      if (ts.last_error) {
+      const retryable = isTransientSshBootError(ts.last_error) || (!ts.running && !ts.last_error);
+      if (ts.last_error && !retryable) {
         stopVastHealthPoll();
         setVastBanner(`❌ SSH tunnel error: ${ts.last_error}`, true);
         return;
       }
-      if (!ts.running && elapsed >= 3) {
-        stopVastHealthPoll();
-        setVastBanner(`❌ Background SSH tunnel exited (${elapsed}s). Check your Vast.ai SSH key or instance status.`, true);
+      if (!ts.running) {
+        if (elapsed >= 120) {
+          stopVastHealthPoll();
+          setVastBanner(`❌ Cloud SSH did not become ready after ${elapsed}s${ts.last_error ? `: ${ts.last_error}` : ''}`, true);
+          return;
+        }
+        statusPrefix = `⏳ Instance #${instId || ''} booting SSH & engines (retrying every 5s)…`;
+        const target = instMeta || activeVastInstanceMeta;
+        if (target && target.ssh_host && target.ssh_port && Date.now() - lastReconnectAt >= 4500) {
+          lastReconnectAt = Date.now();
+          await localApiFetch('/api/vast/tunnel/connect', {
+            method: 'POST',
+            body: JSON.stringify({
+              ssh_host: target.ssh_host,
+              ssh_port: target.ssh_port,
+              instance_id: target.id,
+              local_port: 8788,
+            }),
+          }).catch(() => {});
+        }
         return;
       }
+      statusPrefix = `⏳ Tunnel open → waiting for cloud Stockfish on ${cloudUrl}…`;
     } catch {}
-    setVastBanner(`⏳ Tunnel open → waiting for cloud Stockfish on ${cloudUrl}… (${elapsed}s)`);
   };
   check();
-  vastHealthTimer = setInterval(check, 1500);
+  vastHealthTimer = setInterval(check, 5000);
 }
 
 async function localApiFetch(path, opts = {}) {
@@ -6977,7 +7024,7 @@ async function connectToVastInstance(inst) {
     activeVastInstanceMeta = { ...inst, tunneled: true };
     updateCloudInstanceBar();
     syncEngineSourceUi();
-    startCloudHealthPoll(cfg.cloudUrl, inst.id);
+    startCloudHealthPoll(cfg.cloudUrl, inst.id, inst);
     if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = false;
   } catch (err) {
     setVastBanner(`SSH tunnel error: ${err.message}`, true);
@@ -6989,16 +7036,23 @@ async function connectToVastInstance(inst) {
 }
 
 function pollUntilInstanceRunning(contractId) {
-  if (vastPollTimer) clearInterval(vastPollTimer);
+  stopVastPollTimers();
   vastBootStartedAt = Date.now();
   let tries = 0;
-  setVastBanner(`⏳ Provisioning instance #${contractId}… (0s — you can keep analyzing locally)`);
-  vastPollTimer = setInterval(async () => {
+  let lastStatusText = `Provisioning instance #${contractId}… (you can keep analyzing locally)`;
+
+  const renderTick = () => {
+    const elapsed = Math.max(0, Math.round((Date.now() - vastBootStartedAt) / 1000));
+    setVastBanner(`⏳ ${lastStatusText} (${elapsed}s)`);
+  };
+  renderTick();
+  vastPollTickTimer = setInterval(renderTick, 1000);
+
+  const pollOnce = async () => {
     tries++;
     const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
-    if (tries > 60) {
-      clearInterval(vastPollTimer);
-      vastPollTimer = null;
+    if (tries > 36) {
+      stopVastPollTimers();
       setVastBanner(`Timed out waiting for #${contractId} (${elapsed}s). Check My Instances.`, true);
       return;
     }
@@ -7007,15 +7061,19 @@ function pollUntilInstanceRunning(contractId) {
       const inst = (data.instances || []).find(x => x.id === contractId);
       if (!inst) return;
       const st = (inst.actual_status || inst.intended_status || 'loading').toLowerCase();
-      setVastBanner(`⏳ Instance #${contractId}: ${st} (${elapsed}s · ${inst.gpu_name}, ${Math.round(inst.cpu_cores_effective)} CPUs)…`);
+      lastStatusText = `Instance #${contractId}: ${st} · ${inst.gpu_name}, ${Math.round(inst.cpu_cores_effective)} CPUs`;
+      renderTick();
       if (st === 'running' && inst.ssh_host && inst.ssh_port) {
-        clearInterval(vastPollTimer);
-        vastPollTimer = null;
+        stopVastPollTimers();
         await connectToVastInstance(inst);
         loadVastInstances();
       }
-    } catch {}
-  }, 2000);
+    } catch {
+      // Silently ignore transient 429 / network hiccups and retry on next 5s tick
+    }
+  };
+  // Poll Vast.ai API every 5 seconds to stay well below rate limits
+  vastPollTimer = setInterval(pollOnce, 5000);
 }
 
 let activeVastInstanceMeta = null; // { id, gpu_name, dph_total, geolocation, ssh_host, ssh_port }
