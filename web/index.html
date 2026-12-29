@@ -11,6 +11,7 @@
 <script src="/app.js" defer></script>
 </head>
 <body data-board-theme="wood">
+<script>try{var c=JSON.parse(localStorage.getItem('chess_cloud_cfg_v1')||'{}');document.body.dataset.theme=(c.uiTheme==='dark')?'dark':'light';}catch(e){document.body.dataset.theme='light';}</script>
 <svg class="library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <symbol id="flip" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></symbol>
   <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
@@ -66,10 +67,11 @@
   </div>
 </div>
 
-<!-- Multi-Board Tab Strip (chess.ceo style, auto-named by players/file) -->
+<!-- Multi-Board Tab Strip (chess.ceo / Firefox grouped style, toggleable Top ↔ Left Sidebar) -->
 <div id="boardsBar" class="boards-bar" role="tablist" aria-label="Open boards">
   <div id="boardsList" class="boards-list"></div>
   <button type="button" id="addBoardTabBtn" class="board-add-btn" title="Open a new board tab">+ Board</button>
+  <button type="button" id="tabsOrientBtn" class="tabs-orient-btn" title="Toggle Top Tabs ↔ Left Sidebar Tabs">◧</button>
 </div>
 
 <!-- Mobile quick tab switcher (hidden on desktop 4-quadrant layout) -->

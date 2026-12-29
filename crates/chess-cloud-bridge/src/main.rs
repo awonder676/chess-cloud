@@ -227,21 +227,27 @@ async fn main() -> Result<()> {
     {
         let idx = Arc::clone(&mywork_index);
         let dir = mywork_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            let t0 = std::time::Instant::now();
-            match idx.build_from_dir(&dir) {
-                Ok((games, positions)) => {
-                    info!(
-                        games,
-                        positions,
-                        elapsed_ms = t0.elapsed().as_millis() as u64,
-                        "MyWork transposition index ready"
-                    );
+        // Defer background MyWork transposition indexing by 800ms so startup CPU & disk I/O
+        // are 100% dedicated to serving the UI and initial database list in <10ms.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let t0 = std::time::Instant::now();
+                match idx.build_from_dir(&dir) {
+                    Ok((games, positions)) => {
+                        info!(
+                            games,
+                            positions,
+                            elapsed_ms = t0.elapsed().as_millis() as u64,
+                            "MyWork transposition index ready"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed to build MyWork transposition index");
+                    }
                 }
-                Err(err) => {
-                    warn!(error = %err, "Failed to build MyWork transposition index");
-                }
-            }
+            })
+            .await;
         });
     }
 

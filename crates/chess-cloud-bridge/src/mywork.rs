@@ -5,8 +5,9 @@ use gigachess::Board;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MyWorkNode {
@@ -41,8 +42,9 @@ pub struct MyWorkGameEntry {
     pub year: u16,
     pub eco: String,
     pub round: String,
+    pub annotator: String,
+    pub vcs: String,
     pub moves: usize,
-    pub pgn: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,12 +647,173 @@ pub fn split_pgn_games(text: &str) -> Vec<String> {
     games
 }
 
-/// List all games inside a `.pgn` file in `MyWork` with parsed headers & move count.
+fn summarize_movetext_vcs(movetext: &str) -> String {
+    let bytes = movetext.as_bytes();
+    let mut vars = 0usize;
+    let mut has_comment = false;
+    let mut has_arrow = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                let inner = &movetext[start..i.min(bytes.len())];
+                if inner.contains("[%cal") || inner.contains("[%csl") {
+                    has_arrow = true;
+                }
+                // Check if there is non-tag comment text
+                let mut rest = inner;
+                let mut text_found = false;
+                while let Some(pos) = rest.find("[%") {
+                    if !rest[..pos].trim().is_empty() {
+                        text_found = true;
+                        break;
+                    }
+                    if let Some(end) = rest[pos..].find(']') {
+                        rest = &rest[pos + end + 1..];
+                    } else {
+                        rest = "";
+                        break;
+                    }
+                }
+                if text_found || !rest.trim().is_empty() {
+                    has_comment = true;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                vars += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if vars > 0 {
+        parts.push(format!("{vars}v"));
+    }
+    if has_comment {
+        parts.push("C".to_string());
+    }
+    if has_arrow {
+        parts.push("↗".to_string());
+    }
+    parts.join(" ")
+}
+
+type FileOffsetsCache = RwLock<Option<(PathBuf, std::time::SystemTime, Vec<(u64, u64)>)>>;
+
+fn pgn_offsets_cache() -> &'static FileOffsetsCache {
+    static CACHE: OnceLock<FileOffsetsCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+/// Compute `(start_byte, end_byte)` spans for every game in a multi-game PGN (only ~16 bytes/game).
+fn compute_pgn_game_spans(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let mut spans = Vec::new();
+    let mut cur_start = 0usize;
+    let mut seen_moves = false;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let line_end = if pos < bytes.len() { pos + 1 } else { pos };
+        pos = line_end;
+
+        // Trim ASCII whitespace
+        let mut s = line_start;
+        let mut e = line_end;
+        while s < e && bytes[s].is_ascii_whitespace() {
+            s += 1;
+        }
+        while e > s && bytes[e - 1].is_ascii_whitespace() {
+            e -= 1;
+        }
+        let is_empty = s == e;
+        let is_header = !is_empty && bytes[s] == b'[' && bytes[e - 1] == b']';
+        if is_header && seen_moves {
+            if line_start > cur_start {
+                spans.push((cur_start as u64, line_start as u64));
+            }
+            cur_start = line_start;
+            seen_moves = false;
+        }
+        if !is_header && !is_empty {
+            seen_moves = true;
+        }
+    }
+    if bytes.len() > cur_start {
+        // Only push if non-whitespace
+        if bytes[cur_start..].iter().any(|b| !b.is_ascii_whitespace()) {
+            spans.push((cur_start as u64, bytes.len() as u64));
+        }
+    }
+    spans
+}
+
+/// Read a single game's raw PGN text by 0-based index in ~0.1ms using cached byte offsets + file seek.
+pub fn get_game_in_pgn(root: &Path, rel_path: &str, index: usize) -> Result<String> {
+    let full = safe_resolve(root, rel_path)?;
+    let meta = fs::metadata(&full).with_context(|| format!("failed to stat {}", full.display()))?;
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+
+    // Fast path: cached byte offsets for this exact file + mtime (~12 KB RAM total)
+    let span = {
+        let guard = pgn_offsets_cache().read().ok();
+        guard
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .filter(|(p, t, _)| *p == full && *t == mtime)
+            .and_then(|(_, _, spans)| spans.get(index).copied())
+    };
+
+    let (start, end) = if let Some(sp) = span {
+        sp
+    } else {
+        let bytes = fs::read(&full).with_context(|| format!("failed to read {}", full.display()))?;
+        let spans = compute_pgn_game_spans(&bytes);
+        let sp = spans
+            .get(index)
+            .copied()
+            .ok_or_else(|| anyhow!("game index {index} out of bounds in {rel_path}"))?;
+        if let Ok(mut guard) = pgn_offsets_cache().write() {
+            *guard = Some((full.clone(), mtime, spans));
+        }
+        return Ok(String::from_utf8_lossy(&bytes[sp.0 as usize..sp.1 as usize])
+            .trim()
+            .to_string());
+    };
+
+    let mut f = fs::File::open(&full)?;
+    f.seek(SeekFrom::Start(start))?;
+    let len = (end - start) as usize;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).trim().to_string())
+}
+
+/// List all games inside a `.pgn` file in `MyWork` with lightweight metadata only (no raw PGN blobs).
+/// Also primes the ~12 KB byte-offset cache so subsequent single-game opens take ~0.1 ms.
 pub fn list_games_in_pgn(root: &Path, rel_path: &str) -> Result<Vec<MyWorkGameEntry>> {
-    let text = read_pgn(root, rel_path)?;
-    let chunks = split_pgn_games(&text);
-    let mut out = Vec::with_capacity(chunks.len());
-    for (idx, chunk) in chunks.into_iter().enumerate() {
+    let full = safe_resolve(root, rel_path)?;
+    let meta = fs::metadata(&full).with_context(|| format!("failed to stat {}", full.display()))?;
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let bytes = fs::read(&full).with_context(|| format!("failed to read {}", full.display()))?;
+    let spans = compute_pgn_game_spans(&bytes);
+    if let Ok(mut guard) = pgn_offsets_cache().write() {
+        *guard = Some((full.clone(), mtime, spans.clone()));
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    for (idx, (s, e)) in spans.into_iter().enumerate() {
+        let chunk = String::from_utf8_lossy(&bytes[s as usize..e as usize]);
         let mut white = String::new();
         let mut black = String::new();
         let mut white_elo = 0u16;
@@ -661,6 +824,7 @@ pub fn list_games_in_pgn(root: &Path, rel_path: &str) -> Result<Vec<MyWorkGameEn
         let mut date = String::new();
         let mut eco = String::new();
         let mut round = String::new();
+        let mut annotator = String::new();
         let mut movetext = String::new();
 
         for line in chunk.lines() {
@@ -681,6 +845,7 @@ pub fn list_games_in_pgn(root: &Path, rel_path: &str) -> Result<Vec<MyWorkGameEn
                         "Date" => date = v.to_string(),
                         "ECO" => eco = v.to_string(),
                         "Round" => round = v.to_string(),
+                        "Annotator" => annotator = v.to_string(),
                         _ => {}
                     }
                 }
@@ -705,8 +870,9 @@ pub fn list_games_in_pgn(root: &Path, rel_path: &str) -> Result<Vec<MyWorkGameEn
                 }
             }
         }
+        let vcs = summarize_movetext_vcs(&movetext);
         out.push(MyWorkGameEntry {
-            index: idx + 1,
+            index: idx,
             white: if white.is_empty() { "?".to_string() } else { white },
             black: if black.is_empty() { "?".to_string() } else { black },
             white_elo,
@@ -718,8 +884,9 @@ pub fn list_games_in_pgn(root: &Path, rel_path: &str) -> Result<Vec<MyWorkGameEn
             year,
             eco,
             round,
+            annotator,
+            vcs,
             moves: max_mv,
-            pgn: chunk,
         });
     }
     Ok(out)

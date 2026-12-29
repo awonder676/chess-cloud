@@ -692,6 +692,42 @@ body[data-theme="light"] .board-tab-group { background: #00000006; }
 }
 .board-tab[draggable="true"] { cursor: grab; }
 .board-tab[draggable="true"]:active { cursor: grabbing; }
+.tabs-orient-btn {
+  margin-left: auto; flex: none; padding: 2px 7px; border-radius: 5px;
+  border: 1px solid transparent; background: transparent; color: var(--muted);
+  font-size: 13px; cursor: pointer;
+}
+.tabs-orient-btn:hover { background: #ffffff14; color: var(--ice); border-color: var(--line); }
+body[data-theme="light"] .tabs-orient-btn:hover { background: #e2e8f0; color: #111827; }
+
+/* Optional Vertical Side Tabs Mode (toggleable via ◧ button) */
+body.vertical-tabs {
+  display: grid !important;
+  grid-template-columns: 176px 1fr;
+  grid-template-rows: auto auto 1fr;
+}
+body.vertical-tabs > header { grid-column: 1 / -1; grid-row: 1; }
+body.vertical-tabs > #warningBanner { grid-column: 1 / -1; grid-row: 2; }
+body.vertical-tabs > #boardsBar {
+  grid-column: 1; grid-row: 3;
+  flex-direction: column; align-items: stretch; justify-content: flex-start;
+  height: auto; border-bottom: none; border-right: 1px solid var(--line);
+  padding: 6px; gap: 5px; overflow-y: auto; overflow-x: hidden;
+}
+body.vertical-tabs > #boardsBar .boards-list {
+  flex-direction: column; align-items: stretch; gap: 5px; overflow: visible;
+}
+body.vertical-tabs > #boardsBar .board-tab-group {
+  flex-direction: column; align-items: stretch; padding: 4px; gap: 3px;
+  border-bottom: none; border-left: 2.5px solid var(--grp-color, #7c3aed);
+}
+body.vertical-tabs > #boardsBar .board-group-pill { text-align: left; }
+body.vertical-tabs > #boardsBar .board-tab { width: 100%; justify-content: space-between; }
+body.vertical-tabs > #boardsBar .board-home-tab { width: 100%; justify-content: flex-start; }
+body.vertical-tabs > #boardsBar .board-add-btn { width: 100%; justify-content: center; }
+body.vertical-tabs > #boardsBar .tabs-orient-btn { margin-left: 0; margin-top: auto; width: 100%; text-align: center; }
+body.vertical-tabs > #workspace,
+body.vertical-tabs > #databasesView { grid-column: 2; grid-row: 3; min-width: 0; }
 
 /* Resizable Database Table Column Headers */
 .games-table.resizable-table { table-layout: fixed; width: max-content; min-width: 100%; }
@@ -1019,7 +1055,10 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 
   height: 24px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line);
   background: #141414; color: var(--ice); font-size: 12px; width: 150px;
 }
-.dbm-list-wrap, .dbm-preview-table-wrap { flex: 1; overflow: auto; min-height: 0; }
+.dbm-list-wrap, .dbm-preview-table-wrap { flex: 1; overflow: auto; min-height: 0; overflow-anchor: none; }
+#dbmPreviewTable tbody tr:not(.virt-spacer) { height: 24px; }
+#dbmPreviewTable tbody tr:not(.virt-spacer) td { padding: 0 5px; height: 24px; line-height: 23px; box-sizing: border-box; }
+#dbmPreviewTable tbody tr.virt-spacer, #dbmPreviewTable tbody tr.virt-spacer:hover { background: transparent !important; border: none !important; pointer-events: none; }
 .dbm-table tbody tr.active-row { background: #2563eb40; }
 .dbm-preview-left { flex: 1; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .dbm-preview-right {

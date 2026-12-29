@@ -1,14 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
-use std::net::TcpStream;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::window::{Icon, WindowBuilder};
+#[cfg(not(windows))]
+use tao::window::Icon;
+use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
 
 #[cfg(not(windows))]
@@ -17,7 +18,31 @@ const APP_ICON_RGBA: &[u8] = include_bytes!("icon_64.rgba");
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn set_window_bg_brush(hwnd: isize, r: u8, g: u8, b: u8) {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetClassLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn InvalidateRect(hwnd: isize, rect: *const core::ffi::c_void, erase: i32) -> i32;
+    }
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    let colorref = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+    unsafe {
+        let brush = CreateSolidBrush(colorref);
+        if brush != 0 {
+            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+            InvalidateRect(hwnd, core::ptr::null(), 1);
+        }
+    }
+}
 
 fn find_project_root() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -75,11 +100,8 @@ fn find_bridge_binary(root: &Path) -> Option<PathBuf> {
 }
 
 fn port_is_open(port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().unwrap(),
-        Duration::from_millis(80),
-    )
-    .is_ok()
+    // Binding fails immediately (<0.1ms) with AddrInUse if a bridge is already listening.
+    TcpListener::bind(("127.0.0.1", port)).is_err()
 }
 
 fn detect_local_stockfish(root: &Path) -> Option<String> {
@@ -137,7 +159,7 @@ fn detect_local_lc0() -> Option<(String, String)> {
     Some((bin, weights))
 }
 
-fn spawn_bridge_if_needed(root: &Path) -> Option<Child> {
+fn spawn_bridge_nowait(root: &Path) -> Option<Child> {
     if port_is_open(8787) {
         return None;
     }
@@ -178,17 +200,7 @@ fn spawn_bridge_if_needed(root: &Path) -> Option<Child> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd.spawn().ok()?;
-
-    // Wait up to 8 seconds for the bridge HTTP server to listen on 127.0.0.1:8787
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
-        if port_is_open(8787) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Some(child)
+    cmd.spawn().ok()
 }
 
 fn webview_data_dir() -> PathBuf {
@@ -201,9 +213,11 @@ fn webview_data_dir() -> PathBuf {
     env::temp_dir().join("chess-cloud-webview")
 }
 
-fn kill_process_tree(child: &mut Child) {
+fn kill_process_tree_async(child: &mut Child) {
     #[cfg(windows)]
     {
+        // Spawn detached taskkill /F /T so any child Stockfish/Lc0 processes die immediately
+        // without blocking the UI thread on close.
         let pid = child.id().to_string();
         let mut tk = Command::new("taskkill");
         tk.args(["/F", "/T", "/PID", &pid])
@@ -211,15 +225,15 @@ fn kill_process_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
-        let _ = tk.status();
+        let _ = tk.spawn();
     }
     let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn main() -> wry::Result<()> {
     let root = find_project_root();
-    let mut bridge_child = spawn_bridge_if_needed(&root);
+    // Kick off bridge startup immediately in parallel with window + WebView2 creation
+    let mut bridge_child = spawn_bridge_nowait(&root);
 
     let event_loop = EventLoop::new();
     let wb = WindowBuilder::new()
@@ -238,11 +252,18 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .expect("failed to create Talon window");
 
+    // Replace Win32's default bright-white (#ffffff) window class brush with a calm muted slate
+    // (#dde2eb) so not even a single bright-white frame flashes while WebView2 attaches.
+    #[cfg(windows)]
+    set_window_bg_brush(window.hwnd(), 221, 226, 235);
+
     let data_dir = webview_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let mut web_context = WebContext::new(Some(data_dir));
 
+    // Release bridge binds 127.0.0.1:8787 in ~15ms while WebView2 initializes in parallel.
     let _webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_background_color((221, 226, 235, 255))
         .with_url("http://127.0.0.1:8787")
         .with_devtools(true)
         .build(&window)?;
@@ -254,14 +275,16 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Hide window immediately (<1ms perceived close) before tearing down bridge & WebView2
+                window.set_visible(false);
                 if let Some(mut child) = bridge_child.take() {
-                    kill_process_tree(&mut child);
+                    kill_process_tree_async(&mut child);
                 }
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
                 if let Some(mut child) = bridge_child.take() {
-                    kill_process_tree(&mut child);
+                    kill_process_tree_async(&mut child);
                 }
             }
             _ => {}

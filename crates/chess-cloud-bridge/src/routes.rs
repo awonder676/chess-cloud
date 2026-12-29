@@ -140,6 +140,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/replace-game", post(post_mywork_replace_game))
         .route("/api/mywork/delete-games", post(post_mywork_delete_games))
         .route("/api/mywork/games", get(get_mywork_games))
+        .route("/api/mywork/game", get(get_mywork_game))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
         .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
@@ -715,6 +716,12 @@ struct MyWorkPathQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct MyWorkGameQuery {
+    path: String,
+    index: usize,
+}
+
+#[derive(Debug, Deserialize)]
 struct MyWorkFolderReq {
     path: String,
 }
@@ -898,6 +905,24 @@ async fn get_mywork_games(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(serde_json::json!({ "path": q.path, "games": games })))
+}
+
+async fn get_mywork_game(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkGameQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let path = q.path.clone();
+    let idx = q.index;
+    let pgn = tokio::task::spawn_blocking(move || mywork::get_game_in_pgn(&root, &path, idx))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": q.path, "index": idx, "pgn": pgn })))
 }
 
 async fn delete_mywork_item(
