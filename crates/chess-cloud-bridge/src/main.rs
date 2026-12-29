@@ -122,9 +122,14 @@ async fn main() -> Result<()> {
     let sf_hash_mb = env_u64("STOCKFISH_HASH_MB", 2048);
 
     let lc0_bin = env_string("LC0_BIN", "/usr/local/bin/lc0");
-    let lc0_weights = env_string("LC0_WEIGHTS", "/opt/chess-cloud/weights/bt4.pb.gz");
-    let lc0_backend = env_string("LC0_BACKEND", "cuda-auto");
-    let lc0_threads = env_u64("LC0_THREADS", 2);
+    let lc0_weights = env_string("LC0_WEIGHTS", "/opt/chess-cloud/weights/t1-256x10-contempt.pb.gz");
+    let lc0_weights_dir = PathBuf::from(env_string("LC0_WEIGHTS_DIR", "/opt/chess-cloud/weights"));
+    let lc0_backend = env_string("LC0_BACKEND", "blas");
+    let lc0_is_cpu = matches!(
+        lc0_backend.to_ascii_lowercase().as_str(),
+        "blas" | "eigen" | "onednn" | "cpu" | "dnnl" | "random"
+    );
+    let lc0_threads = env_u64("LC0_THREADS", if lc0_is_cpu { 4.min(sf_threads.max(1)) } else { 2 });
 
     let (events, _) = broadcast::channel::<BridgeEvent>(512);
 
@@ -257,6 +262,10 @@ async fn main() -> Result<()> {
         stockfish_b: Arc::new(Mutex::new(None)),
         sf_bin,
         sf_total_threads: Arc::new(Mutex::new(sf_threads)),
+        alloc_sf_threads: Arc::new(Mutex::new(sf_threads)),
+        alloc_lc0_threads: Arc::new(Mutex::new(lc0_threads)),
+        lc0_is_cpu,
+        lc0_weights_dir,
         sf_hash_mb,
         lc0: lc0.clone(),
         db,

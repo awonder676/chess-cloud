@@ -2820,6 +2820,46 @@ function scheduleEngineRender(engineId) {
   });
 }
 
+async function loadLc0WeightsList() {
+  const sel = $('lc0WeightsSelect');
+  if (!sel) return;
+  try {
+    const res = await apiFetch('/lc0/weights');
+    const list = res?.weights || [];
+    if (!list.length) {
+      sel.hidden = true;
+      return;
+    }
+    const prev = sel.value;
+    sel.innerHTML = '';
+    for (const w of list) {
+      const opt = document.createElement('option');
+      opt.value = w.path;
+      const label = w.name.replace(/\.pb\.gz$|\.pb$/i, '');
+      opt.textContent = `${label} (${w.size_mb}M)`;
+      sel.append(opt);
+    }
+    if (prev && list.some(w => w.path === prev)) sel.value = prev;
+    sel.hidden = false;
+  } catch {
+    sel.hidden = true;
+  }
+}
+
+$('lc0WeightsSelect')?.addEventListener('change', async () => {
+  const path = $('lc0WeightsSelect')?.value;
+  if (!path) return;
+  try {
+    await apiFetch('/engine/options', {
+      method: 'POST',
+      body: JSON.stringify({ engine: 'lc0', options: { WeightsFile: path } }),
+    });
+    toast(`Switched Lc0 net → ${path.split(/[\\/]/).pop()}`);
+  } catch (err) {
+    toast(`Failed to switch Lc0 net: ${err.message}`);
+  }
+});
+
 function connectBridge() {
   clearTimeout(wsReconnectTimer);
   if (ws) {
@@ -2848,6 +2888,7 @@ function connectBridge() {
   sock.onopen = () => {
     if (sock !== ws) return;
     updateConnectionUi(true, 'Connected');
+    loadLc0WeightsList();
     if (!analyzePaused) scheduleAnalyze();
   };
 

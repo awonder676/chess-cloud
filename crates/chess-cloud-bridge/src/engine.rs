@@ -98,6 +98,12 @@ impl UciEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Prevent OpenBLAS/OpenMP inside CPU Lc0 from spawning nproc threads per worker
+        // and choking Stockfish or other processes sharing the same box.
+        if cfg.id == EngineId::Lc0 {
+            cmd.env("OPENBLAS_NUM_THREADS", "1")
+                .env("OMP_NUM_THREADS", "1");
+        }
 
         let mut child = cmd
             .spawn()

@@ -19,8 +19,8 @@ on:
         description: "Lc0 git branch or tag"
         default: "master"
       lc0_weights_url:
-        description: "BT4 weights .pb.gz URL"
-        default: "https://storage.lczero.org/files/networks-contrib/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz"
+        description: "Compact Lc0 weights .pb.gz URL"
+        default: "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz"
 
 permissions:
   contents: read
@@ -68,6 +68,6 @@ jobs:
           build-args: |
             STOCKFISH_REF=${{ github.event.inputs.stockfish_ref || 'master' }}
             LC0_REF=${{ github.event.inputs.lc0_ref || 'master' }}
-            LC0_WEIGHTS_URL=${{ github.event.inputs.lc0_weights_url || 'https://storage.lczero.org/files/networks-contrib/BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz' }}
+            LC0_WEIGHTS_URL=${{ github.event.inputs.lc0_weights_url || 'https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -30,6 +30,10 @@ pub struct AppState {
     pub stockfish_b: Arc<Mutex<Option<Arc<UciEngine>>>>,
     pub sf_bin: String,
     pub sf_total_threads: Arc<Mutex<u64>>,
+    pub alloc_sf_threads: Arc<Mutex<u64>>,
+    pub alloc_lc0_threads: Arc<Mutex<u64>>,
+    pub lc0_is_cpu: bool,
+    pub lc0_weights_dir: PathBuf,
     pub sf_hash_mb: u64,
     pub lc0: Arc<UciEngine>,
     pub db: Option<Arc<DbReader>>,
@@ -94,6 +98,72 @@ impl AppState {
         }
         Err(StatusCode::UNAUTHORIZED)
     }
+
+    /// Automatic multi-engine / multi-process CPU budgeter.
+    /// Ensures `Stockfish A + Stockfish B + Lc0 <= sf_total_threads` so concurrent
+    /// engines on the same box never oversubscribe CPU cores or starve each other.
+    /// Only sends UCI `setoption name Threads` when an engine's allocation actually changes.
+    pub async fn rebalance_threads(
+        &self,
+        sf_active: bool,
+        lc0_active: bool,
+        compare_active: bool,
+    ) -> (u64, u64, u64) {
+        let total = (*self.sf_total_threads.lock().await).max(1);
+        let lc0_avail = self.lc0.state().await.available;
+        let lc0_on = lc0_active && lc0_avail;
+
+        let lc0_t: u64 = if !lc0_on {
+            0
+        } else if self.lc0_is_cpu {
+            if sf_active || compare_active {
+                // Co-running CPU Lc0 (T1-256x10 / Maia) with Stockfish:
+                // reserve ~25% of cores (clamped to 2..=8) so both run smoothly without thrashing.
+                (total / 4).clamp(2, 8).min(total.saturating_sub(1).max(1))
+            } else {
+                // Lc0 solo on CPU: cap at 16 threads to avoid BLAS contention on giant EPYC boxes.
+                (total / 2).clamp(2, 16).min(total)
+            }
+        } else {
+            // GPU Lc0 only needs 2 CPU search worker threads.
+            2.min(total)
+        };
+
+        let sf_budget = total.saturating_sub(lc0_t).max(1);
+        let (sf_a, sf_b) = if compare_active {
+            let a = (sf_budget / 2).max(1);
+            let b = sf_budget.saturating_sub(a).max(1);
+            (a, b)
+        } else if sf_active {
+            (sf_budget, 0)
+        } else {
+            (0, 0)
+        };
+
+        if sf_a > 0 {
+            let mut cur = self.alloc_sf_threads.lock().await;
+            if *cur != sf_a {
+                let _ = self
+                    .stockfish
+                    .set_options(&[("Threads".to_string(), sf_a.to_string())], None)
+                    .await;
+                *cur = sf_a;
+                info!(total, sf_a, sf_b, lc0_t, "Rebalanced Stockfish thread budget");
+            }
+        }
+        if lc0_t > 0 {
+            let mut cur = self.alloc_lc0_threads.lock().await;
+            if *cur != lc0_t {
+                let _ = self
+                    .lc0
+                    .set_options(&[("Threads".to_string(), lc0_t.to_string())], None)
+                    .await;
+                *cur = lc0_t;
+                info!(total, sf_a, sf_b, lc0_t, "Rebalanced Lc0 thread budget");
+            }
+        }
+        (sf_a, sf_b, lc0_t)
+    }
 }
 
 pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
@@ -127,6 +197,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/engine/options", post(post_engine_options))
         .route("/engine/unload", post(post_engine_unload))
         .route("/lc0/contempt", post(post_lc0_contempt))
+        .route("/lc0/weights", get(get_lc0_weights))
         .route("/session/extend", post(post_session_extend))
         .route("/session/timer", post(post_session_timer))
         .route("/shutdown", post(post_shutdown))
@@ -220,7 +291,12 @@ async fn post_analyze(
         pos.movetime_ms = req.movetime_ms;
     }
 
-    if engines.contains(&EngineId::Stockfish) {
+    let want_sf = engines.contains(&EngineId::Stockfish);
+    let want_lc0 = engines.contains(&EngineId::Lc0);
+    let compare_active = state.stockfish_b.lock().await.is_some();
+    state.rebalance_threads(want_sf, want_lc0, compare_active).await;
+
+    if want_sf {
         state
             .stockfish
             .start_analysis(
@@ -236,7 +312,7 @@ async fn post_analyze(
         let _ = state.stockfish.stop().await;
     }
 
-    if engines.contains(&EngineId::Lc0) {
+    if want_lc0 {
         state
             .lc0
             .start_analysis(
@@ -272,12 +348,25 @@ async fn post_engine_unload(
     let target = req.engine.as_deref().unwrap_or("all").to_ascii_lowercase();
     if target == "stockfish" || target == "all" {
         state.stockfish.unload().await;
+        *state.alloc_sf_threads.lock().await = 0;
         if let Some(eng_b) = state.stockfish_b.lock().await.take() {
             eng_b.unload().await;
         }
     }
     if target == "lc0" || target == "all" {
         state.lc0.unload().await;
+        *state.alloc_lc0_threads.lock().await = 0;
+        // If Stockfish is still running, hand Lc0's reserved cores back immediately
+        if state.stockfish.is_running().await {
+            let compare_active = state.stockfish_b.lock().await.is_some();
+            state.rebalance_threads(true, false, compare_active).await;
+            let pos = state.current_position.lock().await.clone();
+            let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
+            let _ = state
+                .stockfish
+                .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+                .await;
+        }
     }
     Ok(Json(state.status().await))
 }
@@ -326,7 +415,17 @@ async fn post_engine_options(
         for (k, v) in &opts {
             if k.eq_ignore_ascii_case("threads") {
                 if let Ok(t) = v.parse::<u64>() {
-                    *state.sf_total_threads.lock().await = t.max(1);
+                    let clamped = t.max(1);
+                    *state.sf_total_threads.lock().await = clamped;
+                    *state.alloc_sf_threads.lock().await = clamped;
+                }
+            }
+        }
+    } else if req.engine == EngineId::Lc0 {
+        for (k, v) in &opts {
+            if k.eq_ignore_ascii_case("threads") {
+                if let Ok(t) = v.parse::<u64>() {
+                    *state.alloc_lc0_threads.lock().await = t.max(1);
                 }
             }
         }
@@ -405,22 +504,17 @@ async fn post_compare_start(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
 
-    let mut total = *state.sf_total_threads.lock().await;
     if let Some(t) = req.total_threads {
         if t >= 1 {
-            total = t;
             *state.sf_total_threads.lock().await = t;
         }
     }
-    let half = (total / 2).max(1);
     let mpv = req.multipv.unwrap_or(3).clamp(1, 10);
-
-    // Split primary Stockfish to half threads so both engines share CPUs 50/50
     let sf_was_running = state.stockfish.is_running().await;
-    let _ = state
-        .stockfish
-        .set_options(&[("Threads".to_string(), half.to_string())], None)
-        .await;
+    let lc0_running = state.lc0.is_running().await;
+
+    // Budget across Stockfish A + Stockfish B + Lc0 without oversubscribing the box
+    let (sf_a, sf_b, lc0_t) = state.rebalance_threads(true, lc0_running, true).await;
     if sf_was_running {
         let pos = state.current_position.lock().await.clone();
         let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
@@ -430,13 +524,16 @@ async fn post_compare_start(
             .await;
     }
 
-    let eng_b = ensure_stockfish_b(&state, half, mpv).await;
+    let eng_b = ensure_stockfish_b(&state, sf_b, mpv).await;
+    let _ = eng_b
+        .set_options(&[("Threads".to_string(), sf_b.to_string())], None)
+        .await;
     let _ = eng_b
         .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None)
         .await;
 
-    info!(total, half, "Compare mode started with split-CPU dual Stockfish");
-    Ok(Json(serde_json::json!({ "ok": true, "threads_each": half })))
+    info!(sf_a, sf_b, lc0_t, "Compare mode started with balanced multi-engine CPU budget");
+    Ok(Json(serde_json::json!({ "ok": true, "threads_each": sf_b, "sf_a": sf_a, "sf_b": sf_b, "lc0": lc0_t })))
 }
 
 async fn post_compare_analyze(
@@ -472,12 +569,9 @@ async fn post_compare_stop(
         // Dropping `eng_b` kills the child process via kill_on_drop(true)
     }
 
-    let total = *state.sf_total_threads.lock().await;
     let sf_was_running = state.stockfish.is_running().await;
-    let _ = state
-        .stockfish
-        .set_options(&[("Threads".to_string(), total.to_string())], None)
-        .await;
+    let lc0_running = state.lc0.is_running().await;
+    let (sf_a, _, lc0_t) = state.rebalance_threads(true, lc0_running, false).await;
     if sf_was_running {
         let pos = state.current_position.lock().await.clone();
         let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
@@ -487,8 +581,35 @@ async fn post_compare_stop(
             .await;
     }
 
-    info!(total, "Compare mode stopped; restored full CPUs to primary Stockfish");
-    Ok(Json(serde_json::json!({ "ok": true, "threads_restored": total })))
+    info!(sf_a, lc0_t, "Compare mode stopped; rebalanced CPU budget");
+    Ok(Json(serde_json::json!({ "ok": true, "threads_restored": sf_a })))
+}
+
+async fn get_lc0_weights(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let mut nets: Vec<serde_json::Value> = Vec::new();
+    let dirs = [state.lc0_weights_dir.clone(), PathBuf::from("engines")];
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.ends_with(".pb.gz") || name.ends_with(".pb") {
+                    let size_mb = e.metadata().map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+                    nets.push(serde_json::json!({
+                        "name": name,
+                        "path": p.to_string_lossy(),
+                        "size_mb": (size_mb * 10.0).round() / 10.0,
+                    }));
+                }
+            }
+        }
+    }
+    nets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(Json(serde_json::json!({ "weights": nets })))
 }
 
 async fn post_lc0_contempt(

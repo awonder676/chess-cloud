@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Select fastest compatible Stockfish binary for this host CPU
+# Prevent OpenBLAS/OpenMP inside Lc0 from spawning nproc threads per worker and choking Stockfish
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+
+# Select fastest compatible Stockfish binary for this host CPU (all 3 share /usr/local/bin/nn-*.nnue)
 if [[ -z "${STOCKFISH_BIN:-}" ]]; then
     if grep -q "avx512_vnni" /proc/cpuinfo && grep -q "avx512bw" /proc/cpuinfo; then
         export STOCKFISH_BIN="/usr/local/bin/stockfish-vnni512"
@@ -22,6 +26,7 @@ if [[ -z "${STOCKFISH_HASH_MB:-}" ]]; then
 fi
 
 echo "[chess-cloud] Stockfish: ${STOCKFISH_BIN} (Hash=${STOCKFISH_HASH_MB}MB)"
+echo "[chess-cloud] Lc0:       ${LC0_BIN:-disabled} (Backend=${LC0_BACKEND:-blas}, Weights=${LC0_WEIGHTS:-none})"
 echo "[chess-cloud] Timer:     auto-shutdown=${AUTO_SHUTDOWN_MINUTES:-60}m, warning=${WARNING_LEAD_MINUTES:-5}m"
 
 exec /usr/local/bin/chess-cloud-bridge
