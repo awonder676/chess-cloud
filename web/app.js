@@ -6894,11 +6894,17 @@ async function connectToVastInstance(inst) {
     cfg.cloudUrl = res.local_url || 'http://127.0.0.1:8788';
     cfg.engineSource = 'cloud';
     writeJSON(STORAGE_CFG, cfg);
+    activeVastInstanceMeta = { ...inst, tunneled: true };
+    updateCloudInstanceBar();
     syncEngineSourceUi();
     startCloudHealthPoll(cfg.cloudUrl, inst.id);
     if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = false;
   } catch (err) {
     setVastBanner(`SSH tunnel error: ${err.message}`, true);
+    activeVastInstanceMeta = null;
+    updateCloudInstanceBar();
+    localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+    loadVastInstances();
   }
 }
 
@@ -6930,6 +6936,97 @@ function pollUntilInstanceRunning(contractId) {
       }
     } catch {}
   }, 2000);
+}
+
+let activeVastInstanceMeta = null; // { id, gpu_name, dph_total, geolocation, ssh_host, ssh_port }
+
+function updateCloudInstanceBar() {
+  const bar = $('cloudInstanceBar');
+  if (!bar) return;
+  const show = Boolean(activeVastInstanceMeta && (isCloudMode() || activeVastInstanceMeta.tunneled));
+  bar.hidden = !show;
+  if (!show) return;
+  const m = activeVastInstanceMeta;
+  const price = typeof m.dph_total === 'number' ? `$${m.dph_total.toFixed(3)}/hr` : '';
+  const loc = m.geolocation ? ` · ${m.geolocation}` : '';
+  if ($('cloudInstInfo')) {
+    $('cloudInstInfo').textContent = `☁ Vast #${m.id} · ${m.gpu_name || 'Cloud'} · ${price}${loc}`;
+  }
+}
+
+function estimateVastBootSeconds(o) {
+  const down = Math.max(40, Number(o.inet_down) || 250);
+  const disk = Math.max(80, Number(o.disk_bw) || 500);
+  const geo = String(o.geolocation || '').toLowerCase();
+  // ghcr.io CDN is fastest in US East/Midwest (e.g. Ohio, Virginia, Illinois, Texas, NY)
+  let regionFactor = 1.45;
+  if (/(ohio|virginia|illinois|texas|new york|pennsylvania|georgia|new jersey|north carolina|michigan|indiana|us\b|united states)/.test(geo)) {
+    regionFactor = /(ohio|virginia|illinois|indiana|pennsylvania|new york|new jersey|michigan)/.test(geo) ? 0.95 : 1.1;
+  } else if (/(canada|ca\b)/.test(geo)) {
+    regionFactor = 1.15;
+  } else if (/(germany|netherlands|uk|united kingdom|france|sweden|finland|poland|europe)/.test(geo)) {
+    regionFactor = 1.4;
+  } else if (/(asia|japan|korea|singapore|taiwan|india|australia)/.test(geo)) {
+    regionFactor = 1.75;
+  }
+  // ~2.6 GB compressed Docker image (~21,000 Mb) + disk unpack + ~16s container startup
+  const pullSecs = (21000 / down) * regionFactor;
+  const unpackSecs = 2800 / disk;
+  return Math.round(Math.max(22, pullSecs + unpackSecs + 16));
+}
+
+function formatBootEstHtml(secs) {
+  if (secs <= 55) return `<span class="c-sub boot-fast" title="Estimated first-boot time from ghcr.io">⚡ ~${secs}s boot</span>`;
+  if (secs <= 115) return `<span class="c-sub boot-med" title="Estimated first-boot time from ghcr.io">~${(secs / 60).toFixed(1)}m boot</span>`;
+  return `<span class="c-sub boot-slow" title="Estimated first-boot time from ghcr.io">~${Math.round(secs / 60)}m boot</span>`;
+}
+
+if ($('cloudQuickDisconnectBtn')) {
+  $('cloudQuickDisconnectBtn').onclick = async () => {
+    stopVastHealthPoll();
+    vastBootStartedAt = 0;
+    await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+    if (activeVastInstanceMeta) activeVastInstanceMeta.tunneled = false;
+    activeVastInstanceMeta = null;
+    updateCloudInstanceBar();
+    if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+    toast('Disconnected cloud SSH tunnel (switched to Local)');
+  };
+}
+if ($('cloudQuickStopBtn')) {
+  $('cloudQuickStopBtn').onclick = async () => {
+    const id = activeVastInstanceMeta?.id;
+    if (!id) return;
+    try {
+      stopVastHealthPoll();
+      await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+      await localApiFetch(`/api/vast/instances/${id}/stop`, { method: 'POST' });
+      activeVastInstanceMeta = null;
+      updateCloudInstanceBar();
+      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      toast(`⏸ Stopped Vast.ai #${id} (saved container, compute billing paused)`);
+    } catch (err) {
+      toast(`Stop failed: ${err.message}`);
+    }
+  };
+}
+if ($('cloudQuickDestroyBtn')) {
+  $('cloudQuickDestroyBtn').onclick = async () => {
+    const id = activeVastInstanceMeta?.id;
+    if (!id) return;
+    if (!window.confirm(`Permanently destroy Vast.ai instance #${id}? All billing stops immediately ($0/hr).`)) return;
+    try {
+      stopVastHealthPoll();
+      await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+      await localApiFetch(`/api/vast/instances/${id}`, { method: 'DELETE' });
+      activeVastInstanceMeta = null;
+      updateCloudInstanceBar();
+      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      toast(`✕ Destroyed Vast.ai #${id} ($0/hr)`);
+    } catch (err) {
+      toast(`Destroy failed: ${err.message}`);
+    }
+  };
 }
 
 async function loadVastOffers() {
@@ -6964,10 +7061,11 @@ async function loadVastOffers() {
       const downStr = o.inet_down >= 1000 ? `${(o.inet_down / 1000).toFixed(1)} Gbps` : `${Math.round(o.inet_down)} Mbps`;
       const diskStr = o.disk_bw >= 1000 ? `${(o.disk_bw / 1000).toFixed(1)} GB/s` : `${Math.round(o.disk_bw)} MB/s`;
       const threadsStr = o.cpu_cores ? `${Math.round(o.cpu_cores_effective)}/${o.cpu_cores}` : `${Math.round(o.cpu_cores_effective)}`;
+      const bootSecs = estimateVastBootSeconds(o);
       const paretoBadge = o.pareto ? ' <span class="st-pill running" title="Pareto-optimal on Speed, Cost, Closeness &amp; Boot Speed">★ Pareto</span>' : '';
       tr.innerHTML = `
         <td><b>${escHtml(o.cpu_name)}</b>${paretoBadge}<span class="c-sub">${escHtml(o.gpu_name)} · ${Math.round(o.cpu_ram_gb)} GB RAM</span></td>
-        <td>${escHtml(o.geolocation)}</td>
+        <td>${escHtml(o.geolocation)}${formatBootEstHtml(bootSecs)}</td>
         <td style="text-align:right;font-weight:650" title="≈ ${o.ducats_per_min.toFixed(3)} ChessBase Ducats/min">$${o.dph_total.toFixed(3)}</td>
         <td style="text-align:right;color:var(--win);font-weight:600">${o.est_sf_min}–${o.est_sf_max}</td>
         <td style="text-align:right">${escHtml(threadsStr)}</td>
@@ -7021,6 +7119,10 @@ async function loadVastInstances() {
       const st = (inst.actual_status || inst.intended_status || 'unknown').toLowerCase();
       const stClass = st === 'running' ? 'running' : (st === 'loading' || st === 'created' ? 'loading' : '');
       const isTunneled = data.tunnel?.running && data.tunnel?.instance_id === inst.id;
+      if (isTunneled) {
+        activeVastInstanceMeta = { ...inst, tunneled: true };
+        updateCloudInstanceBar();
+      }
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>#${inst.id}</td>

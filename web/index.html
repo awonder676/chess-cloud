@@ -338,6 +338,15 @@
         </div>
       </div>
 
+      <div id="cloudInstanceBar" class="cloud-inst-bar" hidden>
+        <span id="cloudInstInfo" class="cloud-inst-info">☁ Cloud Instance</span>
+        <div class="cloud-inst-actions">
+          <button type="button" id="cloudQuickDisconnectBtn" class="outline-btn" title="Close SSH tunnel and switch back to Local engines">🔌 Disconnect</button>
+          <button type="button" id="cloudQuickStopBtn" class="outline-btn" title="Stop Vast.ai instance (saves container &amp; halts GPU/CPU billing)">⏸ Stop (Save)</button>
+          <button type="button" id="cloudQuickDestroyBtn" class="outline-btn danger-btn" title="Permanently destroy Vast.ai instance ($0/hr)">✕ Destroy</button>
+        </div>
+      </div>
+
       <div class="dual-engines" id="dualEnginesGrid">
         <!-- Stockfish CPU Pane -->
         <div class="kib-pane" id="sfPane">
