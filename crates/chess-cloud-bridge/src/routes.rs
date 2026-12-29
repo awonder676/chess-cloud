@@ -1,5 +1,6 @@
 use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::mywork;
+use crate::vast;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
@@ -40,6 +41,7 @@ pub struct AppState {
     pub auth_token: Option<String>,
     pub vast_instance_id: Option<u64>,
     pub vast_api_key: Option<String>,
+    pub vast_tunnel: Arc<Mutex<vast::TunnelState>>,
     pub destroy_vast_on_shutdown: Arc<Mutex<bool>>,
 }
 
@@ -138,6 +140,16 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/games", get(get_mywork_games))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
+        .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
+        .route("/api/vast/offers", post(post_vast_offers))
+        .route("/api/vast/instances", get(get_vast_instances))
+        .route("/api/vast/rent", post(post_vast_rent))
+        .route("/api/vast/instances/{id}/start", post(post_vast_start))
+        .route("/api/vast/instances/{id}/stop", post(post_vast_stop))
+        .route("/api/vast/instances/{id}", delete(delete_vast_instance))
+        .route("/api/vast/tunnel/connect", post(post_vast_tunnel_connect))
+        .route("/api/vast/tunnel/disconnect", post(post_vast_tunnel_disconnect))
+        .route("/api/vast/tunnel/status", get(get_vast_tunnel_status))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -927,4 +939,286 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
 
     send_task.abort();
+}
+
+// --- Vast.ai Cloud Marketplace & Background SSH Tunnel Routes ---
+
+fn resolve_vast_key(state: &AppState) -> Result<String, (StatusCode, String)> {
+    vast::load_api_key(state.vast_api_key.as_deref(), &state.mywork_dir).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Vast.ai API key not configured. Paste it in the API Key tab.".to_string(),
+        )
+    })
+}
+
+async fn get_vast_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let key = vast::load_api_key(state.vast_api_key.as_deref(), &state.mywork_dir);
+    let mut t = state.vast_tunnel.lock().await;
+    let running = t.is_running();
+    Ok(Json(serde_json::json!({
+        "configured": key.is_some(),
+        "masked_key": key.as_deref().map(vast::mask_api_key),
+        "default_image": vast::DEFAULT_CLOUD_IMAGE,
+        "tunnel": {
+            "running": running,
+            "ssh_host": t.ssh_host,
+            "ssh_port": t.ssh_port,
+            "instance_id": t.instance_id,
+            "local_port": t.local_port,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveVastConfigReq {
+    api_key: String,
+}
+
+async fn post_vast_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveVastConfigReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    vast::save_api_key(&state.mywork_dir, &req.api_key)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let trimmed = req.api_key.trim();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "configured": !trimmed.is_empty(),
+        "masked_key": if trimmed.is_empty() { None } else { Some(vast::mask_api_key(trimmed)) },
+    })))
+}
+
+async fn post_vast_offers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(params): Json<vast::OfferSearchParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    let offers = vast::search_offers(&key, &params)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "offers": offers })))
+}
+
+async fn get_vast_instances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    let instances = vast::list_instances(&key)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut t = state.vast_tunnel.lock().await;
+    let running = t.is_running();
+    Ok(Json(serde_json::json!({
+        "instances": instances,
+        "tunnel": {
+            "running": running,
+            "ssh_host": t.ssh_host,
+            "ssh_port": t.ssh_port,
+            "instance_id": t.instance_id,
+            "local_port": t.local_port,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RentOfferReq {
+    offer_id: u64,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    disk_gb: Option<f64>,
+    #[serde(default)]
+    auto_shutdown_minutes: Option<u64>,
+}
+
+async fn post_vast_rent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RentOfferReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    let image = req
+        .image
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(vast::DEFAULT_CLOUD_IMAGE);
+    let res = vast::rent_offer(
+        &key,
+        req.offer_id,
+        image,
+        req.disk_gb.unwrap_or(8.0),
+        req.auto_shutdown_minutes.unwrap_or(60),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    // Track rented instance for local auto-destroy on app exit & hard safety timeout
+    if let Some(cid) = res.get("new_contract").and_then(|v| v.as_u64()) {
+        let mins = req.auto_shutdown_minutes.unwrap_or(60).clamp(5, 360);
+        {
+            let mut t = state.vast_tunnel.lock().await;
+            if !t.managed_instances.contains(&cid) {
+                t.managed_instances.push(cid);
+            }
+        }
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(mins * 60)).await;
+            let still_managed = state_bg
+                .vast_tunnel
+                .lock()
+                .await
+                .managed_instances
+                .contains(&cid);
+            if still_managed {
+                if let Some(k) =
+                    vast::load_api_key(state_bg.vast_api_key.as_deref(), &state_bg.mywork_dir)
+                {
+                    warn!(instance_id = cid, mins, "Local safety timer expired — destroying Vast.ai instance");
+                    let _ = vast::destroy_instance(&k, cid).await;
+                    let mut t = state_bg.vast_tunnel.lock().await;
+                    t.managed_instances.retain(|&x| x != cid);
+                    if t.instance_id == Some(cid) {
+                        t.disconnect().await;
+                    }
+                }
+            }
+        });
+    }
+    Ok(Json(res))
+}
+
+async fn post_vast_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    let res = vast::set_instance_state(&key, id, "running")
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn post_vast_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    {
+        let mut t = state.vast_tunnel.lock().await;
+        if t.instance_id == Some(id) {
+            t.disconnect().await;
+        }
+    }
+    let res = vast::set_instance_state(&key, id, "stopped")
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn delete_vast_instance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let key = resolve_vast_key(&state)?;
+    {
+        let mut t = state.vast_tunnel.lock().await;
+        t.managed_instances.retain(|&x| x != id);
+        if t.instance_id == Some(id) {
+            t.disconnect().await;
+        }
+    }
+    let res = vast::destroy_instance(&key, id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct TunnelConnectReq {
+    ssh_host: String,
+    ssh_port: u16,
+    #[serde(default)]
+    instance_id: Option<u64>,
+    #[serde(default)]
+    local_port: Option<u16>,
+}
+
+async fn post_vast_tunnel_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TunnelConnectReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let local_port = req.local_port.unwrap_or(8788);
+    let mut t = state.vast_tunnel.lock().await;
+    t.connect(req.ssh_host.clone(), req.ssh_port, req.instance_id, local_port)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "local_url": format!("http://127.0.0.1:{local_port}"),
+        "ssh_host": req.ssh_host,
+        "ssh_port": req.ssh_port,
+        "instance_id": req.instance_id,
+    })))
+}
+
+async fn post_vast_tunnel_disconnect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    state.vast_tunnel.lock().await.disconnect().await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn get_vast_tunnel_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let mut t = state.vast_tunnel.lock().await;
+    let running = t.is_running();
+    Ok(Json(serde_json::json!({
+        "running": running,
+        "ssh_host": t.ssh_host,
+        "ssh_port": t.ssh_port,
+        "instance_id": t.instance_id,
+        "local_port": t.local_port,
+    })))
 }

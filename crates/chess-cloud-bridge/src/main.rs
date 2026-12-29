@@ -1,6 +1,7 @@
 mod engine;
 mod mywork;
 mod routes;
+mod vast;
 mod watchdog;
 
 use anyhow::Result;
@@ -237,6 +238,7 @@ async fn main() -> Result<()> {
         auth_token,
         vast_instance_id,
         vast_api_key: vast_api_key.clone(),
+        vast_tunnel: Arc::new(Mutex::new(vast::TunnelState::default())),
         destroy_vast_on_shutdown: Arc::new(Mutex::new(true)),
     };
 
@@ -272,9 +274,26 @@ async fn main() -> Result<()> {
         })
         .await?;
 
-    // Cleanly terminate engine processes.
+    // Cleanly terminate engine processes and any active SSH tunnel.
     stockfish.quit().await;
     lc0.quit().await;
+    let managed_to_destroy: Vec<u64> = {
+        let mut t = state.vast_tunnel.lock().await;
+        t.disconnect().await;
+        if t.auto_destroy_on_exit {
+            std::mem::take(&mut t.managed_instances)
+        } else {
+            Vec::new()
+        }
+    };
+    if !managed_to_destroy.is_empty() {
+        if let Some(k) = vast::load_api_key(vast_api_key.as_deref(), &state.mywork_dir) {
+            for cid in managed_to_destroy {
+                warn!(instance_id = cid, "Auto-destroying Vast.ai instance on app exit");
+                let _ = vast::destroy_instance(&k, cid).await;
+            }
+        }
+    }
 
     // If configured with Vast.ai credentials and requested, destroy the Vast.ai instance so billing stops.
     let should_destroy = *state.destroy_vast_on_shutdown.lock().await;

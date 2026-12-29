@@ -4334,15 +4334,285 @@ $('importForm').onsubmit = e => {
   }
 };
 
-// Cloud / Vast.ai SSH Dialog tabs & tunnel helper
-for (const btn of document.querySelectorAll('[data-conntab]')) {
-  btn.onclick = () => {
-    const t = btn.dataset.conntab;
-    for (const b of document.querySelectorAll('[data-conntab]')) b.classList.toggle('active', b === btn);
-    $('connTabSsh').hidden = t !== 'ssh';
-    $('connTabApi').hidden = t !== 'api';
-  };
+// Cloud / Vast.ai API Marketplace, Instances & Auto-Tunnel Dialog
+let vastKeyConfigured = false;
+let vastPollTimer = null;
+
+async function localApiFetch(path, opts = {}) {
+  const res = await fetch(`${localBaseUrl()}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(txt || `HTTP ${res.status}`);
+  }
+  return res.json();
 }
+
+function setVastBanner(msg, isError = false) {
+  const el = $('vastBanner');
+  if (!el) return;
+  if (!msg) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.textContent = msg;
+  el.style.borderColor = isError ? '#e06c7588' : '#3b82f666';
+}
+
+function setConnTab(t) {
+  for (const b of document.querySelectorAll('[data-conntab]')) {
+    b.classList.toggle('active', b.dataset.conntab === t);
+  }
+  $('connTabMarket').hidden = t !== 'market';
+  $('connTabInstances').hidden = t !== 'instances';
+  $('connTabSsh').hidden = t !== 'ssh';
+  if ($('connSubmitBtn')) $('connSubmitBtn').hidden = t !== 'ssh';
+  if (t === 'market' && vastKeyConfigured) loadVastOffers();
+  if (t === 'instances' && vastKeyConfigured) loadVastInstances();
+}
+
+for (const btn of document.querySelectorAll('[data-conntab]')) {
+  btn.onclick = () => setConnTab(btn.dataset.conntab);
+}
+
+async function loadVastConfig() {
+  try {
+    const data = await localApiFetch('/api/vast/config');
+    vastKeyConfigured = Boolean(data.configured);
+    if ($('vastKeyStatus')) {
+      $('vastKeyStatus').innerHTML = data.configured
+        ? `Saved (${escHtml(data.masked_key || '••••')}) in <code>data/.vast_api_key</code>`
+        : 'Stored locally in <code>data/.vast_api_key</code> (never uploaded or committed)';
+    }
+    if ($('vastDisconnectTunnelBtn')) {
+      $('vastDisconnectTunnelBtn').hidden = !data.tunnel?.running;
+    }
+    if (data.tunnel?.running) {
+      setVastBanner(`🔗 Background SSH tunnel active → root@${data.tunnel.ssh_host}:${data.tunnel.ssh_port} (localhost:${data.tunnel.local_port})`);
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function connectToVastInstance(inst) {
+  if (!inst.ssh_host || !inst.ssh_port) {
+    toast('Waiting for SSH endpoint from Vast.ai…');
+    return;
+  }
+  setVastBanner(`Opening background SSH tunnel to #${inst.id} (${inst.ssh_host}:${inst.ssh_port})…`);
+  try {
+    const res = await localApiFetch('/api/vast/tunnel/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        ssh_host: inst.ssh_host,
+        ssh_port: inst.ssh_port,
+        instance_id: inst.id,
+        local_port: 8788,
+      }),
+    });
+    stopBridgeAt(localBaseUrl());
+    cfg.cloudUrl = res.local_url || 'http://127.0.0.1:8788';
+    cfg.engineSource = 'cloud';
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineSourceUi();
+    setVastBanner(`✅ Tunnel open → ${cfg.cloudUrl}. Connecting to cloud Stockfish…`);
+    setTimeout(() => {
+      connectBridge();
+      toast(`Connected to Vast.ai #${inst.id} (${inst.gpu_name})`);
+    }, 1200);
+    if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = false;
+  } catch (err) {
+    setVastBanner(`SSH tunnel error: ${err.message}`, true);
+  }
+}
+
+function pollUntilInstanceRunning(contractId) {
+  if (vastPollTimer) clearInterval(vastPollTimer);
+  let tries = 0;
+  setVastBanner(`⏳ Provisioning instance #${contractId}… (usually 20–45s; you can keep analyzing locally)`);
+  vastPollTimer = setInterval(async () => {
+    tries++;
+    if (tries > 60) {
+      clearInterval(vastPollTimer);
+      vastPollTimer = null;
+      setVastBanner(`Timed out waiting for #${contractId}. Check My Instances.`, true);
+      return;
+    }
+    try {
+      const data = await localApiFetch('/api/vast/instances');
+      const inst = (data.instances || []).find(x => x.id === contractId);
+      if (!inst) return;
+      const st = (inst.actual_status || inst.intended_status || 'loading').toLowerCase();
+      setVastBanner(`⏳ Instance #${contractId}: ${st} (${inst.gpu_name}, ${Math.round(inst.cpu_cores_effective)} CPUs)…`);
+      if (st === 'running' && inst.ssh_host && inst.ssh_port) {
+        clearInterval(vastPollTimer);
+        vastPollTimer = null;
+        await connectToVastInstance(inst);
+        loadVastInstances();
+      }
+    } catch {}
+  }, 3000);
+}
+
+async function loadVastOffers() {
+  const tbody = $('vastOffersBody');
+  if (!tbody) return;
+  if (!vastKeyConfigured) {
+    tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px;text-align:center">Paste your Vast.ai API key in the <b>API Key &amp; Manual SSH</b> tab first.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px;text-align:center">Querying Vast.ai marketplace…</td></tr>';
+  try {
+    const data = await localApiFetch('/api/vast/offers', {
+      method: 'POST',
+      body: JSON.stringify({
+        min_cpus: Number($('vastMinCpus')?.value) || 16,
+        max_dph: Number($('vastMaxDph')?.value) || 0.75,
+        min_down_mbps: Number($('vastMinDown')?.value) || 0,
+        min_disk_bw: Number($('vastMinDisk')?.value) || 0,
+        verified_only: Boolean($('vastVerified')?.checked),
+        limit: 60,
+      }),
+    });
+    const offers = data.offers || [];
+    if (!offers.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px;text-align:center">No offers match these filters. Try raising Max $/hr or lowering Min Down/Disk.</td></tr>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const o of offers) {
+      const tr = document.createElement('tr');
+      const downStr = o.inet_down >= 1000 ? `${(o.inet_down / 1000).toFixed(1)} Gbps` : `${Math.round(o.inet_down)} Mbps`;
+      const diskStr = o.disk_bw >= 1000 ? `${(o.disk_bw / 1000).toFixed(1)} GB/s` : `${Math.round(o.disk_bw)} MB/s`;
+      const threadsStr = o.cpu_cores ? `${Math.round(o.cpu_cores_effective)}/${o.cpu_cores}` : `${Math.round(o.cpu_cores_effective)}`;
+      tr.innerHTML = `
+        <td><b>${escHtml(o.cpu_name)}</b><span class="c-sub">${escHtml(o.gpu_name)} · ${Math.round(o.cpu_ram_gb)} GB RAM</span></td>
+        <td>${escHtml(o.geolocation)}</td>
+        <td style="text-align:right;font-weight:650" title="≈ ${o.ducats_per_min.toFixed(3)} ChessBase Ducats/min">$${o.dph_total.toFixed(3)}</td>
+        <td style="text-align:right;color:var(--win);font-weight:600">${o.est_sf_min}–${o.est_sf_max}</td>
+        <td style="text-align:right">${escHtml(threadsStr)}</td>
+        <td style="text-align:right">${escHtml(downStr)}<span class="c-sub">${escHtml(diskStr)}</span></td>
+        <td style="text-align:right">${o.reliability.toFixed(1)}%</td>
+        <td style="text-align:right"><button type="button" class="primary-sm vast-rent-btn">▶ Launch</button></td>
+      `;
+      tr.querySelector('.vast-rent-btn').onclick = async () => {
+        if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\nSafety: Auto-destroys after 60 min or when you close chess-cloud.exe.`)) return;
+        try {
+          setVastBanner(`Renting offer #${o.id} ($${o.dph_total.toFixed(3)}/hr · ${o.cpu_name})…`);
+          const res = await localApiFetch('/api/vast/rent', {
+            method: 'POST',
+            body: JSON.stringify({ offer_id: o.id, disk_gb: 8.0, auto_shutdown_minutes: 60 }),
+          });
+          const cid = res.new_contract;
+          toast(`Launched Vast.ai instance #${cid || ''}!`);
+          setConnTab('instances');
+          if (cid) pollUntilInstanceRunning(cid);
+          else loadVastInstances();
+        } catch (err) {
+          setVastBanner(`Launch failed: ${err.message}`, true);
+        }
+      };
+      frag.append(tr);
+    }
+    tbody.replaceChildren(frag);
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--danger);padding:14px;text-align:center">${escHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function loadVastInstances() {
+  const tbody = $('vastInstancesBody');
+  if (!tbody) return;
+  if (!vastKeyConfigured) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);padding:14px;text-align:center">Paste your Vast.ai API key in <b>API Key &amp; Manual SSH</b> first.</td></tr>';
+    return;
+  }
+  try {
+    const data = await localApiFetch('/api/vast/instances');
+    const list = data.instances || [];
+    if ($('vastInstCount')) $('vastInstCount').textContent = String(list.length);
+    if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = !data.tunnel?.running;
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);padding:14px;text-align:center">No active or resting Vast.ai instances. Launch one from the Marketplace tab!</td></tr>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const inst of list) {
+      const st = (inst.actual_status || inst.intended_status || 'unknown').toLowerCase();
+      const stClass = st === 'running' ? 'running' : (st === 'loading' || st === 'created' ? 'loading' : '');
+      const isTunneled = data.tunnel?.running && data.tunnel?.instance_id === inst.id;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>#${inst.id}</td>
+        <td><span class="st-pill ${stClass}">${escHtml(st)}</span>${isTunneled ? ' <span class="st-pill running">tunneled</span>' : ''}</td>
+        <td><b>${escHtml(inst.gpu_name)}</b><span class="c-sub">${Math.round(inst.cpu_cores_effective)} CPUs · ${Math.round(inst.cpu_ram > 1024 ? inst.cpu_ram / 1024 : inst.cpu_ram)} GB RAM</span></td>
+        <td style="text-align:right;font-weight:650">$${(inst.dph_total || 0).toFixed(3)}</td>
+        <td style="font-family:Menlo,monospace;font-size:11px">${inst.ssh_host ? escHtml(`${inst.ssh_host}:${inst.ssh_port}`) : '—'}</td>
+        <td style="text-align:right;white-space:nowrap">
+          ${st === 'running' ? '<button type="button" class="primary-sm vi-conn">🔗 Connect</button> <button type="button" class="outline-btn vi-stop">⏸ Stop</button>' : '<button type="button" class="primary-sm vi-start">▶ Start</button>'}
+          <button type="button" class="outline-btn danger-btn vi-del" title="Destroy instance to stop all billing">✕ Destroy</button>
+        </td>
+      `;
+      tr.querySelector('.vi-conn')?.addEventListener('click', () => connectToVastInstance(inst));
+      tr.querySelector('.vi-start')?.addEventListener('click', async () => {
+        try {
+          await localApiFetch(`/api/vast/instances/${inst.id}/start`, { method: 'POST' });
+          toast(`Starting #${inst.id}…`);
+          pollUntilInstanceRunning(inst.id);
+        } catch (err) { setVastBanner(err.message, true); }
+      });
+      tr.querySelector('.vi-stop')?.addEventListener('click', async () => {
+        try {
+          await localApiFetch(`/api/vast/instances/${inst.id}/stop`, { method: 'POST' });
+          toast(`Stopped #${inst.id}`);
+          loadVastInstances();
+        } catch (err) { setVastBanner(err.message, true); }
+      });
+      tr.querySelector('.vi-del')?.addEventListener('click', async () => {
+        if (!confirm(`Destroy Vast.ai instance #${inst.id}? This stops all billing immediately.`)) return;
+        try {
+          await localApiFetch(`/api/vast/instances/${inst.id}`, { method: 'DELETE' });
+          toast(`Destroyed #${inst.id}`);
+          loadVastInstances();
+        } catch (err) { setVastBanner(err.message, true); }
+      });
+      frag.append(tr);
+    }
+    tbody.replaceChildren(frag);
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--danger);padding:14px;text-align:center">${escHtml(err.message)}</td></tr>`;
+  }
+}
+
+$('vastSaveKeyBtn')?.addEventListener('click', async () => {
+  const key = $('vastApiKeyInput').value.trim();
+  try {
+    const res = await localApiFetch('/api/vast/config', {
+      method: 'POST',
+      body: JSON.stringify({ api_key: key }),
+    });
+    vastKeyConfigured = Boolean(res.configured);
+    $('vastApiKeyInput').value = '';
+    await loadVastConfig();
+    toast(vastKeyConfigured ? 'Saved Vast.ai API key locally!' : 'Cleared Vast.ai API key');
+    if (vastKeyConfigured) setConnTab('market');
+  } catch (err) {
+    setVastBanner(`Failed to save API key: ${err.message}`, true);
+  }
+});
+
+$('vastRefreshOffersBtn')?.addEventListener('click', loadVastOffers);
+$('vastRefreshInstBtn')?.addEventListener('click', loadVastInstances);
+$('vastDisconnectTunnelBtn')?.addEventListener('click', async () => {
+  await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+  $('vastDisconnectTunnelBtn').hidden = true;
+  setVastBanner('');
+  toast('Disconnected background SSH tunnel');
+  loadVastInstances();
+});
+
 $('sshPasteInput').oninput = () => {
   const raw = $('sshPasteInput').value.trim();
   const portMatch = raw.match(/-p\s+(\d+)/);
@@ -4362,20 +4632,22 @@ $('copySshTunnelBtn').onclick = () => {
 };
 
 if ($('cloudTimerChip')) {
-  $('cloudTimerChip').onclick = () => {
+  $('cloudTimerChip').onclick = async () => {
     $('bridgeUrlInput').value = cfg.cloudUrl || cfg.bridgeUrl || 'http://127.0.0.1:8788';
     $('bridgeTokenInput').value = cfg.bridgeToken || '';
-    for (const b of document.querySelectorAll('[data-conntab]')) b.classList.toggle('active', b.dataset.conntab === 'api');
-    $('connTabSsh').hidden = true;
-    $('connTabApi').hidden = false;
+    await loadVastConfig();
+    setConnTab('ssh');
     $('connDialog').showModal();
   };
 }
 
-$('connBtn').onclick = () => {
+$('connBtn').onclick = async () => {
   $('bridgeUrlInput').value = cfg.cloudUrl || cfg.bridgeUrl || 'http://127.0.0.1:8788';
   $('bridgeTokenInput').value = cfg.bridgeToken || '';
+  const data = await loadVastConfig();
+  setConnTab(data?.configured ? 'market' : 'ssh');
   $('connDialog').showModal();
+  if (data?.configured) loadVastInstances();
 };
 $('connForm').onsubmit = e => {
   e.preventDefault();

@@ -881,6 +881,39 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 
 .mini-mv.active { background: var(--accent); color: #fff; }
 
 /* Compact Dialogs, Save As & Setup Board */
+.dialog-cloud { width: min(96vw, 960px); padding: 14px 16px; }
+.dialog-cloud label { margin-top: 4px; font-size: 11.5px; }
+.dialog-cloud input { margin-top: 2px; padding: 4px 7px; font-size: 12px; }
+.cloud-filter-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 8px; background: #141414; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px;
+}
+.cloud-filter-bar label { margin: 0; display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+.cloud-filter-bar input[type="number"] { width: 78px; }
+.cloud-table-wrap {
+  max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 6px;
+  scrollbar-width: thin; scrollbar-color: #3a3a3a transparent;
+}
+.cloud-table td { max-width: 280px; padding: 4px 7px; }
+.cloud-table .c-sub { display: block; font-size: 11px; color: var(--muted); }
+.cloud-status-bar {
+  padding: 6px 10px; margin-bottom: 8px; border-radius: 6px; font-size: 12px; font-weight: 550;
+  background: var(--accent-soft); border: 1px solid #3b82f666; color: var(--ice);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.tab-cnt {
+  display: inline-block; padding: 0 5px; margin-left: 3px; border-radius: 999px;
+  background: #ffffff1a; font-size: 10.5px; font-weight: 650;
+}
+.st-pill {
+  display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600;
+  background: #2a2a2a; color: var(--muted); text-transform: lowercase;
+}
+.st-pill.running { background: #16a34a2e; color: #4ade80; }
+.st-pill.loading { background: #d977062e; color: #fbbf24; }
+body[data-theme="light"] .cloud-filter-bar { background: #f3f5f8; }
+body[data-theme="light"] .st-pill.running { background: #dcfce7; color: #166534; }
+body[data-theme="light"] .st-pill.loading { background: #fef3c7; color: #92400e; }
 .dialog-wide { width: min(95vw, 540px); padding: 14px 16px; }
 .dialog-compact { width: min(95vw, 500px); padding: 13px 15px; }
 .dialog-compact label { margin-top: 6px; font-size: 12px; }

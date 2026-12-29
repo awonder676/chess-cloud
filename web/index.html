@@ -647,36 +647,102 @@
   </form>
 </dialog>
 
-<!-- Cloud / Vast.ai SSH Connection Dialog -->
-<dialog id="connDialog">
+<!-- Cloud Engine Marketplace & Vast.ai API Dialog -->
+<dialog id="connDialog" class="dialog-cloud">
   <form id="connForm">
-    <h2>Cloud Engine &amp; Vast.ai SSH</h2>
-    <div class="seg-tabs" style="margin-bottom:10px">
-      <button type="button" class="seg-tab active" data-conntab="ssh">Manual Vast.ai SSH</button>
-      <button type="button" class="seg-tab" data-conntab="api">Bridge &amp; Timer</button>
+    <div class="dlg-head">
+      <h2>☁ Cloud Engines (Vast.ai)</h2>
+      <div class="seg-tabs">
+        <button type="button" class="seg-tab active" data-conntab="market">Marketplace</button>
+        <button type="button" class="seg-tab" data-conntab="instances">My Instances <span id="vastInstCount" class="tab-cnt">0</span></button>
+        <button type="button" class="seg-tab" data-conntab="ssh">API Key &amp; Manual SSH</button>
+      </div>
     </div>
 
-    <div id="connTabSsh">
-      <label>Paste Vast.ai SSH Command or Host:Port <span>e.g. <code>ssh -p 12345 root@ssh4.vast.ai</code></span>
+    <div id="vastBanner" class="cloud-status-bar" hidden></div>
+
+    <!-- Tab 1: ChessBase-style Cloud Engine Marketplace -->
+    <div id="connTabMarket">
+      <div class="cloud-filter-bar">
+        <label>Min CPUs<input id="vastMinCpus" type="number" min="4" max="384" step="8" value="16"></label>
+        <label>Max $/hr<input id="vastMaxDph" type="number" min="0.05" max="10" step="0.05" value="0.75"></label>
+        <label>Min Down (Mbps)<input id="vastMinDown" type="number" min="0" max="10000" step="100" value="500"></label>
+        <label>Min Disk (MB/s)<input id="vastMinDisk" type="number" min="0" max="20000" step="250" value="500"></label>
+        <label class="cbox" style="margin-top:14px"><input id="vastVerified" type="checkbox" checked>Verified</label>
+        <button type="button" id="vastRefreshOffersBtn" class="primary-sm" style="margin-left:auto;margin-top:12px">↻ Refresh</button>
+      </div>
+      <div class="cloud-table-wrap">
+        <table class="games-table cloud-table">
+          <thead>
+            <tr>
+              <th>Machine (CPU · GPU · RAM)</th>
+              <th>Location</th>
+              <th style="text-align:right">$/hr</th>
+              <th style="text-align:right">Est. MN/s</th>
+              <th style="text-align:right">Threads</th>
+              <th style="text-align:right">Down / Disk</th>
+              <th style="text-align:right">Rel.</th>
+              <th style="text-align:right">Action</th>
+            </tr>
+          </thead>
+          <tbody id="vastOffersBody">
+            <tr><td colspan="8" style="color:var(--muted);padding:14px;text-align:center">Add your Vast.ai API key in <b>API Key &amp; Manual SSH</b> or click <b>↻ Refresh</b>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Tab 2: My Active / Resting Instances -->
+    <div id="connTabInstances" hidden>
+      <div class="cloud-filter-bar" style="justify-content:space-between">
+        <span class="note" style="margin:0">Active &amp; stopped Vast.ai instances on your account. Connect opens a silent background SSH tunnel automatically.</span>
+        <div style="display:flex;gap:6px">
+          <button type="button" id="vastDisconnectTunnelBtn" class="outline-btn" hidden>Disconnect Tunnel</button>
+          <button type="button" id="vastRefreshInstBtn" class="primary-sm">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="cloud-table-wrap">
+        <table class="games-table cloud-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Status</th>
+              <th>Machine</th>
+              <th style="text-align:right">$/hr</th>
+              <th>SSH Endpoint</th>
+              <th style="text-align:right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="vastInstancesBody">
+            <tr><td colspan="6" style="color:var(--muted);padding:14px;text-align:center">Click <b>↻ Refresh</b> to load your Vast.ai instances.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Tab 3: API Key, Manual SSH & Bridge Timer -->
+    <div id="connTabSsh" hidden>
+      <label>Vast.ai API Key <span id="vastKeyStatus">Stored locally in <code>data/.vast_api_key</code> (never uploaded or committed)</span>
+        <div class="comment-row" style="margin-top:5px">
+          <input id="vastApiKeyInput" type="password" placeholder="Paste your Vast.ai API key from cloud.vast.ai/account/" autocomplete="off">
+          <button type="button" id="vastSaveKeyBtn" class="primary" style="min-height:28px;padding:2px 12px">Save Key</button>
+        </div>
+      </label>
+      <hr style="border:0;border-top:1px solid var(--line);margin:12px 0">
+      <label>Manual Vast.ai SSH Command or Host:Port <span>Optional fallback if you prefer running SSH yourself</span>
         <input id="sshPasteInput" type="text" placeholder="ssh -p 12345 root@ssh4.vast.ai" autocomplete="off">
       </label>
-      <label>SSH Tunnel Command (run in PowerShell to connect)
+      <label>SSH Tunnel Command
         <div class="comment-row" style="margin-top:5px">
           <input id="sshTunnelOut" type="text" readonly placeholder="Paste Vast.ai SSH string above…">
           <button type="button" id="copySshTunnelBtn" style="border:1px solid var(--line);background:var(--lift)">Copy</button>
         </div>
       </label>
-      <p class="note">Once the tunnel is open in PowerShell, click <b>Connect</b> below (defaults to <code>http://127.0.0.1:8787</code>). Tip: with your Vast.ai API key in <code>.env</code>, <code>chess-cloud up</code> automates spinning up and gives you this command directly.</p>
-    </div>
-
-    <div id="connTabApi" hidden>
-      <label>Bridge URL <span>Leave blank for current host (<code>http://127.0.0.1:8787</code>)</span>
-        <input id="bridgeUrlInput" type="url" placeholder="http://127.0.0.1:8787">
-      </label>
-      <label>Bearer Token <span>Optional (only if BRIDGE_TOKEN is set)</span>
-        <input id="bridgeTokenInput" type="password" placeholder="Optional">
-      </label>
-      <div id="sessionStrip" class="session-strip" style="margin-top:12px">
+      <div class="grid-2" style="margin-top:8px">
+        <label>Cloud Bridge URL<input id="bridgeUrlInput" type="url" placeholder="http://127.0.0.1:8788"></label>
+        <label>Bearer Token<input id="bridgeTokenInput" type="password" placeholder="Optional"></label>
+      </div>
+      <div id="sessionStrip" class="session-strip" style="margin-top:10px">
         <svg><use href="#clock"/></svg>
         <span id="timerLabel">Auto-off: offline</span>
         <button type="button" id="extendBtn">+60m</button>
@@ -685,9 +751,9 @@
       </div>
     </div>
 
-    <footer>
+    <footer style="margin-top:10px">
       <button type="button" data-close>Close</button>
-      <button type="submit" class="primary">Connect</button>
+      <button type="submit" class="primary" id="connSubmitBtn">Connect Manual URL</button>
     </footer>
   </form>
 </dialog>

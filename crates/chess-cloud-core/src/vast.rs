@@ -22,6 +22,8 @@ pub struct VastOffer {
     #[serde(default)]
     pub cpu_name: Option<String>,
     #[serde(default)]
+    pub cpu_cores: Option<u32>,
+    #[serde(default)]
     pub cpu_cores_effective: f64,
     #[serde(default)]
     pub cpu_ram: f64,
@@ -40,12 +42,49 @@ pub struct VastOffer {
     #[serde(default)]
     pub inet_down: Option<f64>,
     #[serde(default)]
+    pub inet_up: Option<f64>,
+    #[serde(default)]
+    pub disk_bw: Option<f64>,
+    #[serde(default)]
     pub cuda_max_good: Option<f64>,
 }
 
 impl VastOffer {
     pub fn ducats_per_min(&self) -> f64 {
         dollars_per_hour_to_ducats_per_min(self.dph_total)
+    }
+
+    /// Rough Stockfish NNUE MN/s range estimate based on CPU architecture & effective threads.
+    pub fn estimated_sf_mnps_range(&self) -> (u32, u32) {
+        let threads = self.cpu_cores_effective.max(1.0);
+        let name = self.cpu_name.as_deref().unwrap_or("").to_ascii_lowercase();
+        // Per-thread MN/s multipliers (low, high)
+        let (lo, hi) = if name.contains("9995") || name.contains("9985") || name.contains("9654") || name.contains("9754") || name.contains("9554") || name.contains("9354") || name.contains("epyc 9") {
+            (1.25, 1.85) // Zen 4/5 AVX-512 / VNNI512
+        } else if name.contains("7995") || name.contains("7985") || name.contains("7975") || name.contains("7965") || name.contains("7950") || name.contains("9950") {
+            (1.30, 1.90) // Zen 4/5 Threadripper/Ryzen
+        } else if name.contains("5995") || name.contains("5975") || name.contains("5965") || name.contains("7763") || name.contains("7713") || name.contains("7b13") || name.contains("7c13") || name.contains("7j13") || name.contains("7y83") {
+            (0.85, 1.25) // Zen 3 Milan / Threadripper PRO 5000
+        } else if name.contains("3990") || name.contains("3970") || name.contains("7742") || name.contains("7662") || name.contains("7k62") || name.contains("7v12") || name.contains("7542") {
+            (0.65, 0.95) // Zen 2 Rome / Threadripper 3000
+        } else if name.contains("7551") || name.contains("epyc 7") {
+            (0.45, 0.70) // Zen 1 Naples / older EPYC
+        } else if name.contains("v4") || name.contains("v3") || name.contains("e5-") || name.contains("e7-") {
+            (0.30, 0.50) // Broadwell/Haswell Xeon
+        } else if name.contains("xeon") {
+            (0.60, 0.95) // Modern Xeon
+        } else {
+            (0.60, 0.95)
+        };
+        // Slight sub-linear scaling above 64 threads
+        let scale = if threads > 64.0 {
+            64.0 + (threads - 64.0) * 0.72
+        } else {
+            threads
+        };
+        let min_v = (scale * lo).round().max(1.0) as u32;
+        let max_v = (scale * hi).round().max(min_v as f64 + 1.0) as u32;
+        (min_v, max_v)
     }
 
     /// CPU RAM in GB (Vast.ai returns MB in `cpu_ram` on some endpoints and GB on others).
