@@ -22,7 +22,7 @@
 
 ### Cloud Engine Bridge (Vast.ai / RunPod / Any Linux Box)
 - **1-Click Marketplace & Pareto Ranking:** Browse Vast.ai machines ranked on speed, cost, location, and fast-boot NVMe/network speed, with 1-click presets (**Budget**, **Balanced**, **High Speed**, **Mega Box**).
-- **Automatic SSH Tunnel & Billing Safety:** Connects silently in the background, includes a live **Disconnect / Stop (Save) / Destroy** control bar, auto-destroys after 60 minutes of inactivity (with 5-minute warning), and cleans up managed instances when you close Talon.
+- **Automatic SSH Tunnel & Billing Safety:** Connects silently in the background, includes a live **Disconnect / Stop (Save) / Destroy** control bar, auto-destroys after 60 minutes unless you extend it (with 5-minute warning), and cleans up managed instances when you close Talon.
 - **Stockfish + Lc0 (Contempt / Maia / Compact Nets):** Pre-baked public Docker image (`ghcr.io/awonder676/chess-cloud-engine:latest`) with auto-selected Stockfish (`avx2` / `avx512` / `vnni512`), GPU CUDA-FP16 Lc0 (`t1-256x10` Contempt + `maia-1900`), 1-click Contempt profiles, and automatic multi-engine CPU budgeting so concurrent engines never overload the server.
 
 ---

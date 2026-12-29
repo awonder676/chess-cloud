@@ -718,6 +718,7 @@ function markBoardDirty(val = true) {
   }
 }
 
+let vastRentedThisSession = false;
 let appCloseMode = false;
 
 function cancelClosePrompt() {
@@ -741,16 +742,39 @@ function showCloseBoardPrompt(b) {
   if (dlg && !dlg.open) dlg.showModal();
 }
 
+// Destroy rented instances first: once the window closes, the local bridge is force-killed.
+let appClosing = false;
+async function finishAppClose() {
+  if (appClosing) return;
+  appClosing = true;
+  if (vastRentedThisSession) {
+    toast('Destroying rented cloud engine…');
+    let problem = '';
+    try {
+      const res = await localApiFetch('/api/vast/cleanup', { method: 'POST', signal: AbortSignal.timeout(15000) });
+      if (!res.ok) problem = `Could not destroy Vast.ai instance ${res.failed.map(id => `#${id}`).join(', ')}.`;
+    } catch (err) {
+      problem = `Could not confirm your rented Vast.ai instance was destroyed (${err.message}).`;
+    }
+    if (problem && !confirm(`${problem}\n\nIt may still be billing. Check console.vast.ai/instances.\n\nClose Talon anyway?`)) {
+      appClosing = false;
+      return;
+    }
+  }
+  if (window.ipc && typeof window.ipc.postMessage === 'function') {
+    window.ipc.postMessage('app-close-confirm');
+  } else {
+    window.close();
+    appClosing = false;
+  }
+}
+
 window.__talonRequestAppClose = function () {
   snapshotActiveBoard();
   const dirty = boards.find(b => b.dirty);
   if (!dirty) {
     appCloseMode = false;
-    if (window.ipc && typeof window.ipc.postMessage === 'function') {
-      window.ipc.postMessage('app-close-confirm');
-    } else {
-      window.close();
-    }
+    finishAppClose();
     return;
   }
   appCloseMode = true;
@@ -6697,11 +6721,22 @@ $('contemptForm').onsubmit = async e => {
 };
 
 // Session timer controls
+// Keep the local backup timer in step with the rented box's own timer.
+async function syncLocalVastTimer(t) {
+  if (!isCloudMode()) return;
+  try {
+    await localApiFetch('/api/vast/timer', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: t.enabled, remaining_seconds: t.remaining_seconds ?? null }),
+    });
+  } catch (err) { toast(`Local safety timer not updated: ${err.message}`); }
+}
 async function extendSession() {
   try {
     const t = await bridgeFetch('/session/extend', { method: 'POST', body: JSON.stringify({ minutes: 60 }) });
     timerState = { ...t };
     renderSessionTimer();
+    await syncLocalVastTimer(t);
   } catch (err) { toast(`Extend failed: ${err.message}`); }
 }
 async function toggleManualMode() {
@@ -6710,6 +6745,7 @@ async function toggleManualMode() {
     const t = await bridgeFetch('/session/timer', { method: 'POST', body: JSON.stringify({ enabled: enable, minutes: 60 }) });
     timerState = { ...t };
     renderSessionTimer();
+    await syncLocalVastTimer(t);
   } catch (err) { toast(`Timer update failed: ${err.message}`); }
 }
 async function requestShutdown() {
@@ -6727,6 +6763,7 @@ $('warnManualBtn').onclick = async () => {
     const t = await bridgeFetch('/session/timer', { method: 'POST', body: JSON.stringify({ enabled: false }) });
     timerState = { ...t };
     renderSessionTimer();
+    await syncLocalVastTimer(t);
   } catch (err) { toast(`Failed: ${err.message}`); }
 };
 $('shutdownBtn').onclick = requestShutdown;
@@ -7118,6 +7155,7 @@ async function loadVastOffers() {
         if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\nSafety: Auto-destroys after 60 min or when you close Talon.`)) return;
         try {
           setVastBanner(`Renting offer #${o.id} ($${o.dph_total.toFixed(3)}/hr · ${o.cpu_name})…`);
+          vastRentedThisSession = true;
           const res = await localApiFetch('/api/vast/rent', {
             method: 'POST',
             body: JSON.stringify({ offer_id: o.id, disk_gb: 8.0, auto_shutdown_minutes: 60 }),

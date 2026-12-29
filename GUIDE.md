@@ -117,8 +117,8 @@ Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.2
 4. Use the **Cloud Instance Control Bar** in the Engines pane anytime to **Disconnect**, **Stop (Save)** (pauses compute billing; warm restarts take ~20–35s), or **Destroy** (\$0/hr).
 
 ### Billing Safety (No Surprise Overnight Bills)
-- **Auto-shutdown timer:** Cloud containers automatically destroy themselves after **60 minutes** of inactivity (you get a 5-minute warning banner and can click **+60m** anytime).
-- **Auto-destroy on exit:** When you close Talon, it automatically destroys instances you rented through Talon so billing stops immediately.
+- **Auto-shutdown timer:** Cloud containers automatically destroy themselves **60 minutes** after launch unless you extend them (you get a 5-minute warning banner and can click **+60m** anytime).
+- **Auto-destroy on exit:** When you close Talon, it automatically destroys instances you rented through Talon so billing stops immediately, and warns you if one could not be destroyed. Instances you paused with **Stop (Save)** are kept.
 - You can also click **Destroy** directly inside **Cloud / SSH → My Instances** whenever you're done.
 
 ### Part C: Using RunPod, Hetzner, or Any Other Linux Box (Manual SSH)

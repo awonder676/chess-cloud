@@ -109,7 +109,8 @@ impl VastClient {
         bridge_token: Option<&str>,
     ) -> Result<CreateInstanceResponse> {
         let mut env_map: HashMap<String, String> = HashMap::new();
-        env_map.insert("-p 8787:8787".to_string(), "1".to_string());
+        // Port 8787 is deliberately not published: the engine is only reachable through the SSH tunnel.
+        env_map.insert("BRIDGE_BIND".to_string(), "127.0.0.1:8787".to_string());
         env_map.insert(
             "AUTO_SHUTDOWN_MINUTES".to_string(),
             auto_shutdown_minutes.to_string(),

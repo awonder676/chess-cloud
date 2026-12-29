@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use chess_cloud_core::{VastInstance, VastOffer};
+use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,8 +12,42 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
-const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
-const VAST_API_V1: &str = "https://console.vast.ai/api/v1";
+/// Vast.ai API root. `VAST_API_ROOT` overrides it so tests can use a local mock server.
+fn api_root() -> String {
+    std::env::var("VAST_API_ROOT").unwrap_or_else(|_| "https://console.vast.ai/api".to_string())
+}
+
+/// Boot allowance: the rented box starts its own timer only once it has booted.
+pub const BOOT_GRACE_SECS: i64 = 5 * 60;
+/// The box normally destroys itself first; the local timer is the backup.
+pub const SYNC_GRACE_SECS: i64 = 2 * 60;
+
+/// An instance rented by this app session.
+#[derive(Debug, Clone, Default)]
+pub struct ManagedInstance {
+    /// When the local backup timer destroys it (`None` = manual mode, no timer).
+    pub deadline: Option<DateTime<Utc>>,
+    /// Session length to use again if the instance is stopped and restarted.
+    pub minutes: u64,
+    /// Stopped with "Stop (Save)": keep it on app close and ignore the timer.
+    pub stopped: bool,
+}
+
+impl ManagedInstance {
+    pub fn started(minutes: u64) -> Self {
+        Self {
+            deadline: (minutes > 0).then(|| {
+                Utc::now() + Duration::seconds(minutes.min(1440) as i64 * 60 + BOOT_GRACE_SECS)
+            }),
+            minutes,
+            stopped: false,
+        }
+    }
+
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        !self.stopped && self.deadline.is_some_and(|d| d <= now)
+    }
+}
 pub const DEFAULT_CLOUD_IMAGE: &str = "ghcr.io/awonder676/chess-cloud-engine:latest";
 
 pub struct TunnelState {
@@ -24,7 +59,7 @@ pub struct TunnelState {
     /// Latest stderr error line from the background `ssh` process (e.g. Permission denied).
     pub last_error: Arc<Mutex<Option<String>>>,
     /// Instances launched from this desktop session that should be auto-destroyed on timeout or app close.
-    pub managed_instances: Vec<u64>,
+    pub managed_instances: HashMap<u64, ManagedInstance>,
     pub auto_destroy_on_exit: bool,
 }
 
@@ -37,7 +72,7 @@ impl Default for TunnelState {
             instance_id: None,
             local_port: 8788,
             last_error: Arc::new(Mutex::new(None)),
-            managed_instances: Vec::new(),
+            managed_instances: HashMap::new(),
             auto_destroy_on_exit: true,
         }
     }
@@ -307,7 +342,7 @@ pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<
     }
 
     let resp = client
-        .post(format!("{VAST_API_BASE}/bundles/"))
+        .post(format!("{}/v0/bundles/", api_root()))
         .bearer_auth(api_key)
         .json(&query)
         .send()
@@ -440,7 +475,7 @@ pub async fn search_offers(api_key: &str, params: &OfferSearchParams) -> Result<
 pub async fn list_instances(api_key: &str) -> Result<Vec<VastInstance>> {
     let client = Client::new();
     let resp = client
-        .get(format!("{VAST_API_V1}/instances/"))
+        .get(format!("{}/v1/instances/", api_root()))
         .bearer_auth(api_key)
         .send()
         .await
@@ -463,7 +498,8 @@ pub async fn rent_offer(
 ) -> Result<Value> {
     let client = Client::new();
     let mut env_map: HashMap<String, String> = HashMap::new();
-    env_map.insert("-p 8787:8787".to_string(), "1".to_string());
+    // Port 8787 is deliberately not published: the engine is only reachable through the SSH tunnel.
+    env_map.insert("BRIDGE_BIND".to_string(), "127.0.0.1:8787".to_string());
     env_map.insert("AUTO_SHUTDOWN_MINUTES".to_string(), auto_shutdown_minutes.to_string());
     env_map.insert("WARNING_LEAD_MINUTES".to_string(), "5".to_string());
 
@@ -478,7 +514,7 @@ pub async fn rent_offer(
     });
 
     let resp = client
-        .put(format!("{VAST_API_BASE}/asks/{offer_id}/"))
+        .put(format!("{}/v0/asks/{offer_id}/", api_root()))
         .bearer_auth(api_key)
         .json(&payload)
         .send()
@@ -497,7 +533,7 @@ pub async fn rent_offer(
 pub async fn set_instance_state(api_key: &str, instance_id: u64, state: &str) -> Result<Value> {
     let client = Client::new();
     let resp = client
-        .put(format!("{VAST_API_BASE}/instances/{instance_id}/"))
+        .put(format!("{}/v0/instances/{instance_id}/", api_root()))
         .bearer_auth(api_key)
         .json(&json!({ "state": state }))
         .send()
@@ -514,11 +550,15 @@ pub async fn set_instance_state(api_key: &str, instance_id: u64, state: &str) ->
 pub async fn destroy_instance(api_key: &str, instance_id: u64) -> Result<Value> {
     let client = Client::new();
     let resp = client
-        .delete(format!("{VAST_API_BASE}/instances/{instance_id}/"))
+        .delete(format!("{}/v0/instances/{instance_id}/", api_root()))
         .bearer_auth(api_key)
         .send()
         .await
         .context("failed to destroy Vast.ai instance")?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // Already gone, e.g. the box destroyed itself first.
+        return Ok(json!({ "ok": true, "already_destroyed": true }));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -526,4 +566,47 @@ pub async fn destroy_instance(api_key: &str, instance_id: u64) -> Result<Value> 
         return Err(anyhow!("Vast.ai destroy failed ({status}): {text}"));
     }
     Ok(resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true })))
+}
+
+/// Destroy every running instance this session rented. Returns the ids that could not be destroyed;
+/// those stay tracked so the caller can warn the user and retry.
+pub async fn destroy_managed(tunnel: &tokio::sync::Mutex<TunnelState>, api_key: &str) -> Vec<u64> {
+    let ids: Vec<u64> = tunnel
+        .lock()
+        .await
+        .managed_instances
+        .iter()
+        .filter(|(_, m)| !m.stopped)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut failed = Vec::new();
+    for id in ids {
+        match destroy_instance(api_key, id).await {
+            Ok(_) => {
+                info!(instance_id = id, "Destroyed rented Vast.ai instance");
+                tunnel.lock().await.managed_instances.remove(&id);
+            }
+            Err(err) => {
+                warn!(instance_id = id, error = %err, "Could not destroy rented Vast.ai instance");
+                failed.push(id);
+            }
+        }
+    }
+    failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_respects_manual_mode_and_stopped_instances() {
+        let later = Utc::now() + Duration::hours(2);
+        let mut m = ManagedInstance::started(60);
+        assert!(!m.is_expired(Utc::now()));
+        assert!(m.is_expired(later));
+        m.stopped = true;
+        assert!(!m.is_expired(later));
+        assert!(!ManagedInstance::started(0).is_expired(later));
+    }
 }

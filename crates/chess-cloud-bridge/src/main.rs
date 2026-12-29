@@ -75,30 +75,6 @@ fn detect_cpu_threads() -> usize {
     }
 }
 
-async fn destroy_vast_instance_if_configured(api_key: &str, instance_id: u64) {
-    let url = format!("https://console.vast.ai/api/v0/instances/{instance_id}/");
-    info!(instance_id, "Calling Vast.ai API to destroy instance");
-    let client = reqwest::Client::new();
-    match client
-        .delete(&url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            info!(instance_id, "Vast.ai instance destroy request accepted");
-        }
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            error!(instance_id, %status, %body, "Vast.ai instance destroy failed");
-        }
-        Err(err) => {
-            error!(instance_id, error = %err, "Vast.ai instance destroy HTTP error");
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -317,29 +293,34 @@ async fn main() -> Result<()> {
     // Cleanly terminate engine processes and any active SSH tunnel.
     stockfish.quit().await;
     lc0.quit().await;
-    let managed_to_destroy: Vec<u64> = {
+    let auto_destroy = {
         let mut t = state.vast_tunnel.lock().await;
         t.disconnect().await;
-        if t.auto_destroy_on_exit {
-            std::mem::take(&mut t.managed_instances)
-        } else {
-            Vec::new()
-        }
+        t.auto_destroy_on_exit
     };
-    if !managed_to_destroy.is_empty() {
+    if auto_destroy {
         if let Some(k) = vast::load_api_key(vast_api_key.as_deref(), &state.mywork_dir) {
-            for cid in managed_to_destroy {
-                warn!(instance_id = cid, "Auto-destroying Vast.ai instance on app exit");
-                let _ = vast::destroy_instance(&k, cid).await;
-            }
+            vast::destroy_managed(&state.vast_tunnel, &k).await;
         }
     }
 
     // If configured with Vast.ai credentials and requested, destroy the Vast.ai instance so billing stops.
     let should_destroy = *state.destroy_vast_on_shutdown.lock().await;
     if should_destroy {
-        if let (Some(api_key), Some(instance_id)) = (vast_api_key.as_deref(), vast_instance_id) {
-            destroy_vast_instance_if_configured(api_key, instance_id).await;
+        // On a rented box Vast.ai provides CONTAINER_API_KEY, which can only control that one instance.
+        let self_key = env::var("CONTAINER_API_KEY").ok().filter(|s| !s.is_empty());
+        let key = vast_api_key.or(self_key);
+        if let (Some(api_key), Some(instance_id)) = (key.as_deref(), vast_instance_id) {
+            for attempt in 1..=5 {
+                match vast::destroy_instance(api_key, instance_id).await {
+                    Ok(_) => {
+                        info!(instance_id, "Vast.ai instance destroy request accepted");
+                        break;
+                    }
+                    Err(err) => error!(instance_id, attempt, error = %err, "Self-destroy failed"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
         }
     }
 
