@@ -4292,7 +4292,16 @@ function renderPreviewGamesRows(games, isMyWorkPath = null, showAll = false) {
 }
 
 let dbmPreviewSeq = 0;
+const MAX_MYWORK_GAMES_CACHE = 4;
 const myWorkGamesCache = new Map();
+function putMyWorkGamesCache(relPath, games) {
+  myWorkGamesCache.delete(relPath);
+  myWorkGamesCache.set(relPath, games);
+  while (myWorkGamesCache.size > MAX_MYWORK_GAMES_CACHE) {
+    const oldest = myWorkGamesCache.keys().next().value;
+    myWorkGamesCache.delete(oldest);
+  }
+}
 
 // Small LRU + in-flight dedup cache for single-game PGN fetches (instant double-click, zero duplicate requests!)
 const pgnSingleCache = new Map();
@@ -4354,6 +4363,7 @@ async function loadMyWorkDatabasePreview(relPath, fullView = false, forceReload 
   dbmCurrentMyWorkPath = relPath;
   if (!forceReload && myWorkGamesCache.has(relPath)) {
     dbmCurrentMyWorkGames = myWorkGamesCache.get(relPath);
+    putMyWorkGamesCache(relPath, dbmCurrentMyWorkGames);
     filterAndRenderMyWorkGames(fullView);
     return;
   }
@@ -4366,7 +4376,7 @@ async function loadMyWorkDatabasePreview(relPath, fullView = false, forceReload 
     const data = await bridgeFetch(`/api/mywork/games?path=${encodeURIComponent(relPath)}`);
     if (seq !== dbmPreviewSeq) return;
     dbmCurrentMyWorkGames = data.games || [];
-    myWorkGamesCache.set(relPath, dbmCurrentMyWorkGames);
+    putMyWorkGamesCache(relPath, dbmCurrentMyWorkGames);
     filterAndRenderMyWorkGames(fullView);
   } catch (err) {
     if (seq !== dbmPreviewSeq) return;

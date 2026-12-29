@@ -17,6 +17,21 @@ use std::sync::OnceLock;
 
 const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupMove {
     pub san: String,
@@ -620,27 +635,27 @@ impl DbReader {
                 }
             }
             if pq.is_some() || wq.is_some() || bq.is_some() {
-                let w = self.get_string(rec.white_id).to_ascii_lowercase();
-                let b = self.get_string(rec.black_id).to_ascii_lowercase();
+                let w = self.get_string(rec.white_id);
+                let b = self.get_string(rec.black_id);
                 if let Some(ref q) = pq {
-                    if !w.contains(q.as_str()) && !b.contains(q.as_str()) {
+                    if !contains_ascii_ignore_case(w, q) && !contains_ascii_ignore_case(b, q) {
                         continue;
                     }
                 }
                 if let Some(ref q) = wq {
-                    if !w.contains(q.as_str()) {
+                    if !contains_ascii_ignore_case(w, q) {
                         continue;
                     }
                 }
                 if let Some(ref q) = bq {
-                    if !b.contains(q.as_str()) {
+                    if !contains_ascii_ignore_case(b, q) {
                         continue;
                     }
                 }
             }
             if let Some(ref q) = eq {
                 let ev = self.get_string(rec.event_id);
-                if !ev.to_ascii_lowercase().contains(q.as_str()) {
+                if !contains_ascii_ignore_case(ev, q) {
                     continue;
                 }
             }

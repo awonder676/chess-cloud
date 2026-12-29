@@ -5,7 +5,7 @@ use gigachess::Board;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -108,6 +108,31 @@ impl IndexInner {
         self.move_to_id.insert(b, id);
         id
     }
+
+    fn compact_dead_games(&mut self, drop_meta: &HashSet<u32>) {
+        if drop_meta.is_empty() {
+            return;
+        }
+        let mut remap: Vec<u32> = vec![u32::MAX; self.games.len()];
+        let mut new_games = Vec::with_capacity(self.games.len().saturating_sub(drop_meta.len()));
+        for (old_idx, g) in self.games.drain(..).enumerate() {
+            if !drop_meta.contains(&(old_idx as u32)) {
+                remap[old_idx] = new_games.len() as u32;
+                new_games.push(g);
+            }
+        }
+        self.games = new_games;
+        self.entries.retain_mut(|(_, h)| {
+            let Some(&new_id) = remap.get(h.meta_idx as usize) else {
+                return false;
+            };
+            if new_id == u32::MAX {
+                return false;
+            }
+            h.meta_idx = new_id;
+            true
+        });
+    }
 }
 
 /// Fast, ultra-low-memory (~5 MB) in-memory Zobrist position index across every game & variation in `MyWork`.
@@ -171,12 +196,13 @@ impl MyWorkIndex {
                 }
             }
             if !drop_meta.is_empty() {
-                guard.entries.retain(|(_, h)| !drop_meta.contains(&h.meta_idx));
+                guard.compact_dead_games(&drop_meta);
             }
             if let Some(ref t) = text {
                 index_pgn_file_into(&rel, &name, t, &mut guard);
             }
             guard.entries.sort_unstable_by_key(|(z, _)| *z);
+            guard.indexed_games = guard.games.len();
         }
     }
 
@@ -193,7 +219,8 @@ impl MyWorkIndex {
                 }
             }
             if !drop_meta.is_empty() {
-                guard.entries.retain(|(_, h)| !drop_meta.contains(&h.meta_idx));
+                guard.compact_dead_games(&drop_meta);
+                guard.indexed_games = guard.games.len();
             }
         }
     }
@@ -495,9 +522,7 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<MyWorkNode>> {
                 children,
             });
         } else if name.to_ascii_lowercase().ends_with(".pgn") {
-            let games = fs::read_to_string(&path)
-                .map(|t| split_pgn_games(&t).len())
-                .unwrap_or(1);
+            let games = count_pgn_games_streaming(&path);
             files.push(MyWorkNode {
                 name,
                 path: rel_slash(root, &path),
@@ -652,6 +677,46 @@ pub fn delete_games_in_pgn(
 }
 
 /// Split a multi-game PGN text into individual game chunks.
+/// Count games in a PGN file using a 64 KB streaming BufReader (0 full-file RAM spike).
+fn count_pgn_games_streaming(path: &Path) -> usize {
+    let Ok(file) = fs::File::open(path) else {
+        return 1;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::with_capacity(256);
+    let mut games = 0usize;
+    let mut has_content = false;
+    let mut seen_moves = false;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let t = line.trim();
+        let is_header = t.starts_with('[') && t.ends_with(']');
+        if is_header && seen_moves {
+            if has_content {
+                games += 1;
+            }
+            has_content = false;
+            seen_moves = false;
+        }
+        if !is_header && !t.is_empty() {
+            seen_moves = true;
+        }
+        if !t.is_empty() {
+            has_content = true;
+        }
+    }
+    if has_content {
+        games += 1;
+    }
+    games
+}
+
 pub fn split_pgn_games(text: &str) -> Vec<String> {
     let mut games = Vec::new();
     let mut cur = String::new();
