@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -249,6 +251,33 @@ fn webview_data_dir() -> PathBuf {
     env::temp_dir().join("chess-cloud-webview")
 }
 
+fn graceful_shutdown_bridge(child: &mut Child) {
+    // Ask the local bridge to shut down cleanly so it can destroy any managed Vast.ai instances
+    // before exiting (~15ms when idle, ~0.5-1.5s when tearing down a cloud rental).
+    let addr: SocketAddr = ([127, 0, 0, 1], 8787).into();
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let body = r#"{"destroy_vast_instance":true}"#;
+        let req = format!(
+            "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.flush();
+            let deadline = Instant::now() + Duration::from_millis(4500);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    kill_process_tree_async(child);
+}
+
 fn kill_process_tree_async(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -330,22 +359,22 @@ fn main() -> wry::Result<()> {
                 if webview.evaluate_script(script).is_err() {
                     window.set_visible(false);
                     if let Some(mut child) = bridge_child.take() {
-                        kill_process_tree_async(&mut child);
+                        graceful_shutdown_bridge(&mut child);
                     }
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UserEvent::ForceClose) => {
-                // Hide window immediately (<1ms perceived close) before tearing down bridge & WebView2
+                // Hide window immediately (<1ms perceived close) before graceful bridge & Vast cleanup
                 window.set_visible(false);
                 if let Some(mut child) = bridge_child.take() {
-                    kill_process_tree_async(&mut child);
+                    graceful_shutdown_bridge(&mut child);
                 }
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
                 if let Some(mut child) = bridge_child.take() {
-                    kill_process_tree_async(&mut child);
+                    graceful_shutdown_bridge(&mut child);
                 }
             }
             _ => {}

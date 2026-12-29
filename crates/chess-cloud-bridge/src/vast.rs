@@ -25,6 +25,8 @@ pub struct TunnelState {
     pub last_error: Arc<Mutex<Option<String>>>,
     /// Instances launched from this desktop session that should be auto-destroyed on timeout or app close.
     pub managed_instances: Vec<u64>,
+    /// Per-instance local auto-destroy deadline (`Some(dt)` = destroy at `dt`, `None` = manual/paused).
+    pub managed_deadlines: HashMap<u64, Option<chrono::DateTime<chrono::Utc>>>,
     pub auto_destroy_on_exit: bool,
 }
 
@@ -38,6 +40,7 @@ impl Default for TunnelState {
             local_port: 8788,
             last_error: Arc::new(Mutex::new(None)),
             managed_instances: Vec::new(),
+            managed_deadlines: HashMap::new(),
             auto_destroy_on_exit: true,
         }
     }
@@ -463,7 +466,8 @@ pub async fn rent_offer(
 ) -> Result<Value> {
     let client = Client::new();
     let mut env_map: HashMap<String, String> = HashMap::new();
-    env_map.insert("-p 8787:8787".to_string(), "1".to_string());
+    // Bind strictly to container loopback — never expose port 8787 publicly; only SSH tunnel can reach it.
+    env_map.insert("BRIDGE_BIND".to_string(), "127.0.0.1:8787".to_string());
     env_map.insert("AUTO_SHUTDOWN_MINUTES".to_string(), auto_shutdown_minutes.to_string());
     env_map.insert("WARNING_LEAD_MINUTES".to_string(), "5".to_string());
 

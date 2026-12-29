@@ -226,6 +226,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/vast/rent", post(post_vast_rent))
         .route("/api/vast/instances/{id}/start", post(post_vast_start))
         .route("/api/vast/instances/{id}/stop", post(post_vast_stop))
+        .route("/api/vast/instances/{id}/timer", post(post_vast_instance_timer))
         .route("/api/vast/instances/{id}", delete(delete_vast_instance))
         .route("/api/vast/tunnel/connect", post(post_vast_tunnel_connect))
         .route("/api/vast/tunnel/disconnect", post(post_vast_tunnel_disconnect))
@@ -1799,7 +1800,7 @@ async fn post_vast_rent(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    // Track rented instance for local auto-destroy on app exit & hard safety timeout
+    // Track rented instance for local auto-destroy on app exit & synced safety timeout
     if let Some(cid) = res.get("new_contract").and_then(|v| v.as_u64()) {
         let mins = req.auto_shutdown_minutes.unwrap_or(60).clamp(5, 360);
         {
@@ -1807,32 +1808,96 @@ async fn post_vast_rent(
             if !t.managed_instances.contains(&cid) {
                 t.managed_instances.push(cid);
             }
+            t.managed_deadlines
+                .insert(cid, Some(Utc::now() + chrono::Duration::minutes(mins as i64)));
         }
         let state_bg = state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(mins * 60)).await;
-            let still_managed = state_bg
-                .vast_tunnel
-                .lock()
-                .await
-                .managed_instances
-                .contains(&cid);
-            if still_managed {
-                if let Some(k) =
-                    vast::load_api_key(state_bg.vast_api_key.as_deref(), &state_bg.mywork_dir)
-                {
-                    warn!(instance_id = cid, mins, "Local safety timer expired — destroying Vast.ai instance");
-                    let _ = vast::destroy_instance(&k, cid).await;
-                    let mut t = state_bg.vast_tunnel.lock().await;
-                    t.managed_instances.retain(|&x| x != cid);
-                    if t.instance_id == Some(cid) {
-                        t.disconnect().await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let action = {
+                    let t = state_bg.vast_tunnel.lock().await;
+                    if !t.managed_instances.contains(&cid) {
+                        None // No longer managed (destroyed/stopped)
+                    } else {
+                        match t.managed_deadlines.get(&cid).copied() {
+                            Some(Some(deadline)) if Utc::now() >= deadline => Some(true),
+                            _ => Some(false), // Still waiting or paused in Manual mode
+                        }
+                    }
+                };
+                match action {
+                    None => break,
+                    Some(false) => continue,
+                    Some(true) => {
+                        if let Some(k) = vast::load_api_key(
+                            state_bg.vast_api_key.as_deref(),
+                            &state_bg.mywork_dir,
+                        ) {
+                            warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
+                            let _ = vast::destroy_instance(&k, cid).await;
+                        }
+                        let mut t = state_bg.vast_tunnel.lock().await;
+                        t.managed_instances.retain(|&x| x != cid);
+                        t.managed_deadlines.remove(&cid);
+                        if t.instance_id == Some(cid) {
+                            t.disconnect().await;
+                        }
+                        break;
                     }
                 }
             }
         });
     }
     Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+struct VastInstanceTimerReq {
+    #[serde(default)]
+    extend_minutes: Option<u64>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    minutes: Option<u64>,
+}
+
+async fn post_vast_instance_timer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<VastInstanceTimerReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let mut t = state.vast_tunnel.lock().await;
+    if !t.managed_instances.contains(&id) {
+        return Ok(Json(serde_json::json!({ "ok": true, "managed": false })));
+    }
+    let now = Utc::now();
+    if req.enabled == Some(false) {
+        t.managed_deadlines.insert(id, None);
+    } else if let Some(add_mins) = req.extend_minutes {
+        let base = t
+            .managed_deadlines
+            .get(&id)
+            .and_then(|d| *d)
+            .map(|d| d.max(now))
+            .unwrap_or(now);
+        let next = base + chrono::Duration::minutes(add_mins.clamp(1, 720) as i64);
+        t.managed_deadlines.insert(id, Some(next));
+    } else if req.enabled == Some(true) || req.minutes.is_some() {
+        let mins = req.minutes.unwrap_or(60).clamp(5, 720);
+        t.managed_deadlines
+            .insert(id, Some(now + chrono::Duration::minutes(mins as i64)));
+    }
+    let deadline = t.managed_deadlines.get(&id).and_then(|d| *d);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "managed": true,
+        "deadline": deadline
+    })))
 }
 
 async fn post_vast_start(
@@ -1883,6 +1948,7 @@ async fn delete_vast_instance(
     {
         let mut t = state.vast_tunnel.lock().await;
         t.managed_instances.retain(|&x| x != id);
+        t.managed_deadlines.remove(&id);
         if t.instance_id == Some(id) {
             t.disconnect().await;
         }

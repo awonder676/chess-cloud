@@ -100,7 +100,7 @@ RUN cargo build --release -p chess-cloud-bridge \
 FROM nvidia/cuda:12.4.1-base-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    BRIDGE_BIND=0.0.0.0:8787 \
+    BRIDGE_BIND=127.0.0.1:8787 \
     WEB_DIR=/opt/chess-cloud/web \
     LC0_BIN=/usr/local/bin/lc0 \
     LC0_BACKEND=cuda-auto \
@@ -137,6 +137,6 @@ RUN chmod +x /opt/chess-cloud/entrypoint.sh \
     /usr/local/bin/lc0 \
     /usr/local/bin/chess-cloud-bridge
 
-EXPOSE 8787 22
+EXPOSE 22
 
 ENTRYPOINT ["/opt/chess-cloud/entrypoint.sh"]

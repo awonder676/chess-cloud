@@ -6710,6 +6710,12 @@ $('contemptForm').onsubmit = async e => {
 async function extendSession() {
   try {
     const t = await bridgeFetch('/session/extend', { method: 'POST', body: JSON.stringify({ minutes: 60 }) });
+    if (activeVastInstanceMeta?.id) {
+      await localApiFetch(`/api/vast/instances/${activeVastInstanceMeta.id}/timer`, {
+        method: 'POST',
+        body: JSON.stringify({ extend_minutes: 60 }),
+      }).catch(() => {});
+    }
     timerState = { ...t };
     renderSessionTimer();
   } catch (err) { toast(`Extend failed: ${err.message}`); }
@@ -6718,13 +6724,30 @@ async function toggleManualMode() {
   const enable = !timerState.enabled;
   try {
     const t = await bridgeFetch('/session/timer', { method: 'POST', body: JSON.stringify({ enabled: enable, minutes: 60 }) });
+    if (activeVastInstanceMeta?.id) {
+      await localApiFetch(`/api/vast/instances/${activeVastInstanceMeta.id}/timer`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: enable, minutes: 60 }),
+      }).catch(() => {});
+    }
     timerState = { ...t };
     renderSessionTimer();
   } catch (err) { toast(`Timer update failed: ${err.message}`); }
 }
 async function requestShutdown() {
-  if (!window.confirm('Shut down the cloud engine instance now?')) return;
+  if (!window.confirm('Shut down and destroy the cloud engine instance now? This stops billing immediately.')) return;
   try {
+    if (activeVastInstanceMeta?.id) {
+      const id = activeVastInstanceMeta.id;
+      stopVastHealthPoll();
+      await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+      await localApiFetch(`/api/vast/instances/${id}`, { method: 'DELETE' });
+      activeVastInstanceMeta = null;
+      updateCloudInstanceBar();
+      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      toast(`✕ Destroyed Vast.ai #${id} ($0/hr)`);
+      return;
+    }
     await bridgeFetch('/shutdown', { method: 'POST', body: JSON.stringify({ destroy_vast_instance: true }) });
     toast('Shutdown requested.');
   } catch (err) { toast(`Shutdown failed: ${err.message}`); }
@@ -6735,6 +6758,12 @@ $('timerToggleBtn').onclick = toggleManualMode;
 $('warnManualBtn').onclick = async () => {
   try {
     const t = await bridgeFetch('/session/timer', { method: 'POST', body: JSON.stringify({ enabled: false }) });
+    if (activeVastInstanceMeta?.id) {
+      await localApiFetch(`/api/vast/instances/${activeVastInstanceMeta.id}/timer`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: false }),
+      }).catch(() => {});
+    }
     timerState = { ...t };
     renderSessionTimer();
   } catch (err) { toast(`Failed: ${err.message}`); }
