@@ -193,6 +193,7 @@ function rebuildPosition() {
   for (let i = 0; i < cursor && i < study.line.length; i++) {
     chess.play(study.line[i].move);
   }
+  if (typeof restoreCachedEvalBar === 'function') restoreCachedEvalBar();
 }
 
 function currentMovesUci() {
@@ -318,7 +319,7 @@ function makeBoardTabEl(b, engActive, onBoardView) {
     switchMainView('board');
   };
   tab.onauxclick = e => {
-    if (e.button === 1 && boards.length > 1) { e.preventDefault(); closeBoardTab(b.id); }
+    if (e.button === 1) { e.preventDefault(); closeBoardTab(b.id); }
   };
   tab.oncontextmenu = e => {
     const activeGroups = [...new Set(boards.map(x => x.activeMyWorkPath).filter(Boolean))];
@@ -350,7 +351,7 @@ function makeBoardTabEl(b, engActive, onBoardView) {
       } }] : []),
       ...(moveItems.length ? ['sep', ...moveItems] : []),
       'sep',
-      { label: '✕ Close Board', danger: true, disabled: boards.length <= 1, action: () => closeBoardTab(b.id) },
+      { label: '✕ Close Board', danger: true, action: () => closeBoardTab(b.id) },
       { label: '✕ Close Other Boards', danger: true, disabled: boards.length <= 1, action: () => {
         boards = boards.filter(x => x.id === b.id);
         switchToBoard(b.id);
@@ -358,6 +359,35 @@ function makeBoardTabEl(b, engActive, onBoardView) {
     ]);
   };
   return tab;
+}
+
+const DB_ICON_DEFS = {
+  crown:  { label: 'Crown (Reference)', color: '#f59e0b', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18v2H3v-2zm0-2L5 7l4.5 4L12 5l2.5 6L19 7l2 9H3z"/></svg>' },
+  heart:  { label: 'Heart (My / Online Games)', color: '#ef4444', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>' },
+  book:   { label: 'Book (Repertoire / Prep)', color: '#6366f1', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM9 4h2v5l-1-.75L9 9V4zm9 16H6V4h1v9l3-2.25L13 13V4h5v16z"/></svg>' },
+  trophy: { label: 'Trophy (Tournament / TT)', color: '#d97706', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 5h-2V3H7v2H5a2 2 0 0 0-2 2v1c0 2.55 1.92 4.63 4.39 4.94A5.01 5.01 0 0 0 11 15.9V19H7v2h10v-2h-4v-3.1a5.01 5.01 0 0 0 3.61-2.96C19.08 12.63 21 10.55 21 8V7a2 2 0 0 0-2-2zM5 8V7h2v3.82C5.84 10.4 5 9.3 5 8zm14 0c0 1.3-.84 2.4-2 2.82V7h2v1z"/></svg>' },
+  star:   { label: 'Star (Favorites)', color: '#eab308', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>' },
+  bolt:   { label: 'Bolt (Tactics / Blitz)', color: '#10b981', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>' },
+  pawn:   { label: 'Chess (General DB)', color: '#0ea5e9', svg: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm-2.5 7c-.8 0-1.5.7-1.5 1.5 0 .6.4 1.1.9 1.4L7.5 18H16.5l-1.4-5.1c.5-.3.9-.8.9-1.4 0-.8-.7-1.5-1.5-1.5h-5zM6 19v2h12v-2H6z"/></svg>' },
+};
+
+function getDbIconKey(dbKey, title = '') {
+  const custom = cfg.dbIcons && cfg.dbIcons[dbKey];
+  if (custom && DB_ICON_DEFS[custom]) return custom;
+  if (dbKey === 'baza') return 'crown';
+  const hay = `${dbKey || ''} ${title || ''}`.toLowerCase();
+  if (/(online|awonder|my\s*games|mygames|chess\.?com|lichess)/.test(hay)) return 'heart';
+  if (/(repertoire|prep|opening|white|black|sicilian|french|caro|italian|meran|kid|najdorf|qgd|slav|nimzo|ruy)/.test(hay)) return 'book';
+  if (/(titled|tuesday|tourn|otb|champ|open|match|olympiad)/.test(hay)) return 'trophy';
+  if (/(tactic|puzzle|endgame|blitz|bullet|study)/.test(hay)) return 'bolt';
+  return 'pawn';
+}
+
+function renderDbIconHtml(dbKey, title = '', onColoredPill = false) {
+  const k = getDbIconKey(dbKey, title);
+  const def = DB_ICON_DEFS[k] || DB_ICON_DEFS.pawn;
+  const col = onColoredPill ? '#ffffff' : def.color;
+  return `<span class="db-ico" style="color:${col}" title="${escHtml(def.label)}">${def.svg}</span>`;
 }
 
 function renderBoardsBar() {
@@ -434,17 +464,41 @@ function renderBoardsBar() {
     pill.className = 'board-group-pill' + (isViewingThisDb ? ' active-db' : '');
     pill.title = isBaza
       ? 'Click to open Baza (17.3M)'
-      : `${dbPath} · Click to open database · Right-click to collapse or add board`;
-    pill.textContent = (collapsed && grpBoards.length) ? `${grpName} (${grpBoards.length})` : grpName;
+      : `${dbPath} · Click to open database · Click × to close tab`;
+    const pillLbl = document.createElement('span');
+    pillLbl.innerHTML = renderDbIconHtml(isBaza ? 'baza' : dbPath, grpName, true)
+      + escHtml((collapsed && grpBoards.length) ? `${grpName} (${grpBoards.length})` : grpName);
+    const pillClose = document.createElement('span');
+    pillClose.className = 'db-pill-close';
+    pillClose.textContent = '×';
+    pillClose.title = `Close ${grpName} tab`;
+    pillClose.onclick = e => {
+      e.stopPropagation();
+      if (!isBaza) {
+        // Close any boards grouped inside this DB (or detach them cleanly) and close the DB tab
+        for (const gb of grpBoards) {
+          gb.activeMyWorkPath = null;
+          gb.activeMyWorkGameIndex = null;
+        }
+        if (activeMyWorkPath === dbPath) {
+          activeMyWorkPath = null;
+          activeMyWorkGameIndex = null;
+        }
+      }
+      closeDbmTab(isBaza ? 'baza' : `mw:${dbPath}`);
+      persistBoards();
+      renderBoardsBar();
+    };
+    pill.append(pillLbl, pillClose);
     pill.onclick = () => {
       switchMainView('databases', true);
       if (isBaza) openOrFocusDbmTab('baza', null, 'Baza (17.3M)');
       else openOrFocusDbmTab('mywork', dbPath, grpName);
     };
     pill.onauxclick = e => {
-      if (e.button === 1 && grpBoards.length === 0) {
+      if (e.button === 1) {
         e.preventDefault();
-        closeDbmTab(isBaza ? 'baza' : `mw:${dbPath}`);
+        pillClose.click();
       }
     };
     pill.oncontextmenu = e => {
@@ -546,6 +600,7 @@ function switchToBoard(id) {
   renderBoardsBar();
   renderAll();
   scheduleAnalyze();
+  syncTempRefTabForActiveBoard();
   loadDatabase();
 }
 
@@ -582,17 +637,39 @@ function createNewBoardTab(title = null, switchNow = true) {
   return b;
 }
 
+function unloadEngineProcess(engine = 'all') {
+  if (!connected || cfg.autoUnloadEngine === false) return;
+  bridgeFetch('/engine/unload', {
+    method: 'POST',
+    body: JSON.stringify({ engine }),
+  }).catch(() => {});
+}
+
 let pendingCloseBoardId = null;
 
 function forceCloseBoardTab(id) {
   const idx = boards.findIndex(b => b.id === id);
   if (idx < 0) return;
+  const closingActive = (activeBoardId === id) || (boards.length <= 1);
+  if (closingActive) {
+    if (typeof compareState !== 'undefined' && compareState.active && typeof exitCompareMode === 'function') {
+      exitCompareMode();
+    }
+    analyzePaused = true;
+    analyzePending = false;
+    clearTimeout(analyzeDebounce);
+    if ($('analyzeToggleText')) $('analyzeToggleText').textContent = 'Paused';
+    $('analyzeToggleBtn')?.querySelector('use')?.setAttribute('href', '#play');
+    unloadEngineProcess('all');
+  }
   if (boards.length <= 1) {
     const returnDbPath = boards[idx]?.activeMyWorkPath || dbmCurrentMyWorkPath || null;
     boards = [];
-    const fresh = createNewBoardTab('Board 1', false);
     activeBoardId = null;
-    switchToBoard(fresh.id);
+    activeMyWorkPath = null;
+    activeMyWorkGameIndex = null;
+    persistBoards();
+    renderBoardsBar();
     if (returnDbPath) {
       switchMainView('databases', true);
       openOrFocusDbmTab('mywork', returnDbPath, returnDbPath.split('/').pop().replace(/\.pgn$/i, ''));
@@ -613,10 +690,60 @@ function forceCloseBoardTab(id) {
   }
 }
 
+let autoSaveTimer = null;
 function markBoardDirty(val = true) {
   const cur = boards.find(b => b.id === activeBoardId);
   if (cur) cur.dirty = val;
+  if (val && cfg.autoSaveLinked && activeMyWorkPath && activeMyWorkGameIndex !== null && typeof activeMyWorkGameIndex === 'number') {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => {
+      if (activeMyWorkPath && activeMyWorkGameIndex !== null && typeof quickSaveCurrentGame === 'function') {
+        quickSaveCurrentGame();
+      }
+    }, 2000);
+  }
 }
+
+let appCloseMode = false;
+
+function cancelClosePrompt() {
+  pendingCloseBoardId = null;
+  appCloseMode = false;
+  if ($('closeBoardDialog')?.open) $('closeBoardDialog').close();
+}
+
+function continueAppCloseIfActive() {
+  if (!appCloseMode) return;
+  window.__talonRequestAppClose();
+}
+
+function showCloseBoardPrompt(b) {
+  pendingCloseBoardId = b.id;
+  if ($('closeBoardMsg')) {
+    const prefix = appCloseMode ? 'Closing Talon — ' : '';
+    $('closeBoardMsg').textContent = `${prefix}Save changes to "${b.title}" before closing? (OK closes without saving, Cancel aborts.)`;
+  }
+  const dlg = $('closeBoardDialog');
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
+window.__talonRequestAppClose = function () {
+  snapshotActiveBoard();
+  const dirty = boards.find(b => b.dirty);
+  if (!dirty) {
+    appCloseMode = false;
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage('app-close-confirm');
+    } else {
+      window.close();
+    }
+    return;
+  }
+  appCloseMode = true;
+  if (activeBoardId !== dirty.id) switchToBoard(dirty.id);
+  switchMainView('board');
+  showCloseBoardPrompt(dirty);
+};
 
 function closeBoardTab(id) {
   snapshotActiveBoard();
@@ -626,18 +753,19 @@ function closeBoardTab(id) {
     forceCloseBoardTab(id);
     return;
   }
-  pendingCloseBoardId = id;
-  if ($('closeBoardMsg')) {
-    $('closeBoardMsg').textContent = `Save changes to "${b.title}" before closing?`;
-  }
-  $('closeBoardDialog').showModal();
+  appCloseMode = false;
+  if (activeBoardId !== b.id) switchToBoard(b.id);
+  switchMainView('board');
+  showCloseBoardPrompt(b);
 }
 
-if ($('closeBoardCancelBtn')) {
-  $('closeBoardCancelBtn').onclick = () => {
-    pendingCloseBoardId = null;
-    $('closeBoardDialog').close();
-  };
+if ($('closeBoardCancelBtn')) $('closeBoardCancelBtn').onclick = cancelClosePrompt;
+if ($('closeBoardXBtn')) $('closeBoardXBtn').onclick = cancelClosePrompt;
+if ($('closeBoardDialog')) {
+  $('closeBoardDialog').addEventListener('cancel', e => {
+    e.preventDefault();
+    cancelClosePrompt();
+  });
 }
 if ($('closeBoardDiscardBtn')) {
   $('closeBoardDiscardBtn').onclick = () => {
@@ -645,20 +773,43 @@ if ($('closeBoardDiscardBtn')) {
     pendingCloseBoardId = null;
     $('closeBoardDialog').close();
     if (id) forceCloseBoardTab(id);
+    continueAppCloseIfActive();
   };
 }
 if ($('closeBoardSaveBtn')) {
-  $('closeBoardSaveBtn').onclick = () => {
+  $('closeBoardSaveBtn').onclick = async () => {
     const id = pendingCloseBoardId;
     $('closeBoardDialog').close();
     if (!id) return;
     if (activeBoardId !== id) switchToBoard(id);
+    // If already linked to an existing game in MyWork, save in-place immediately and close!
+    if (activeMyWorkPath && activeMyWorkGameIndex !== null && typeof quickSaveCurrentGame === 'function') {
+      const ok = await quickSaveCurrentGame();
+      if (ok !== false) {
+        pendingCloseBoardId = null;
+        forceCloseBoardTab(id);
+        continueAppCloseIfActive();
+      } else {
+        appCloseMode = false;
+      }
+      return;
+    }
+    // Otherwise open Save As dialog; saveForm.onsubmit closes the board & continues app close
     openSaveDialog();
   };
 }
+if ($('saveDialog')) {
+  $('saveDialog').addEventListener('close', () => {
+    // If user cancelled Save As without saving, abort any pending board/app close
+    if (pendingCloseBoardId) {
+      pendingCloseBoardId = null;
+      appCloseMode = false;
+    }
+  });
+}
 
 function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetCursor = null, gameIndex = null) {
-  const isCurrentBlank = study.line.length === 0 && !activeMyWorkPath && !activeGameHeaders.white && !activeGameHeaders.black;
+  const isCurrentBlank = boards.length > 0 && study.line.length === 0 && !activeMyWorkPath && !activeGameHeaders.white && !activeGameHeaders.black;
   if (!isCurrentBlank) {
     createNewBoardTab(fallbackLabel || 'Game', true);
   }
@@ -694,9 +845,10 @@ function restoreLocalStudy() {
     switchToBoard(targetId);
     return;
   }
-  const initial = createNewBoardTab('Board 1', false);
+  // Start cleanly with 0 boards open — databases open standalone without forcing a board tab!
+  boards = [];
   activeBoardId = null;
-  switchToBoard(initial.id);
+  renderBoardsBar();
 }
 
 window.addEventListener('beforeunload', e => {
@@ -995,6 +1147,8 @@ function arrowSvg(fromSq, toSq, color, opacity = 0.78) {
 }
 
 let threatMode = false;
+let threatFen = null;
+let threatChess = null;
 let undoStack = [];
 let redoStack = [];
 
@@ -1036,6 +1190,7 @@ function restoreUndoSnapshot(raw) {
   saveLocalStudy();
   renderAll();
   scheduleAnalyze();
+  syncTempRefTabForActiveBoard();
   loadDatabase();
 }
 
@@ -1056,6 +1211,8 @@ function redoStudy() {
 function clearThreatMode(reanalyze = false) {
   if (!threatMode) return;
   threatMode = false;
+  threatFen = null;
+  threatChess = null;
   if (reanalyze) scheduleAnalyze();
   renderEngineArrows();
 }
@@ -1067,30 +1224,40 @@ function toggleThreatMode() {
     return;
   }
   if (chess.inCheck()) {
-    toast('Cannot show null-move threat while in check');
+    toast('Cannot flip side to move while in check');
     return;
   }
   const parts = chess.fen().split(' ');
-  parts[1] = parts[1] === 'w' ? 'b' : 'w';
+  const wasBlack = parts[1] === 'b';
+  parts[1] = wasBlack ? 'w' : 'b';
   parts[3] = '-'; // clear en passant
+  if (wasBlack) {
+    // Black move 16... -> White move 17.
+    parts[5] = String((parseInt(parts[5] || '1', 10) || 1) + 1);
+  }
   const nullFen = parts.join(' ');
   threatMode = true;
+  threatFen = nullFen;
+  threatChess = new Chess(nullFen);
   engineLines.stockfish = {};
   if (analyzePaused) {
     analyzePaused = false;
     syncEngineTogglesUi();
   }
+  analyzePending = false;
   bridgeFetch('/analyze', {
     method: 'POST',
     body: JSON.stringify({
       fen: nullFen,
       moves: [],
-      multipv: 1,
-      stockfish_multipv: 1,
+      multipv: cfg.sfMultipv || 3,
+      stockfish_multipv: cfg.sfMultipv || 3,
       engines: ['stockfish'],
     }),
   }).catch(() => {});
-  toast('⚡ Threat mode ON (red arrow) — press X again to clear');
+  renderEnginePane('stockfish');
+  const sideLbl = wasBlack ? `White (${parts[5]}.)` : `Black (${parts[5]}...)`;
+  toast(`⚡ Threat mode ON — analyzing ${sideLbl} to move (press X to exit)`);
 }
 
 function renderEngineArrows() {
@@ -1401,11 +1568,12 @@ function renderNotation() {
   // Update variation toolbar & annotation buttons
   const inVar = study.isVariation(cursor);
   $('promoteVarBtn').disabled = !inVar;
-  $('makeMainBtn').disabled = !inVar;
-  $('deleteLineBtn').disabled = cursor === 0;
+  if ($('makeMainBtn')) $('makeMainBtn').disabled = !inVar;
+  if ($('deleteLineBtn')) $('deleteLineBtn').disabled = cursor === 0;
+  if ($('truncateBtn')) $('truncateBtn').disabled = cursor === 0;
 
   const curNag = activeNode?.nag || '';
-  for (const b of document.querySelectorAll('.nags button')) {
+  for (const b of document.querySelectorAll('.nags button[data-nag]')) {
     b.classList.toggle('on', b.dataset.nag === curNag);
     b.disabled = !activeNode;
   }
@@ -1468,7 +1636,8 @@ if ($('evalGraph')) $('evalGraph').addEventListener('click', e => {
 // --- Eval Bar & Kibitzer Rendering ---
 function whitePovScore(score) {
   if (!score) return null;
-  const sign = chess.turn === 'w' ? 1 : -1;
+  const activeTurn = (threatMode && threatChess) ? threatChess.turn : chess.turn;
+  const sign = activeTurn === 'w' ? 1 : -1;
   if (score.type === 'cp') return { type: 'cp', value: score.value * sign };
   if (score.type === 'mate') return { type: 'mate', value: score.value * sign };
   return null;
@@ -1486,6 +1655,39 @@ function formatNps(nps) {
   if (nps >= 1_000_000) return `${(nps / 1_000_000).toFixed(2)}M n/s`;
   if (nps >= 1_000) return `${(nps / 1_000).toFixed(1)}k n/s`;
   return `${nps} n/s`;
+}
+
+const evalBarCache = new Map(); // fen4 -> { sc, depth } (max 2500 entries, < 100 KB)
+const EVAL_BAR_HOLD_MS = 120; // hold previous eval bar during rapid move stepping
+let lastMoveNavAt = 0;
+let evalBarSettleTimer = null;
+
+function currentFen4() {
+  return chess.fen().split(' ').slice(0, 4).join(' ');
+}
+
+function getCachedEvalForCurrentPos() {
+  const cached = evalBarCache.get(currentFen4());
+  if (cached) return cached;
+  const cur = currentNode();
+  if (cur) {
+    if (typeof cur.evalMate === 'number') return { sc: { type: 'mate', value: cur.evalMate }, depth: 20 };
+    if (typeof cur.evalCp === 'number') return { sc: { type: 'cp', value: cur.evalCp }, depth: 12 };
+  }
+  return null;
+}
+
+function restoreCachedEvalBar() {
+  // Hold the previous eval bar steady for 120ms while rapidly stepping through moves;
+  // once the user pauses on a move, smoothly glide to its cached eval if available.
+  lastMoveNavAt = performance.now();
+  clearTimeout(evalBarSettleTimer);
+  evalBarSettleTimer = setTimeout(() => {
+    const hit = getCachedEvalForCurrentPos();
+    if (hit && hit.sc) {
+      updateEvalBar(hit.sc);
+    }
+  }, EVAL_BAR_HOLD_MS);
 }
 
 function updateEvalBar(sc) {
@@ -1512,47 +1714,6 @@ function renderWdl(el, wdl) {
     <div class="l" style="width:${l}%">${l >= 14 ? Math.round(l) + '%' : ''}</div>
   `;
 }
-
-function renderEnginePane(engineId) {
-  const isSf = engineId === 'stockfish';
-  const scoreEl = $(isSf ? 'sfScore' : 'lc0Score');
-  const depthEl = $(isSf ? 'sfDepth' : 'lc0Depth');
-  const metaEl = $(isSf ? 'sfMeta' : 'lc0Meta');
-  const wdlEl = $(isSf ? 'sfWdl' : 'lc0Wdl');
-  const linesEl = $(isSf ? 'sfLines' : 'lc0Lines');
-
-  const linesObj = engineLines[engineId];
-  const keys = Object.keys(linesObj).map(Number).sort((a, b) => a - b);
-  if (!keys.length) {
-    scoreEl.textContent = '—';
-    scoreEl.classList.remove('plus');
-    if (depthEl) depthEl.textContent = 'Depth=—';
-    const isEnabled = isSf ? cfg.sfEnabled !== false : cfg.lc0Enabled !== false;
-    metaEl.textContent = !connected ? 'offline' : (!isEnabled || analyzePaused ? 'stopped' : 'waiting…');
-    wdlEl.hidden = true;
-    linesEl.innerHTML = `<div class="empty">${!connected ? 'Connect to chess-cloud-bridge to see live analysis.' : (!isEnabled ? `${isSf ? 'Stockfish' : 'Lc0'} is switched off.` : 'Start or resume analysis to stream live lines.')}</div>`;
-    return;
-  }
-
-  const top = linesObj[keys[0]];
-  const topSc = whitePovScore(top.score);
-  scoreEl.textContent = formatScore(topSc);
-  scoreEl.classList.toggle('plus', topSc && ((topSc.type === 'cp' && topSc.value > 25) || (topSc.type === 'mate' && topSc.value > 0)));
-  const dStr = top.seldepth ? `Depth=${top.depth ?? '?'}/${top.seldepth}` : `Depth=${top.depth ?? '?'}`;
-  if (depthEl) depthEl.textContent = dStr;
-  metaEl.textContent = formatNps(top.nps);
-  renderWdl(wdlEl, top.wdl);
-
-  // Store eval on current node for Eval Graph (prefer Stockfish, fallback Lc0)
-  if (isSf || !engineLines.stockfish[1]) {
-    updateEvalBar(topSc);
-    const cur = currentNode();
-    if (cur && topSc) {
-      if (topSc.type === 'cp') { cur.evalCp = topSc.value; cur.evalMate = null; }
-      else { cur.evalMate = topSc.value; cur.evalCp = null; }
-      renderEvalGraph();
-    }
-  }
 
 function formatPvWithNumbers(sanList) {
   if (!sanList || !sanList.length) return [];
@@ -1598,7 +1759,7 @@ function insertPvIntoNotation(pvUci, maxMoves = 10) {
   }
 }
 
-// Universal right-click context menu helper
+// Universal right-click context menu helper (top-level so every pane & dialog can use it!)
 const genericCtxMenu = $('genericCtxMenu');
 function hideGenericCtx() { if (genericCtxMenu) genericCtxMenu.hidden = true; }
 function showContextMenu(e, items) {
@@ -1632,12 +1793,71 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') hideGenericCtx(); });
 
+function renderEnginePane(engineId) {
+  const isSf = engineId === 'stockfish';
+  const scoreEl = $(isSf ? 'sfScore' : 'lc0Score');
+  const depthEl = $(isSf ? 'sfDepth' : 'lc0Depth');
+  const metaEl = $(isSf ? 'sfMeta' : 'lc0Meta');
+  const wdlEl = $(isSf ? 'sfWdl' : 'lc0Wdl');
+  const linesEl = $(isSf ? 'sfLines' : 'lc0Lines');
+
+  const linesObj = engineLines[engineId];
+  const keys = Object.keys(linesObj).map(Number).sort((a, b) => a - b);
+  if (!keys.length) {
+    scoreEl.textContent = '—';
+    scoreEl.classList.remove('plus');
+    if (depthEl) depthEl.textContent = 'Depth=—';
+    const isEnabled = isSf ? cfg.sfEnabled !== false : cfg.lc0Enabled !== false;
+    metaEl.textContent = !connected ? 'offline' : (!isEnabled || analyzePaused ? 'stopped' : 'waiting…');
+    wdlEl.hidden = true;
+    linesEl.innerHTML = `<div class="empty">${!connected ? 'Connect to chess-cloud-bridge to see live analysis.' : (!isEnabled ? `${isSf ? 'Stockfish' : 'Lc0'} is switched off.` : 'Start or resume analysis to stream live lines.')}</div>`;
+    return;
+  }
+
+  const top = linesObj[keys[0]];
+  const topSc = whitePovScore(top.score);
+  scoreEl.textContent = formatScore(topSc);
+  scoreEl.classList.toggle('plus', topSc && ((topSc.type === 'cp' && topSc.value > 25) || (topSc.type === 'mate' && topSc.value > 0)));
+  const dStr = top.seldepth ? `Depth=${top.depth ?? '?'}/${top.seldepth}` : `Depth=${top.depth ?? '?'}`;
+  if (depthEl) depthEl.textContent = dStr;
+  metaEl.textContent = formatNps(top.nps);
+  renderWdl(wdlEl, top.wdl);
+
+  // Store eval on current node for Eval Graph (prefer Stockfish, fallback Lc0)
+  if (isSf || !engineLines.stockfish[1]) {
+    const depth = Number(top.depth) || 0;
+    const fen4 = currentFen4();
+    // Never update eval bar or cache from a packet that belonged to a different position/turn!
+    if (top._fen4 && top._fen4 !== fen4) return;
+    const cached = evalBarCache.get(fen4);
+    const minDepthToShow = cached ? Math.min(cached.depth, 12) : 10;
+    const settled = (performance.now() - lastMoveNavAt) >= EVAL_BAR_HOLD_MS;
+    if (topSc && (topSc.type === 'mate' || depth >= minDepthToShow)) {
+      if (settled) {
+        updateEvalBar(topSc);
+      }
+      if (!threatMode && (!cached || depth >= cached.depth)) {
+        evalBarCache.set(fen4, { sc: topSc, depth });
+        if (evalBarCache.size > 2500) {
+          evalBarCache.delete(evalBarCache.keys().next().value);
+        }
+      }
+    }
+    const cur = currentNode();
+    if (cur && topSc && !threatMode && (topSc.type === 'mate' || depth >= 8)) {
+      if (topSc.type === 'cp') { cur.evalCp = topSc.value; cur.evalMate = null; }
+      else { cur.evalMate = topSc.value; cur.evalCp = null; }
+      renderEvalGraph();
+    }
+  }
+
   const frag = document.createDocumentFragment();
   for (const k of keys) {
     const info = linesObj[k];
     const sc = whitePovScore(info.score);
-    const sanList = chess.pvToSan(info.pv || [], 20);
-    const numbered = formatPvWithNumbers(sanList);
+    const activeEngineChess = (threatMode && threatChess && isSf) ? threatChess : chess;
+    const sanList = activeEngineChess.pvToSan(info.pv || [], 20);
+    const numbered = formatPvWithNumbersFor(activeEngineChess, sanList);
     const wrap = document.createElement('div');
     wrap.className = 'pv-row-wrap';
     const row = document.createElement('button');
@@ -2138,11 +2358,104 @@ applyNotationSettings();
 let lastDbAnchorFen = null;
 
 // --- Opening Tree & Matching Games (Phase 3 ready) ---
+function syncTempRefTabForActiveBoard() {
+  const cur = boards.find(b => b.id === activeBoardId);
+  const tabBtn = $('tabTempRef');
+  if (!tabBtn) return;
+  const p = cur?.tempRefDbPath || null;
+  if (p) {
+    const shortName = p.split('/').pop().replace(/\.pgn$/i, '');
+    tabBtn.textContent = `🌲 ${shortName}`;
+    tabBtn.hidden = false;
+    for (const b of document.querySelectorAll('.seg-tab[data-dbtab]')) {
+      b.classList.toggle('active', b === tabBtn);
+    }
+    $('refDbView').hidden = false;
+    $('myWorkView').hidden = true;
+  } else {
+    const wasActive = tabBtn.classList.contains('active');
+    tabBtn.hidden = true;
+    if (wasActive) {
+      tabBtn.classList.remove('active');
+      $('tabRefDb')?.classList.add('active');
+      $('refDbView').hidden = false;
+      $('myWorkView').hidden = true;
+    }
+  }
+}
+
+function openTempRefTreeBoard(dbKey, title) {
+  const isBaza = dbKey === 'baza';
+  const b = createNewBoardTab(isBaza ? '🌲 Baza Tree' : `🌲 ${title}`, true);
+  if (!isBaza) {
+    b.tempRefDbPath = dbKey;
+  }
+  switchMainView('board');
+  syncTempRefTabForActiveBoard();
+  loadDatabase(true);
+  toast(isBaza ? 'Opened Baza Reference Tree' : `Opened temporary Opening Reference Tree for ${title} (clears on board close)`);
+}
+
 async function loadDatabase(force = false) {
   const queryFen = frozenDbFen || chess.fen();
   loadMyWorkRadar(queryFen);
   if (frozenDbFen && !force && $('openingTree').children.length > 0) {
     return;
+  }
+  // Temporary per-DB Opening Reference Tree (0 persistent RAM, auto-cleared when board closes!)
+  const curBoard = boards.find(b => b.id === activeBoardId);
+  const tempPath = curBoard?.tempRefDbPath || null;
+  if (tempPath && $('tabTempRef')?.classList.contains('active')) {
+    try {
+      const t0 = performance.now();
+      const data = await bridgeFetch(`/api/mywork/search?fen=${encodeURIComponent(queryFen)}&path=${encodeURIComponent(tempPath)}`);
+      const hits = data.hits || [];
+      const ms = (performance.now() - t0).toFixed(1);
+      const byMove = new Map();
+      for (const h of hits) {
+        if (!h.next_move) continue;
+        let rec = byMove.get(h.next_move);
+        if (!rec) { rec = { san: h.next_move, games: 0, w: 0, d: 0, l: 0 }; byMove.set(h.next_move, rec); }
+        rec.games += 1;
+        if (h.result === '1-0') rec.w += 1;
+        else if (h.result === '1/2-1/2') rec.d += 1;
+        else if (h.result === '0-1') rec.l += 1;
+        else rec.d += 1;
+      }
+      const moves = [...byMove.values()]
+        .sort((a, b) => b.games - a.games)
+        .map(r => {
+          const tot = Math.max(1, r.games);
+          return {
+            san: r.san,
+            games: r.games,
+            w: Math.round((r.w / tot) * 100),
+            d: Math.round((r.d / tot) * 100),
+            l: Math.round((r.l / tot) * 100),
+            elo: 0,
+          };
+        });
+      const games = hits.slice(0, 80).map((h, i) => ({
+        id: `mwref-${i}-${h.game_index}`,
+        white: h.white || '?',
+        black: h.black || '?',
+        white_elo: 0,
+        black_elo: 0,
+        result: h.result || '*',
+        year: h.year || '',
+        eco: '',
+        event: h.event || tempPath,
+        category: 'Ref',
+        _myworkPath: h.path,
+        _myworkGameIndex: h.game_index,
+        _targetPly: h.ply || 0,
+      }));
+      const shortName = tempPath.split('/').pop().replace(/\.pgn$/i, '');
+      $('dbStatusBadge').textContent = `${shortName}: ${hits.length.toLocaleString()} games · ${ms}ms`;
+      $('dbStatusBadge').classList.add('live');
+      renderDbResults(moves, games);
+      return;
+    } catch {}
   }
   const fen4 = queryFen.split(' ').slice(0, 4).join(' ');
   const include = Object.entries(dbFilters).filter(([, v]) => v === 'include').map(([k]) => k).join(',');
@@ -2334,6 +2647,16 @@ function renderDbResults(moves, games) {
           previewDbGameInTemp(g.pgn, lbl);
           return;
         }
+        if (g._myworkPath && typeof g._myworkGameIndex === 'number') {
+          try {
+            const pgn = await fetchSingleMyWorkGamePgn(g._myworkPath, g._myworkGameIndex);
+            if (pgn) {
+              previewDbGameInTemp(pgn, lbl);
+              toast(`Previewing: ${g.white} – ${g.black} (click ↩ Restore to go back)`);
+            }
+          } catch {}
+          return;
+        }
         try {
           const data = await bridgeFetch(`/api/db/game/${g.id}`);
           if (data.pgn) {
@@ -2521,16 +2844,19 @@ function connectBridge() {
         applyBridgeStatus(evt.status);
         break;
       case 'engine_info':
-        // Ignore currmove-only UCI info lines (no PV and no score) so they never wipe out Stockfish's real PV lines!
-        if ((!evt.info.pv || !evt.info.pv.length) && !evt.info.score) break;
+        // Ignore currmove-only or PV-less UCI info lines so stale cross-turn scores can NEVER invert the eval bar!
+        if (!evt.info.pv || !evt.info.pv.length || !evt.info.score) break;
         if (evt.engine !== 'stockfish_b') {
           if (analyzePaused || analyzePending) break;
-          // Drop stale UCI packets whose first PV move isn't legal on the current board
-          const firstUci = evt.info.pv?.[0];
-          if (firstUci && firstUci.length >= 4) {
-            const legal = chess.legalMoves();
-            if (!legal.some(m => m.uci === firstUci)) break;
-          }
+          // Drop stale UCI packets whose first PV move isn't legal on the current board (or threat-mode flipped board).
+          // Because White moves are never legal for Black (and vice-versa), this mathematically prevents +2/-2 sign inversions!
+          const firstUci = evt.info.pv[0];
+          if (!firstUci || firstUci.length < 4) break;
+          const refChess = (threatMode && threatChess && evt.engine === 'stockfish') ? threatChess : chess;
+          const legal = refChess.legalMoves();
+          if (!legal.some(m => m.uci === firstUci)) break;
+          evt.info._fen4 = currentFen4();
+          evt.info._turn = refChess.turn;
         }
         if (!engineLines[evt.engine]) engineLines[evt.engine] = {};
         engineLines[evt.engine][evt.info.multipv || 1] = evt.info;
@@ -2583,7 +2909,10 @@ function activeEngineList() {
   return list;
 }
 
+let analyzeSeq = 0;
+
 function scheduleAnalyze() {
+  const mySeq = ++analyzeSeq;
   engineLines = { stockfish: {}, lc0: {} };
   renderEnginePane('stockfish');
   renderEnginePane('lc0');
@@ -2599,28 +2928,33 @@ function scheduleAnalyze() {
   analyzePending = true;
   clearTimeout(analyzeDebounce);
   analyzeDebounce = setTimeout(async () => {
+    if (mySeq !== analyzeSeq) return;
     try {
       if (!engines.length) {
-        analyzePending = false;
+        if (mySeq === analyzeSeq) analyzePending = false;
         const st = await bridgeFetch('/stop', { method: 'POST' });
         applyBridgeStatus(st);
         return;
       }
+      const movesUci = currentMovesUci();
+      const hasNull = movesUci.includes('0000');
       const st = await bridgeFetch('/analyze', {
         method: 'POST',
         body: JSON.stringify({
-          fen: startFen === Chess.START_FEN ? 'startpos' : startFen,
-          moves: currentMovesUci(),
+          fen: hasNull ? chess.fen() : (startFen === Chess.START_FEN ? 'startpos' : startFen),
+          moves: hasNull ? [] : movesUci,
           multipv: cfg.sfMultipv || cfg.multipv || 3,
           stockfish_multipv: cfg.sfMultipv || 3,
           lc0_multipv: cfg.lc0Multipv || 3,
           engines,
         }),
       });
-      analyzePending = false;
-      applyBridgeStatus(st);
+      if (mySeq === analyzeSeq) {
+        analyzePending = false;
+        applyBridgeStatus(st);
+      }
     } catch {
-      analyzePending = false;
+      if (mySeq === analyzeSeq) analyzePending = false;
     }
   }, 80);
 }
@@ -2690,6 +3024,7 @@ function importPgnText(pgnText, fenText, targetCursor = null) {
   saveLocalStudy();
   renderAll();
   scheduleAnalyze();
+  syncTempRefTabForActiveBoard();
   loadDatabase();
 }
 
@@ -3006,6 +3341,9 @@ function switchMainView(view, skipDbListReload = false) {
   if (isDb) {
     if (!skipDbListReload) loadDatabasesWindow();
   } else {
+    if (!boards.length) {
+      createNewBoardTab('Board 1', true);
+    }
     applySplits();
   }
   renderBoardsBar();
@@ -3140,60 +3478,165 @@ function extractMainlineTokens(pgn) {
   return out;
 }
 
+let miniStudy = null;
+let miniStartFen = Chess.START_FEN;
+let miniPath = []; // array of Study nodes from root to current selection
+let miniNodeBtnMap = new Map();
+
 function loadMiniGame(pgn) {
   try {
-    const c = new Chess(Study.extractFenHeader(pgn || '') || Chess.START_FEN);
-    miniGameMoves = [{ san: null, fen: c.fen() }];
-    const tokens = extractMainlineTokens(pgn || '');
-    for (const tok of tokens) {
-      try {
-        const res = c.play(tok);
-        miniGameMoves.push({ san: res.san, fen: c.fen() });
-      } catch { break; }
-    }
-    miniCursor = 0;
-    renderMiniState();
+    miniStartFen = Study.extractFenHeader(pgn || '') || Chess.START_FEN;
+    const parsed = Study.parsePgn(pgn || '', Chess, miniStartFen);
+    miniStudy = parsed.study;
+    miniPath = [];
+    renderMiniTree();
+    selectMiniPath([]);
   } catch {
-    miniGameMoves = [{ san: null, fen: Chess.START_FEN }];
-    miniCursor = 0;
-    renderMiniState();
+    miniStudy = new Study();
+    miniStartFen = Chess.START_FEN;
+    miniPath = [];
+    renderMiniTree();
+    selectMiniPath([]);
   }
 }
 
-function stepMiniGame(idx) {
-  if (!miniGameMoves.length) return;
-  miniCursor = Math.max(0, Math.min(idx, miniGameMoves.length - 1));
-  renderMiniState();
-}
-
-function renderMiniState() {
-  if (!miniGameMoves.length) return;
-  renderMiniBoard(miniGameMoves[miniCursor].fen);
+function selectMiniPath(path) {
+  miniPath = path.slice();
+  const c = new Chess(miniStartFen);
+  for (const node of miniPath) {
+    try { c.play(node.move); } catch { break; }
+  }
+  renderMiniBoard(c.fen());
   const el = $('dbmMiniNotation');
   if (!el) return;
-  const frag = document.createDocumentFragment();
-  for (let i = 1; i < miniGameMoves.length; i++) {
-    if (i % 2 === 1) {
+  const prev = el.querySelector('.mini-mv.active');
+  if (prev) prev.classList.remove('active');
+  const curNode = miniPath.length ? miniPath[miniPath.length - 1] : null;
+  if (curNode) {
+    const btn = miniNodeBtnMap.get(curNode);
+    if (btn) {
+      btn.classList.add('active');
+      btn.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+function stepMiniGame(dir) {
+  if (!miniStudy) return;
+  if (dir === 'home') { selectMiniPath([]); return; }
+  if (dir === 'end') {
+    const p = miniPath.slice();
+    let cur = p.length ? p[p.length - 1] : miniStudy.root;
+    while (cur && cur.children && cur.children.length) {
+      cur = cur.children[0];
+      p.push(cur);
+    }
+    selectMiniPath(p);
+    return;
+  }
+  if (dir < 0) {
+    if (miniPath.length > 0) selectMiniPath(miniPath.slice(0, -1));
+  } else if (dir > 0) {
+    const cur = miniPath.length ? miniPath[miniPath.length - 1] : miniStudy.root;
+    if (cur && cur.children && cur.children.length) {
+      selectMiniPath([...miniPath, cur.children[0]]);
+    }
+  }
+}
+
+function renderMiniTree() {
+  const el = $('dbmMiniNotation');
+  if (!el) return;
+  miniNodeBtnMap = new Map();
+  if (!miniStudy || !miniStudy.root.children.length) {
+    el.innerHTML = '<span style="color:var(--muted)">No moves in this game.</span>';
+    return;
+  }
+  const startParts = (miniStartFen || Chess.START_FEN).split(' ');
+  const baseFullMove = parseInt(startParts[5] || '1', 10) || 1;
+  const baseBlackStart = startParts[1] === 'b';
+
+  const makeMoveBtn = (node, nodePath, plyIdx, isMain, forceBlackNum) => {
+    const frag = document.createDocumentFragment();
+    const totalHalf = (baseFullMove - 1) * 2 + (baseBlackStart ? 1 : 0) + plyIdx;
+    const isWhite = (totalHalf % 2) === 0;
+    const moveNum = Math.floor(totalHalf / 2) + 1;
+    if (isWhite) {
       const num = document.createElement('span');
       num.className = 'mnum';
-      num.textContent = `${Math.floor((i + 1) / 2)}.`;
+      num.textContent = `${moveNum}.`;
+      frag.append(num);
+    } else if (forceBlackNum) {
+      const num = document.createElement('span');
+      num.className = 'mnum';
+      num.textContent = `${moveNum}…`;
       frag.append(num);
     }
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'mini-mv' + (i === miniCursor ? ' active' : '');
-    b.textContent = miniGameMoves[i].san;
-    b.onclick = () => stepMiniGame(i);
+    b.className = 'mini-mv' + (isMain ? ' main' : '');
+    const nagSym = node.nag && typeof NAG_TO_SYM !== 'undefined' ? (NAG_TO_SYM[node.nag] || '') : '';
+    b.textContent = node.san + nagSym;
+    const capturedPath = nodePath.slice();
+    b.onclick = () => selectMiniPath(capturedPath);
+    miniNodeBtnMap.set(node, b);
     frag.append(b, ' ');
+    if (node.comment) {
+      const cmt = document.createElement('span');
+      cmt.className = 'mini-cmt';
+      cmt.textContent = node.comment;
+      frag.append(cmt, ' ');
+    }
+    return frag;
+  };
+
+  const renderBranch = (parentNode, prefixPath, startPly, container, isMainBranch, depth) => {
+    let curParent = parentNode;
+    let curPrefix = prefixPath.slice();
+    let ply = startPly;
+    let forceNum = true;
+    while (curParent && curParent.children && curParent.children.length) {
+      const mainChild = curParent.children[0];
+      const nextPath = [...curPrefix, mainChild];
+      container.append(makeMoveBtn(mainChild, nextPath, ply, isMainBranch, forceNum));
+      forceNum = !!mainChild.comment;
+      // Render sibling variations right after the main move
+      if (curParent.children.length > 1) {
+        for (let s = 1; s < curParent.children.length; s++) {
+          const altChild = curParent.children[s];
+          const varDiv = document.createElement('div');
+          varDiv.className = 'mini-var';
+          const altPath = [...curPrefix, altChild];
+          varDiv.append(makeMoveBtn(altChild, altPath, ply, false, true));
+          if (altChild.children && altChild.children.length) {
+            renderBranch(altChild, altPath, ply + 1, varDiv, false, depth + 1);
+          }
+          container.append(varDiv);
+        }
+        forceNum = true;
+      }
+      curParent = mainChild;
+      curPrefix = nextPath;
+      ply += 1;
+    }
+  };
+
+  const frag = document.createDocumentFragment();
+  if (miniStudy.root.comment) {
+    const cmt = document.createElement('div');
+    cmt.className = 'mini-cmt';
+    cmt.textContent = miniStudy.root.comment;
+    frag.append(cmt);
   }
+  renderBranch(miniStudy.root, [], 0, frag, true, 0);
   el.replaceChildren(frag);
-  el.querySelector('.mini-mv.active')?.scrollIntoView({ block: 'nearest' });
 }
 
 function resetMiniPreview(label = 'Select a game to preview') {
   dbmSelectedGame = null;
-  miniGameMoves = [];
-  miniCursor = 0;
+  miniStudy = null;
+  miniPath = [];
+  miniNodeBtnMap = new Map();
   if ($('dbmMiniInfo')) $('dbmMiniInfo').textContent = label;
   if ($('dbmMiniNotation')) $('dbmMiniNotation').innerHTML = '';
   if ($('dbmLoadSelectedBtn')) $('dbmLoadSelectedBtn').disabled = true;
@@ -3430,6 +3873,7 @@ function makeTableResizable(tableEl, storageKey) {
       };
       const onUp = () => {
         handle.classList.remove('resizing');
+        tableEl._justResizedUntil = performance.now() + 260;
         saved[idx] = Math.round(th.getBoundingClientRect().width);
         writeJSON(storageKey, saved);
         handle.removeEventListener('pointermove', onMove);
@@ -3446,6 +3890,123 @@ function makeTableResizable(tableEl, storageKey) {
 
 makeTableResizable($('dbmPreviewTable'), 'talon.colWidths.dbmPreview');
 makeTableResizable(document.querySelector('.dbm-table'), 'talon.colWidths.dbmList');
+
+// Resizable right preview pane (mini-board + full variation notation)
+(function wireDbmRightSplitter() {
+  const sp = $('dbmPreviewSplitter');
+  const rightPane = document.querySelector('.dbm-preview-right');
+  if (!sp || !rightPane) return;
+  if (typeof cfg.dbmRightW === 'number' && cfg.dbmRightW >= 240 && cfg.dbmRightW <= 680) {
+    rightPane.style.width = `${cfg.dbmRightW}px`;
+  }
+  sp.ondblclick = () => {
+    delete cfg.dbmRightW;
+    rightPane.style.width = '';
+    writeJSON(STORAGE_CFG, cfg);
+  };
+  sp.onpointerdown = e => {
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    sp.classList.add('dragging');
+    const startX = e.clientX;
+    const startW = rightPane.getBoundingClientRect().width;
+    const onMove = ev => {
+      const w = Math.max(240, Math.min(680, Math.round(startW - (ev.clientX - startX))));
+      rightPane.style.width = `${w}px`;
+      cfg.dbmRightW = w;
+    };
+    const onUp = () => {
+      sp.classList.remove('dragging');
+      writeJSON(STORAGE_CFG, cfg);
+      sp.removeEventListener('pointermove', onMove);
+      sp.removeEventListener('pointerup', onUp);
+      sp.removeEventListener('pointercancel', onUp);
+    };
+    sp.addEventListener('pointermove', onMove);
+    sp.addEventListener('pointerup', onUp);
+    sp.addEventListener('pointercancel', onUp);
+  };
+})();
+
+// Sortable columns for #dbmPreviewTable
+let dbmGameSortKey = 'index';
+let dbmGameSortDir = 1; // 1 = asc, -1 = desc
+
+function parseGameDateNum(g) {
+  const raw = String(g.date || g.year || '').trim();
+  const m = raw.match(/(\d{4})(?:[.\-/](\d{1,2}))?(?:[.\-/](\d{1,2}))?/);
+  if (!m) return 0;
+  return parseInt(m[1], 10) * 10000 + (parseInt(m[2] || '0', 10) * 100) + parseInt(m[3] || '0', 10);
+}
+
+function parseVcsScore(g) {
+  const s = String(g.vcs || '');
+  const m = s.match(/(\d+)v/);
+  const v = m ? parseInt(m[1], 10) : 0;
+  return v * 10 + (s.includes('C') ? 2 : 0) + (s.includes('↗') ? 1 : 0);
+}
+
+function sortDbmGamesList(list) {
+  const k = dbmGameSortKey;
+  const dir = dbmGameSortDir;
+  return list.slice().sort((a, b) => {
+    let cmp = 0;
+    if (k === 'index') {
+      const av = (a.index ?? a.id ?? 0);
+      const bv = (b.index ?? b.id ?? 0);
+      cmp = av - bv;
+    } else if (k === 'white_elo' || k === 'black_elo' || k === 'moves') {
+      cmp = (Number(a[k]) || 0) - (Number(b[k]) || 0);
+    } else if (k === 'date') {
+      const ad = parseGameDateNum(a);
+      const bd = parseGameDateNum(b);
+      if (!ad && !bd) cmp = 0;
+      else if (!ad) return 1;
+      else if (!bd) return -1;
+      else cmp = ad - bd;
+    } else if (k === 'vcs') {
+      cmp = parseVcsScore(a) - parseVcsScore(b);
+    } else {
+      const as = String(a[k] || '').toLowerCase();
+      const bs = String(b[k] || '').toLowerCase();
+      cmp = as.localeCompare(bs);
+    }
+    if (cmp !== 0) return cmp * dir;
+    return ((a.index ?? a.id ?? 0) - (b.index ?? b.id ?? 0));
+  });
+}
+
+function updateDbmGameSortIndicators() {
+  for (const th of document.querySelectorAll('#dbmPreviewTable th.sortable-th[data-g-sort]')) {
+    const ind = th.querySelector('.sort-ind');
+    if (!ind) continue;
+    if (th.dataset.gSort === dbmGameSortKey) ind.textContent = dbmGameSortDir > 0 ? '▲' : '▼';
+    else ind.textContent = '';
+  }
+}
+
+for (const th of document.querySelectorAll('#dbmPreviewTable th.sortable-th[data-g-sort]')) {
+  th.onclick = () => {
+    const tbl = $('dbmPreviewTable');
+    if (tbl && tbl._justResizedUntil && performance.now() < tbl._justResizedUntil) return;
+    const k = th.dataset.gSort;
+    if (dbmGameSortKey === k) {
+      dbmGameSortDir = -dbmGameSortDir;
+    } else {
+      dbmGameSortKey = k;
+      // Default descending for Date, Elo, Moves, Vars; ascending for #, names, ECO, etc.
+      dbmGameSortDir = ['date', 'white_elo', 'black_elo', 'moves', 'vcs'].includes(k) ? -1 : 1;
+    }
+    updateDbmGameSortIndicators();
+    if (dbmVirtState.list.length) {
+      dbmVirtState.list = sortDbmGamesList(dbmVirtState.list);
+      const wrap = document.querySelector('.dbm-preview-table-wrap');
+      if (wrap) wrap.scrollTop = 0;
+      renderDbmVirtualRange(0, Math.min(dbmVirtState.list.length, 80));
+    }
+  };
+}
+updateDbmGameSortIndicators();
 
 // Virtualized Games Table renderer (keeps DOM under ~100 rows even for 10,000-game PGNs, zero scroll-loop!)
 const DBM_ROW_H = 24;
@@ -3635,10 +4196,11 @@ function renderPreviewGamesRows(games, isMyWorkPath = null, showAll = false) {
     tbody.innerHTML = '<tr><td colspan="13" style="color:var(--muted);padding:10px">No games match the current filter.</td></tr>';
     return;
   }
-  const list = showAll ? games : games.slice(0, 500);
+  const rawList = showAll ? games : games.slice(0, 500);
+  const list = (dbmGameSortKey === 'index' && dbmGameSortDir === 1) ? rawList : sortDbmGamesList(rawList);
   dbmVirtState = { list, isMyWorkPath, activeKey: null, start: -1, end: -1 };
   const wrap = document.querySelector('.dbm-preview-table-wrap');
-  if (isMyWorkPath) {
+  if (isMyWorkPath && dbmGameSortKey === 'index' && dbmGameSortDir === 1) {
     // Render the bottom window FIRST so wrap.scrollHeight is immediately full height, then scroll to bottom once!
     const initStart = Math.max(0, list.length - 80);
     renderDbmVirtualRange(initStart, list.length);
@@ -3694,10 +4256,17 @@ function invalidateMyWorkCache(relPath = null) {
   }
 }
 
+function isTitledTuesdayGame(g) {
+  const hay = `${g.event || ''} ${g.site || ''} ${g.white || ''} ${g.black || ''}`.toLowerCase();
+  return hay.includes('titled tuesday') || hay.includes('titled-tuesday') || /\btt\b/.test(hay);
+}
+
 function filterAndRenderMyWorkGames(fullView = false) {
   const playerQ = ($('dbmSearchPlayer')?.value || '').trim().toLowerCase();
   const evQ = ($('dbmSearchEvent')?.value || '').trim().toLowerCase();
+  const ttOnly = Boolean($('dbmTtBtn')?.classList.contains('active'));
   const filtered = dbmCurrentMyWorkGames.filter(g => {
+    if (ttOnly && !isTitledTuesdayGame(g)) return false;
     if (playerQ && !(`${g.white || ''} ${g.black || ''}`).toLowerCase().includes(playerQ)) return false;
     if (evQ && !(`${g.event || ''} ${g.eco || ''}`).toLowerCase().includes(evQ)) return false;
     return true;
@@ -3796,6 +4365,109 @@ if ($('dbmNewDbBtn')) {
   };
 }
 
+const dbmSelectedDbs = new Set();
+let dbmAllMyWorkPaths = [];
+
+let dbPropsTarget = null;
+function openDbPropertiesDialog(dbKey, title, metaStr = '') {
+  dbPropsTarget = { dbKey, title };
+  if ($('dbPropsMeta')) $('dbPropsMeta').textContent = metaStr || (dbKey === 'baza' ? 'Reference Database (data/db)' : `MyWork/${dbKey}`);
+  const nameInp = $('dbPropsName');
+  if (nameInp) {
+    nameInp.value = dbKey === 'baza' ? title : dbKey.split('/').pop();
+    nameInp.disabled = (dbKey === 'baza');
+  }
+  if ($('dbPropsIcon')) $('dbPropsIcon').value = (cfg.dbIcons && cfg.dbIcons[dbKey]) || '';
+  if ($('dbPropsError')) $('dbPropsError').textContent = '';
+  $('dbPropsDialog')?.showModal();
+}
+
+if ($('dbPropsForm')) {
+  $('dbPropsForm').onsubmit = async e => {
+    e.preventDefault();
+    if (!dbPropsTarget) return;
+    const { dbKey } = dbPropsTarget;
+    const iconVal = $('dbPropsIcon')?.value || '';
+    const errEl = $('dbPropsError');
+    if (errEl) errEl.textContent = '';
+
+    let finalKey = dbKey;
+    if (dbKey !== 'baza') {
+      const wantName = ($('dbPropsName')?.value || '').trim();
+      const curBase = dbKey.split('/').pop();
+      const normalizedWant = wantName.toLowerCase().endsWith('.pgn') ? wantName : `${wantName}.pgn`;
+      if (wantName && normalizedWant.toLowerCase() !== curBase.toLowerCase()) {
+        try {
+          const res = await bridgeFetch('/api/mywork/rename', {
+            method: 'POST',
+            body: JSON.stringify({ old_path: dbKey, new_name: wantName }),
+          });
+          const newPath = res.new_path;
+          finalKey = newPath;
+          // Re-link open boards, DB tabs, caches, hidden list, and custom icons cleanly
+          if (cfg.dbIcons && cfg.dbIcons[dbKey]) {
+            cfg.dbIcons[newPath] = cfg.dbIcons[dbKey];
+            delete cfg.dbIcons[dbKey];
+          }
+          if (Array.isArray(cfg.hiddenDbs)) {
+            cfg.hiddenDbs = cfg.hiddenDbs.map(x => x === dbKey ? newPath : x);
+          }
+          for (const b of boards) {
+            if (b.activeMyWorkPath === dbKey) b.activeMyWorkPath = newPath;
+            if (b.tempRefDbPath === dbKey) b.tempRefDbPath = newPath;
+          }
+          if (activeMyWorkPath === dbKey) activeMyWorkPath = newPath;
+          if (dbmCurrentMyWorkPath === dbKey) dbmCurrentMyWorkPath = newPath;
+          for (const t of dbmOpenTabs) {
+            if (t.path === dbKey) {
+              t.path = newPath;
+              t.id = `mw:${newPath}`;
+              t.title = newPath.split('/').pop().replace(/\.pgn$/i, '');
+            }
+          }
+          invalidateMyWorkCache(dbKey);
+          invalidateMyWorkCache(newPath);
+          persistBoards();
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message || 'Rename failed';
+          return;
+        }
+      }
+    }
+
+    cfg.dbIcons = cfg.dbIcons || {};
+    if (iconVal) cfg.dbIcons[finalKey] = iconVal;
+    else delete cfg.dbIcons[finalKey];
+    writeJSON(STORAGE_CFG, cfg);
+    $('dbPropsDialog')?.close();
+    await loadDatabasesWindow();
+    loadMyWorkTree();
+    renderBoardsBar();
+    toast(finalKey !== dbKey ? `Renamed to ${finalKey}` : 'Properties saved');
+  };
+}
+
+async function copyOrExportMyWorkDb(relPath, mode = 'copy') {
+  try {
+    const data = await bridgeFetch(`/api/mywork/file?path=${encodeURIComponent(relPath)}`);
+    const text = data.pgn || '';
+    if (mode === 'copy') {
+      await copyText(text, `Copied ${relPath} (${formatBytesShort(text.length)})`);
+    } else {
+      const blob = new Blob([text], { type: 'application/x-chess-pgn' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = relPath.split('/').pop();
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`Exported ${relPath.split('/').pop()}`);
+    }
+  } catch (err) {
+    toast(`Failed to read ${relPath}: ${err.message}`);
+  }
+}
+
 async function loadDatabasesWindow() {
   renderMiniBoard(Chess.START_FEN);
   const sideEl = $('dbmFolderTree');
@@ -3825,10 +4497,19 @@ async function loadDatabasesWindow() {
     }
   }
   walk(mwNodes);
+  dbmAllMyWorkPaths = mwFiles.map(f => f.path);
 
   // Update file datalist for Save Game As
   const fl = $('myworkFileList');
   if (fl) fl.innerHTML = mwFiles.map(f => `<option value="${f.name.replace(/\.pgn$/i, '')}"></option>`).join('');
+
+  let trashItems = [];
+  try {
+    const tr = await bridgeFetch('/api/mywork/trash');
+    trashItems = tr.items || [];
+  } catch {}
+  const hiddenSet = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
+  const hiddenCount = mwFiles.filter(f => hiddenSet.has(f.path)).length + (hiddenSet.has('baza') ? 1 : 0);
 
   sideEl.innerHTML = '';
   const mkSide = (label, filterVal) => {
@@ -3845,12 +4526,98 @@ async function loadDatabasesWindow() {
   mkSide('★ All Databases', 'baza');
   mkSide(`Reference: Baza (${refCount ? (refCount / 1e6).toFixed(1) + 'M' : '—'})`, 'ref');
   for (const f of folders) mkSide(`📁 ${f}`, `folder:${f}`);
+  if (hiddenCount > 0 || dbmActiveSource === 'hidden') {
+    mkSide(`👁 Hidden (${hiddenCount})`, 'hidden');
+  }
+  mkSide(`🗑 Recently Deleted (${trashItems.length})`, 'trash');
 
   listEl.innerHTML = '';
-  const addDbRow = (title, gamesStr, sizeStr, modStr, crtStr, fmt, path, onSelect, onOpen) => {
+
+  // Special view: Recently Deleted (14-day auto-flush trash)
+  if (dbmActiveSource === 'trash') {
+    if ($('dbmSectionTitle')) $('dbmSectionTitle').textContent = `Recently Deleted · Auto-flushes after 14 days (${trashItems.length})`;
+    if (!trashItems.length) {
+      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">Recently Deleted is empty. Deleted databases are kept here for 14 days before auto-flushing.</td></tr>';
+      return;
+    }
+    for (const item of trashItems) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td style="text-align:center;width:26px">🗑</td>
+        <td class="g-player">${escHtml(item.name.replace(/\.pgn$/i, ''))}</td>
+        <td class="g-elo">—</td>
+        <td class="g-elo">${escHtml(formatBytesShort(item.size_bytes))}</td>
+        <td class="g-yr">${escHtml(formatShortDate(item.deleted_ms))}</td>
+        <td class="g-yr" style="color:var(--accent)">${item.days_left}d left</td>
+        <td class="g-eco">TRASH</td>
+        <td class="g-ev">${escHtml(item.original_path)}</td>
+      `;
+      const doRestore = async () => {
+        try {
+          const res = await bridgeFetch('/api/mywork/trash/restore', { method: 'POST', body: JSON.stringify({ id: item.id }) });
+          toast(`Restored ${res.restored_path}`);
+          await loadDatabasesWindow();
+          loadMyWorkTree();
+        } catch (err) { toast(`Restore failed: ${err.message}`); }
+      };
+      const doPurge = async () => {
+        if (!window.confirm(`Permanently delete "${item.name}"? This cannot be undone.`)) return;
+        try {
+          await bridgeFetch(`/api/mywork/trash?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+          toast(`Permanently deleted ${item.name}`);
+          await loadDatabasesWindow();
+        } catch (err) { toast(`Delete failed: ${err.message}`); }
+      };
+      tr.ondblclick = doRestore;
+      tr.oncontextmenu = e => {
+        showContextMenu(e, [
+          { label: `↩ Restore "${item.name}"`, action: doRestore },
+          { label: '✕ Delete Permanently', danger: true, action: doPurge },
+          'sep',
+          { label: '🗑 Empty All Recently Deleted', danger: true, action: async () => {
+            if (!window.confirm(`Permanently delete all ${trashItems.length} item(s) in Recently Deleted?`)) return;
+            await bridgeFetch('/api/mywork/trash', { method: 'DELETE' });
+            toast('Emptied Recently Deleted');
+            await loadDatabasesWindow();
+          } },
+        ]);
+      };
+      listEl.append(tr);
+    }
+    return;
+  }
+
+  if ($('dbmSectionTitle')) {
+    $('dbmSectionTitle').textContent = dbmActiveSource === 'hidden' ? `Hidden Databases (${hiddenCount})` : 'My Databases';
+  }
+  const syncSelectAllCb = () => {
+    const allCb = $('dbmSelectAllDbs');
+    if (!allCb) return;
+    const boxes = [...listEl.querySelectorAll('.db-select-check')];
+    const checked = boxes.filter(b => b.checked).length;
+    allCb.checked = boxes.length > 0 && checked === boxes.length;
+    allCb.indeterminate = checked > 0 && checked < boxes.length;
+  };
+  if ($('dbmSelectAllDbs')) {
+    $('dbmSelectAllDbs').onchange = () => {
+      const want = $('dbmSelectAllDbs').checked;
+      for (const cb of listEl.querySelectorAll('.db-select-check')) {
+        cb.checked = want;
+        const key = cb.dataset.dbKey;
+        if (want) dbmSelectedDbs.add(key);
+        else dbmSelectedDbs.delete(key);
+      }
+      syncSelectAllCb();
+    };
+  }
+  const addDbRow = (dbKey, title, gamesStr, sizeStr, modStr, crtStr, fmt, path, onSelect, onOpen) => {
     const tr = document.createElement('tr');
+    const isChecked = dbmSelectedDbs.has(dbKey);
+    const isHidden = hiddenSet.has(dbKey);
+    const isBaza = dbKey === 'baza';
     tr.innerHTML = `
-      <td class="g-player">${escHtml(title)}</td>
+      <td style="text-align:center;width:26px"><input type="checkbox" class="db-select-check" data-db-key="${escHtml(dbKey)}"${isChecked ? ' checked' : ''} title="Include in Ctrl+F Selected Databases search"></td>
+      <td class="g-player">${renderDbIconHtml(dbKey, title)}${escHtml(title)}</td>
       <td class="g-elo">${escHtml(gamesStr)}</td>
       <td class="g-elo">${escHtml(sizeStr)}</td>
       <td class="g-yr">${escHtml(modStr)}</td>
@@ -3858,11 +4625,68 @@ async function loadDatabasesWindow() {
       <td class="g-eco">${escHtml(fmt)}</td>
       <td class="g-ev" style="max-width:260px">${escHtml(path)}</td>
     `;
+    const cb = tr.querySelector('.db-select-check');
+    cb.onclick = e => e.stopPropagation();
+    cb.onchange = () => {
+      if (cb.checked) dbmSelectedDbs.add(dbKey);
+      else dbmSelectedDbs.delete(dbKey);
+      syncSelectAllCb();
+    };
     tr.onclick = () => {
       dbmFocusPane = 'dblist';
       for (const r of listEl.querySelectorAll('tr')) r.classList.remove('active-row');
       tr.classList.add('active-row');
       onSelect();
+    };
+    tr.oncontextmenu = e => {
+      const toggleHide = () => {
+        const list = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
+        if (list.has(dbKey)) list.delete(dbKey);
+        else list.add(dbKey);
+        cfg.hiddenDbs = [...list];
+        writeJSON(STORAGE_CFG, cfg);
+        toast(list.has(dbKey) ? `Hidden "${title}" (view in 👁 Hidden sidebar)` : `Unhid "${title}"`);
+        loadDatabasesWindow();
+      };
+      const items = [
+        { label: `📂 Open ${title}`, action: onOpen },
+        { label: `🌲 Opening Reference Tree (New Board)`, action: () => openTempRefTreeBoard(dbKey, title) },
+        { label: `🔍 Search in ${title} (Ctrl+F)`, action: () => {
+          dbmSelectedDbs.clear();
+          dbmSelectedDbs.add(dbKey);
+          openFilterDialog();
+        } },
+      ];
+      if (!isBaza) {
+        items.push(
+          'sep',
+          { label: '📋 Copy Database (PGN)', action: () => copyOrExportMyWorkDb(dbKey, 'copy') },
+          { label: '⬇ Export .pgn File', action: () => copyOrExportMyWorkDb(dbKey, 'export') },
+        );
+      }
+      items.push(
+        'sep',
+        { label: '⚙ Properties (Rename & Icon)…', action: () => openDbPropertiesDialog(dbKey, title, `${path} · ${gamesStr} games · ${sizeStr}`) },
+        { label: isHidden ? '👁 Unhide Database' : '👁 Hide Database', action: toggleHide },
+      );
+      if (!isBaza) {
+        items.push({
+          label: '🗑 Move to Recently Deleted (14d)',
+          danger: true,
+          action: async () => {
+            try {
+              await bridgeFetch('/api/mywork/trash', { method: 'POST', body: JSON.stringify({ path: dbKey }) });
+              closeDbmTab(`mw:${dbKey}`);
+              invalidateMyWorkCache(dbKey);
+              toast(`Moved "${title}" to Recently Deleted (kept 14 days)`);
+              await loadDatabasesWindow();
+              loadMyWorkTree();
+              renderBoardsBar();
+            } catch (err) { toast(`Delete failed: ${err.message}`); }
+          },
+        });
+      }
+      showContextMenu(e, items);
     };
     tr._onOpen = onOpen;
     tr.ondblclick = onOpen;
@@ -3871,8 +4695,12 @@ async function loadDatabasesWindow() {
   };
 
   let autoLoaded = false;
-  if (dbmActiveSource === 'baza' || dbmActiveSource === 'ref') {
+  const showBaza = (dbmActiveSource === 'baza' && !hiddenSet.has('baza'))
+    || dbmActiveSource === 'ref'
+    || (dbmActiveSource === 'hidden' && hiddenSet.has('baza'));
+  if (showBaza) {
     const bazaRow = addDbRow(
+      'baza',
       'Baza (Reference DB)',
       refCount.toLocaleString(),
       '12.7 GB',
@@ -3888,6 +4716,9 @@ async function loadDatabasesWindow() {
   }
 
   const filteredMw = mwFiles.filter(f => {
+    if (dbmActiveSource === 'hidden') return hiddenSet.has(f.path);
+    if (hiddenSet.has(f.path)) return false;
+    if (dbmActiveSource === 'ref') return false;
     if (dbmActiveSource.startsWith('folder:')) {
       return f.path.startsWith(dbmActiveSource.slice(7) + '/');
     }
@@ -3906,6 +4737,7 @@ async function loadDatabasesWindow() {
 
   for (const f of filteredMw) {
     const row = addDbRow(
+      f.path,
       f.name.replace(/\.pgn$/i, ''),
       (f.games || 1).toLocaleString(),
       formatBytesShort(f.size_bytes),
@@ -3921,6 +4753,7 @@ async function loadDatabasesWindow() {
       autoLoaded = true;
     }
   }
+  syncSelectAllCb();
 }
 
 async function loadBazaPreview() {
@@ -3971,8 +4804,202 @@ $('dbmEliteBtn').onclick = () => {
   const on = !$('dbmEliteBtn').classList.contains('active');
   $('dbmEliteBtn').classList.toggle('active', on);
   activeDbFilter.minElo = on ? 2400 : 0;
-  loadBazaPreview();
+  if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames();
+  else loadBazaPreview();
 };
+if ($('dbmTtBtn')) {
+  $('dbmTtBtn').onclick = () => {
+    const on = !$('dbmTtBtn').classList.contains('active');
+    $('dbmTtBtn').classList.toggle('active', on);
+    if (dbmCurrentMyWorkPath) {
+      filterAndRenderMyWorkGames();
+    } else {
+      $('dbmSearchEvent').value = on ? 'Titled Tuesday' : '';
+      activeDbFilter.event = on ? 'Titled Tuesday' : '';
+      loadBazaPreview();
+    }
+  };
+}
+
+// Resizable Left Vertical Sidebar (#boardsBarResizer)
+(function wireSidebarResizer() {
+  const handle = $('boardsBarResizer');
+  if (!handle) return;
+  if (typeof cfg.sidebarW === 'number' && cfg.sidebarW >= 120 && cfg.sidebarW <= 420) {
+    document.documentElement.style.setProperty('--sidebar-w', `${cfg.sidebarW}px`);
+  }
+  handle.ondblclick = () => {
+    delete cfg.sidebarW;
+    document.documentElement.style.removeProperty('--sidebar-w');
+    writeJSON(STORAGE_CFG, cfg);
+    requestAnimationFrame(fitBoardToPane);
+  };
+  handle.onpointerdown = e => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add('dragging');
+    const onMove = ev => {
+      const w = Math.max(120, Math.min(420, Math.round(ev.clientX)));
+      document.documentElement.style.setProperty('--sidebar-w', `${w}px`);
+      cfg.sidebarW = w;
+      fitBoardToPane();
+    };
+    const onUp = () => {
+      handle.classList.remove('dragging');
+      writeJSON(STORAGE_CFG, cfg);
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
+  };
+})();
+
+// Load Previous / Next Game in the active MyWork database (wraps around cleanly!)
+async function loadAdjacentDbGame(delta) {
+  if (!activeMyWorkPath || activeMyWorkGameIndex === null) return;
+  const curBoard = boards.find(b => b.id === activeBoardId);
+  if (curBoard?.dirty) {
+    if (cfg.autoSaveLinked && typeof quickSaveCurrentGame === 'function') {
+      await quickSaveCurrentGame();
+    } else if (!window.confirm('You have unsaved changes on this game. Discard and load the next/previous game?')) {
+      return;
+    }
+  }
+  try {
+    const games = await fetchMyWorkGamesForPath(activeMyWorkPath);
+    if (!games.length) return;
+    const total = games.length;
+    const nextIdx = ((activeMyWorkGameIndex + delta) % total + total) % total;
+    const g = games[nextIdx];
+    const pgn = await fetchSingleMyWorkGamePgn(activeMyWorkPath, nextIdx);
+    const label = `${shortSurname(g?.white || '?')} – ${shortSurname(g?.black || '?')}`;
+    importPgnText(pgn, '');
+    setActiveMyWorkFile(activeMyWorkPath, nextIdx);
+    if (curBoard) {
+      curBoard.title = label;
+      curBoard.dirty = false;
+    }
+    persistBoards();
+    renderBoardsBar();
+    toast(`Game #${nextIdx + 1} / ${total} · ${label}`);
+  } catch (err) {
+    toast(`Could not load game: ${err.message}`);
+  }
+}
+if ($('prevDbGameBtn')) $('prevDbGameBtn').onclick = () => loadAdjacentDbGame(-1);
+if ($('nextDbGameBtn')) $('nextDbGameBtn').onclick = () => loadAdjacentDbGame(1);
+
+// General Settings modal (Low-RAM GPU toggle, Auto-Unload, Auto-Save, ECO, Sidebar Tabs)
+let desktopSettingsCache = { disable_gpu: false, stockfish_hash_mb: 128 };
+if ($('generalSettingsBtn')) {
+  $('generalSettingsBtn').onclick = async () => {
+    try {
+      desktopSettingsCache = await bridgeFetch('/api/desktop-settings');
+    } catch {}
+    if ($('gsDisableGpu')) $('gsDisableGpu').checked = Boolean(desktopSettingsCache.disable_gpu);
+    if ($('gsSfHash')) $('gsSfHash').value = String(desktopSettingsCache.stockfish_hash_mb || 128);
+    if ($('gsAutoUnload')) $('gsAutoUnload').checked = cfg.autoUnloadEngine !== false;
+    if ($('gsAutoSave')) $('gsAutoSave').checked = Boolean(cfg.autoSaveLinked);
+    if ($('gsShowEco')) $('gsShowEco').checked = cfg.showOpeningName !== false;
+    if ($('gsVerticalTabs')) $('gsVerticalTabs').checked = Boolean(cfg.verticalTabs);
+    if ($('gsStatus')) $('gsStatus').textContent = '';
+    $('generalSettingsDialog')?.showModal();
+  };
+}
+if ($('generalSettingsForm')) {
+  $('generalSettingsForm').onsubmit = async e => {
+    e.preventDefault();
+    const prevGpu = Boolean(desktopSettingsCache.disable_gpu);
+    const nextDesktop = {
+      disable_gpu: Boolean($('gsDisableGpu')?.checked),
+      stockfish_hash_mb: Number($('gsSfHash')?.value) || 128,
+    };
+    cfg.autoUnloadEngine = Boolean($('gsAutoUnload')?.checked);
+    cfg.autoSaveLinked = Boolean($('gsAutoSave')?.checked);
+    cfg.showOpeningName = Boolean($('gsShowEco')?.checked);
+    cfg.verticalTabs = Boolean($('gsVerticalTabs')?.checked);
+    writeJSON(STORAGE_CFG, cfg);
+    if (typeof applyTabsOrientation === 'function') applyTabsOrientation();
+    if ($('openingBadge')) $('openingBadge').hidden = (cfg.showOpeningName === false) || !$('openingBadge').textContent;
+    try {
+      desktopSettingsCache = await bridgeFetch('/api/desktop-settings', {
+        method: 'POST',
+        body: JSON.stringify(nextDesktop),
+      });
+    } catch {}
+    $('generalSettingsDialog')?.close();
+    if (prevGpu !== nextDesktop.disable_gpu) {
+      toast(`Saved! Restart Talon to apply Low-RAM GPU ${nextDesktop.disable_gpu ? 'ON' : 'OFF'}.`);
+    } else {
+      toast('Settings saved');
+    }
+  };
+}
+
+// Sync Chess.com & Lichess Online Games into a local MyWork PGN database
+if ($('dbmOnlineSyncBtn')) {
+  $('dbmOnlineSyncBtn').onclick = () => {
+    const saved = cfg.onlineSync || {};
+    if ($('oiChessComUser')) $('oiChessComUser').value = saved.chesscom_user || '';
+    if ($('oiLichessUser')) $('oiLichessUser').value = saved.lichess_user || '';
+    if ($('oiTargetDb')) $('oiTargetDb').value = saved.target_path || 'OnlineGames.pgn';
+    if ($('oiTimeClass')) $('oiTimeClass').value = saved.time_class || 'all';
+    if ($('oiMonths')) $('oiMonths').value = saved.max_months ?? 6;
+    if ($('oiMaxGames')) $('oiMaxGames').value = saved.max_games ?? 400;
+    if ($('oiTtOnly')) $('oiTtOnly').checked = Boolean(saved.titled_tuesday_only);
+    if ($('oiError')) $('oiError').textContent = '';
+    if ($('oiStatus')) $('oiStatus').textContent = '';
+    $('onlineImportDialog')?.showModal();
+  };
+}
+if ($('onlineImportForm')) {
+  $('onlineImportForm').onsubmit = async e => {
+    e.preventDefault();
+    const chesscom_user = ($('oiChessComUser')?.value || '').trim();
+    const lichess_user = ($('oiLichessUser')?.value || '').trim();
+    if (!chesscom_user && !lichess_user) {
+      if ($('oiError')) $('oiError').textContent = 'Enter a Chess.com and/or Lichess username.';
+      return;
+    }
+    const payload = {
+      chesscom_user: chesscom_user || null,
+      lichess_user: lichess_user || null,
+      target_path: ($('oiTargetDb')?.value || 'OnlineGames.pgn').trim() || 'OnlineGames.pgn',
+      time_class: $('oiTimeClass')?.value || 'all',
+      max_months: Number($('oiMonths')?.value ?? 6),
+      max_games: Number($('oiMaxGames')?.value ?? 400),
+      titled_tuesday_only: Boolean($('oiTtOnly')?.checked),
+    };
+    cfg.onlineSync = payload;
+    writeJSON(STORAGE_CFG, cfg);
+
+    const btn = $('oiSubmitBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+    if ($('oiError')) $('oiError').textContent = '';
+    if ($('oiStatus')) $('oiStatus').textContent = 'Fetching games from Chess.com / Lichess APIs…';
+    try {
+      const res = await bridgeFetch('/api/mywork/import-online', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      invalidateMyWorkCache(res.path);
+      $('onlineImportDialog')?.close();
+      await loadDatabasesWindow();
+      loadMyWorkTree();
+      const baseTitle = res.path.replace(/\.pgn$/i, '');
+      openOrFocusDbmTab('mywork', res.path, baseTitle);
+      toast(`Synced ${res.added} new game${res.added === 1 ? '' : 's'} into ${res.path} (${res.skipped_duplicates} already saved)`);
+    } catch (err) {
+      if ($('oiError')) $('oiError').textContent = err.message || 'Sync failed';
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Sync Games'; }
+      if ($('oiStatus')) $('oiStatus').textContent = '';
+    }
+  };
+}
 $('dbmRefreshBtn').onclick = loadDatabasesWindow;
 $('dbmNewFolderBtn').onclick = () => $('mwNewFolderBtn').click();
 if ($('dbmNewBoardBtn')) {
@@ -4105,26 +5132,75 @@ function renderSetupBoard() {
   el.replaceChildren(frag);
 }
 
+function populateFilterScopes() {
+  const sel = $('fScopeSelect');
+  if (!sel) return;
+  const isDbOpened = $('databasesView')?.classList.contains('db-opened') && mainView === 'databases';
+  const opts = [];
+  if (isDbOpened && dbmCurrentMyWorkPath) {
+    opts.push({ value: 'current', label: `This DB: ${dbmCurrentMyWorkPath}` });
+    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
+    opts.push({ value: 'baza', label: '17M Baza DB (Reference)' });
+  } else if (isDbOpened && !dbmCurrentMyWorkPath) {
+    opts.push({ value: 'baza', label: 'This DB: 17M Baza (Reference)' });
+    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
+  } else {
+    if (dbmSelectedDbs.size > 0) {
+      opts.push({ value: 'selected', label: `Selected Databases (${dbmSelectedDbs.size} checked)` });
+    }
+    opts.push({ value: 'all', label: 'All Databases (Baza + MyWork)' });
+    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
+    opts.push({ value: 'baza', label: '17M Baza DB (Reference)' });
+  }
+  sel.innerHTML = opts.map(o => `<option value="${escHtml(o.value)}">${escHtml(o.label)}</option>`).join('');
+  sel.value = opts[0].value;
+}
+
+function matchesGameDataFilter(g, f) {
+  if (f.white && !String(g.white || '').toLowerCase().includes(f.white.toLowerCase())) return false;
+  if (f.black && !String(g.black || '').toLowerCase().includes(f.black.toLowerCase())) return false;
+  if (f.event && !String(g.event || '').toLowerCase().includes(f.event.toLowerCase())) return false;
+  if (f.eco && !String(g.eco || '').toUpperCase().startsWith(f.eco.toUpperCase())) return false;
+  if (f.result && f.result !== 'any' && String(g.result || '') !== f.result) return false;
+  if (f.minElo > 0) {
+    const wE = Number(g.white_elo) || 0;
+    const bE = Number(g.black_elo) || 0;
+    if (Math.max(wE, bE) < f.minElo) return false;
+  }
+  const yr = parseInt(String(g.year || (g.date || '').slice(0, 4)), 10) || 0;
+  if (f.minYear > 0 && (!yr || yr < f.minYear)) return false;
+  if (f.maxYear > 0 && (!yr || yr > f.maxYear)) return false;
+  return true;
+}
+
+async function fetchMyWorkGamesForPath(relPath) {
+  if (myWorkGamesCache.has(relPath)) return myWorkGamesCache.get(relPath);
+  const data = await bridgeFetch(`/api/mywork/games?path=${encodeURIComponent(relPath)}`);
+  const games = data.games || [];
+  myWorkGamesCache.set(relPath, games);
+  return games;
+}
+
 function openFilterDialog() {
   $('filterError').textContent = '';
+  populateFilterScopes();
   $('fWhite').value = activeDbFilter.white || '';
   $('fBlack').value = activeDbFilter.black || '';
   $('fEvent').value = activeDbFilter.event || '';
   $('fEco').value = activeDbFilter.eco || '';
-  $('fMinElo').value = activeDbFilter.minElo || 0;
+  const isMyWorkScope = ['current', 'all-mywork', 'selected'].includes($('fScopeSelect')?.value) && (dbmCurrentMyWorkPath || !dbmSelectedDbs.has('baza'));
+  $('fMinElo').value = isMyWorkScope ? 0 : (activeDbFilter.minElo || 0);
   $('fMinYear').value = activeDbFilter.minYear || '';
   $('fMaxYear').value = activeDbFilter.maxYear || '';
   $('fResult').value = activeDbFilter.result || 'any';
   $('fSort').value = activeDbFilter.sort || 'relevance';
   renderSetupPalette();
   loadSetupFromFen(chess.fen());
-  if ($('fPosTarget')) {
-    $('fPosTarget').value = dbmCurrentMyWorkPath ? 'mywork' : 'baza';
-  }
   $('filterDialog').showModal();
 }
 
 $('dbmFilterModalBtn').onclick = openFilterDialog;
+if ($('dbmAllFilterBtn')) $('dbmAllFilterBtn').onclick = openFilterDialog;
 for (const btn of document.querySelectorAll('[data-ftab]')) {
   btn.onclick = () => {
     const t = btn.dataset.ftab;
@@ -4169,52 +5245,82 @@ $('fResetBtn').onclick = () => {
   $('dbmSearchEvent').value = '';
   $('dbmEliteBtn').classList.add('active');
   $('filterDialog').close();
-  loadBazaPreview();
+  if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames(true);
+  else loadBazaPreview();
 };
 
 $('filterForm').onsubmit = async e => {
   e.preventDefault();
+  $('filterError').textContent = '';
   const isPos = !$('fTabPosition').hidden;
+  const scope = $('fScopeSelect')?.value || (dbmCurrentMyWorkPath ? 'current' : 'baza');
+  const openResultsPane = (title, rows, singleMwPath = null) => {
+    $('filterDialog').close();
+    switchMainView('databases');
+    $('databasesView')?.classList.add('db-opened');
+    if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
+    $('dbmPreviewTitle').textContent = title;
+    renderPreviewGamesRows(rows, singleMwPath, true);
+  };
+
   if (isPos) {
     const fen = $('fFenInput').value.trim();
     if (!fen) { $('filterError').textContent = 'Enter a FEN or set up a position.'; return; }
-    const target = $('fPosTarget')?.value || 'baza';
     try {
-      if (target === 'mywork') {
+      const wantBaza = scope === 'baza' || scope === 'all' || (scope === 'selected' && dbmSelectedDbs.has('baza'));
+      const wantMyWork = scope === 'current' || scope === 'all-mywork' || scope === 'all'
+        || (scope === 'selected' && [...dbmSelectedDbs].some(k => k !== 'baza'));
+
+      const rows = [];
+      let totalBaza = 0;
+      let bazaMs = 0;
+
+      if (wantMyWork) {
         const data = await bridgeFetch(`/api/mywork/search?fen=${encodeURIComponent(fen)}`);
-        const hits = data.hits || [];
-        $('filterDialog').close();
-        switchMainView('databases');
-        $('dbmPreviewTitle').textContent = `MyWork Position Search: ${hits.length.toLocaleString()} matching game${hits.length === 1 ? '' : 's'}`;
-        const rows = hits.map(h => ({
-          index: h.game_index,
-          white: h.white || h.name,
-          black: h.black || (h.next_move ? `→ ${h.next_move}` : ''),
-          white_elo: 0,
-          black_elo: 0,
-          result: '*',
-          moves: Math.ceil((h.ply || 0) / 2),
-          eco: '',
-          event: `${h.path} (#${(h.game_index || 0) + 1})`,
-          year: '',
-          _myworkPath: h.path,
-        }));
-        renderPreviewGamesRows(rows, null);
-        toast(`Found ${hits.length} matching game${hits.length === 1 ? '' : 's'} in MyWork`);
-        return;
+        let hits = data.hits || [];
+        if (scope === 'current' && dbmCurrentMyWorkPath) {
+          hits = hits.filter(h => h.path === dbmCurrentMyWorkPath);
+        } else if (scope === 'selected') {
+          hits = hits.filter(h => dbmSelectedDbs.has(h.path));
+        }
+        for (const h of hits) {
+          rows.push({
+            index: h.game_index,
+            white: h.white || h.name,
+            black: h.black || (h.next_move ? `→ ${h.next_move}` : ''),
+            white_elo: 0,
+            black_elo: 0,
+            result: '*',
+            moves: Math.ceil((h.ply || 0) / 2),
+            eco: '',
+            event: scope === 'current' ? `#${(h.game_index || 0) + 1}` : `${h.path} (#${(h.game_index || 0) + 1})`,
+            year: '',
+            _myworkPath: h.path,
+          });
+        }
       }
-      const q = new URLSearchParams({
-        fen,
-        min_elo: String(Number($('fMinElo').value) || 0),
-        exclude: 'fics',
-        limit: '80',
-      });
-      const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`);
-      $('filterDialog').close();
-      switchMainView('databases');
-      $('dbmPreviewTitle').textContent = `Position Search: ${(data.matched_games || 0).toLocaleString()} matching games · ${(data.elapsed_ms || 0).toFixed(1)}ms`;
-      renderPreviewGamesRows(data.games || [], null);
-      toast(`Found ${(data.matched_games || 0).toLocaleString()} games for position`);
+
+      if (wantBaza) {
+        const q = new URLSearchParams({
+          fen,
+          min_elo: String(Number($('fMinElo').value) || 0),
+          exclude: 'fics',
+          limit: '80',
+        });
+        const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`);
+        totalBaza = data.matched_games || 0;
+        bazaMs = data.elapsed_ms || 0;
+        for (const g of (data.games || [])) rows.push(g);
+      }
+
+      const scopeLabel = scope === 'current' ? dbmCurrentMyWorkPath
+        : scope === 'selected' ? `Selected DBs (${dbmSelectedDbs.size})`
+        : scope === 'all' ? 'All Databases'
+        : scope === 'all-mywork' ? 'All MyWork'
+        : '17M Baza';
+      const extra = wantBaza ? ` · Baza ${totalBaza.toLocaleString()} (${bazaMs.toFixed(1)}ms)` : '';
+      openResultsPane(`Position Search [${scopeLabel}]: ${rows.length.toLocaleString()} game${rows.length === 1 ? '' : 's'}${extra}`, rows, scope === 'current' ? dbmCurrentMyWorkPath : null);
+      toast(`Found ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'} in ${scopeLabel}`);
     } catch (err) {
       $('filterError').textContent = err.message;
     }
@@ -4232,10 +5338,70 @@ $('filterForm').onsubmit = async e => {
     maxYear: Number($('fMaxYear').value) || 0,
     sort: $('fSort').value,
   };
-  $('dbmEliteBtn').classList.toggle('active', activeDbFilter.minElo >= 2400);
-  $('filterDialog').close();
-  switchMainView('databases');
-  loadBazaPreview();
+
+  if (scope === 'current' && dbmCurrentMyWorkPath) {
+    const games = dbmCurrentMyWorkGames.length ? dbmCurrentMyWorkGames : await fetchMyWorkGamesForPath(dbmCurrentMyWorkPath);
+    const matched = games.filter(g => matchesGameDataFilter(g, activeDbFilter));
+    openResultsPane(`${dbmCurrentMyWorkPath} · ${matched.length.toLocaleString()} / ${games.length.toLocaleString()} filtered`, matched, dbmCurrentMyWorkPath);
+    toast(`Filtered ${matched.length.toLocaleString()} games in ${dbmCurrentMyWorkPath}`);
+    return;
+  }
+
+  if (scope === 'baza') {
+    $('dbmEliteBtn').classList.toggle('active', activeDbFilter.minElo >= 2400);
+    $('filterDialog').close();
+    switchMainView('databases');
+    $('databasesView')?.classList.add('db-opened');
+    if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
+    loadBazaPreview();
+    return;
+  }
+
+  // Multi-database Game Data search ('selected' | 'all' | 'all-mywork')
+  try {
+    const wantBaza = scope === 'all' || (scope === 'selected' && dbmSelectedDbs.has('baza'));
+    const mwPaths = scope === 'selected'
+      ? [...dbmSelectedDbs].filter(k => k !== 'baza')
+      : dbmAllMyWorkPaths.slice();
+
+    const rows = [];
+    for (const p of mwPaths) {
+      try {
+        const list = await fetchMyWorkGamesForPath(p);
+        for (const g of list) {
+          if (matchesGameDataFilter(g, activeDbFilter)) {
+            rows.push({ ...g, _myworkPath: p, event: g.event && g.event !== '?' ? `${g.event} · ${p}` : p });
+          }
+        }
+      } catch {}
+    }
+
+    if (wantBaza) {
+      const q = new URLSearchParams({
+        limit: '80',
+        min_elo: String(activeDbFilter.minElo || 0),
+        exclude: 'fics,online',
+        sort: activeDbFilter.sort || 'relevance',
+      });
+      if (activeDbFilter.white) q.set('white', activeDbFilter.white);
+      if (activeDbFilter.black) q.set('black', activeDbFilter.black);
+      if (activeDbFilter.event) q.set('event', activeDbFilter.event);
+      if (activeDbFilter.eco) q.set('eco', activeDbFilter.eco);
+      if (activeDbFilter.result && activeDbFilter.result !== 'any') q.set('result', activeDbFilter.result);
+      if (activeDbFilter.minYear) q.set('min_year', String(activeDbFilter.minYear));
+      if (activeDbFilter.maxYear) q.set('max_year', String(activeDbFilter.maxYear));
+      const data = await bridgeFetch(`/api/db/browse?${q.toString()}`);
+      for (const g of (data.games || [])) rows.push(g);
+    }
+
+    const scopeLabel = scope === 'selected' ? `Selected DBs (${dbmSelectedDbs.size})`
+      : scope === 'all' ? 'All Databases'
+      : `All MyWork (${mwPaths.length})`;
+    openResultsPane(`Search [${scopeLabel}]: ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'}`, rows, null);
+    toast(`Found ${rows.length.toLocaleString()} matching games in ${scopeLabel}`);
+  } catch (err) {
+    $('filterError').textContent = err.message;
+  }
 };
 
 function wireSplitter(el, axis, cfgKey, containerEl, minPct, maxPct, defaultPct) {
@@ -4388,7 +5554,11 @@ function showBoardContextMenu(e, sq = null) {
     { label: '⇅ Flip Board (F)', action: () => { flipped = !flipped; renderBoard(); } },
     { label: compareState.active ? '✕ Exit Compare Mode' : '⇄ Twin-Board Compare', action: () => $('compareToggleBtn')?.click() },
     { label: sandboxMode ? '↩ Exit Sandbox Mode' : '✎ Sandbox / What-If Mode', action: () => $('sandboxToggleBtn')?.click() },
-    { label: threatMode ? '⚡ Clear Threat Arrow (X)' : '⚡ Show Threat Arrow (X)', action: () => toggleThreatMode() },
+    { label: threatMode ? '⚡ Clear Threat Analysis (X)' : '⚡ Flip Side / Threat Analysis (X)', action: () => toggleThreatMode() },
+    { label: '⊘ Insert Null Move (Ctrl+Alt+0)', action: () => {
+      if (chess.inCheck()) toast('Cannot insert null move while in check');
+      else { playMove('--'); toast('Inserted null move (--)'); }
+    } },
   ];
   if (sq) {
     items.push({ label: `◎ Highlight ${sq.toUpperCase()}`, action: () => toggleShape(sq, sq, 'green') });
@@ -4396,19 +5566,9 @@ function showBoardContextMenu(e, sq = null) {
   if (shapes.length) {
     items.push({ label: '✕ Clear Arrows & Circles', action: () => { shapes = []; const n = currentNode() || study.root; if (n) n.shapes = undefined; renderShapes(); saveLocalStudy(); } });
   }
-  items.push('sep');
-  for (const [id, label] of BOARD_THEME_MENU_ITEMS) {
-    items.push({
-      label: `${curTheme === id ? '✓ ' : '   '}🎨 ${label}`,
-      action: () => {
-        cfg.boardTheme = id;
-        writeJSON(STORAGE_CFG, cfg);
-        applyBoardTheme(id);
-      },
-    });
-  }
   items.push(
     'sep',
+    { label: '🎨 Board & Appearance Studio…', action: () => openAppearanceDialog() },
     { label: '📋 Copy FEN', action: () => copyText(chess.fen(), 'Copied FEN') },
     { label: (cfg.uiTheme === 'light') ? '🌙 Switch to Dark Mode' : '☀ Switch to Light Mode', action: () => $('uiThemeToggle')?.click() }
   );
@@ -4455,7 +5615,11 @@ document.addEventListener('contextmenu', e => {
     showContextMenu(e, [
       { label: analyzePaused ? '▶ Resume Engines' : '⏸ Pause Engines', action: () => $('analyzeToggleBtn')?.click() },
       { label: '⚙ Stockfish Parameters', action: () => $('sfParamsBtn')?.click() },
-      { label: threatMode ? '⚡ Clear Threat Arrow (X)' : '⚡ Show Threat Arrow (X)', action: () => toggleThreatMode() },
+      { label: threatMode ? '⚡ Clear Threat Analysis (X)' : '⚡ Flip Side / Threat Analysis (X)', action: () => toggleThreatMode() },
+    { label: '⊘ Insert Null Move (Ctrl+Alt+0)', action: () => {
+      if (chess.inCheck()) toast('Cannot insert null move while in check');
+      else { playMove('--'); toast('Inserted null move (--)'); }
+    } },
       { label: isCloudMode() ? '💻 Switch to Local Engines' : '☁ Switch to Cloud Engines', action: () => (isCloudMode() ? $('engSrcLocal') : $('engSrcCloud'))?.click() },
       'sep',
       { label: 'A+ Bigger Engine Font', action: () => $('engFontBigger')?.click() },
@@ -4503,6 +5667,10 @@ function setActiveMyWorkFile(path, gameIndex = undefined) {
   if (curBoard) {
     curBoard.activeMyWorkPath = activeMyWorkPath;
     curBoard.activeMyWorkGameIndex = activeMyWorkGameIndex;
+  }
+  const navWrap = $('dbGameNavWrap');
+  if (navWrap) {
+    navWrap.hidden = !(path && activeMyWorkGameIndex !== null);
   }
   const badge = $('activeFileBadge');
   if (badge) {
@@ -4816,6 +5984,7 @@ async function quickSaveMyWork() {
       const idToClose = pendingCloseBoardId;
       pendingCloseBoardId = null;
       forceCloseBoardTab(idToClose);
+      continueAppCloseIfActive();
     }
   } catch (err) {
     toast(`Save failed: ${err.message}`);
@@ -4895,6 +6064,7 @@ $('saveForm').onsubmit = async e => {
       const idToClose = pendingCloseBoardId;
       pendingCloseBoardId = null;
       forceCloseBoardTab(idToClose);
+      continueAppCloseIfActive();
     }
   } catch (err) {
     $('saveError').textContent = err.message;
@@ -4994,13 +6164,14 @@ $('mwSearchPosBtn').onclick = async () => {
 };
 
 // Quadrant 3 segmented tab switcher (17M DB vs MyWork)
-for (const btn of document.querySelectorAll('.seg-tab[data-dbtab]')) {
+  for (const btn of document.querySelectorAll('.seg-tab[data-dbtab]')) {
   btn.onclick = () => {
     const tab = btn.dataset.dbtab;
     for (const b of document.querySelectorAll('.seg-tab[data-dbtab]')) b.classList.toggle('active', b === btn);
-    $('refDbView').hidden = tab !== 'ref';
+    $('refDbView').hidden = tab === 'mywork';
     $('myWorkView').hidden = tab !== 'mywork';
     if (tab === 'mywork') loadMyWorkTree();
+    else loadDatabase(true);
   };
 }
 
@@ -5016,7 +6187,54 @@ if ($('engFontSmaller')) $('engFontSmaller').onclick = () => { cfg.engFontSize =
 if ($('engFontBigger')) $('engFontBigger').onclick = () => { cfg.engFontSize = Math.min(22, (Number(cfg.engFontSize) || 13.5) + 1); writeJSON(STORAGE_CFG, cfg); applyEngFontSize(); };
 
 $('promoteVarBtn').onclick = () => { if (study.promoteOne(cursor)) { saveLocalStudy(); renderNotation(); } };
-$('makeMainBtn').onclick = () => { study.promote(cursor); saveLocalStudy(); renderNotation(); };
+if ($('makeMainBtn')) $('makeMainBtn').onclick = () => { study.promote(cursor); markBoardDirty(true); saveLocalStudy(); renderNotation(); };
+if ($('truncateBtn')) $('truncateBtn').onclick = () => truncateAfterCurrentKeepRef();
+if ($('commentBeforeBtn')) {
+  $('commentBeforeBtn').onclick = () => {
+    const prevNode = cursor > 1 ? study.line[cursor - 2] : study.root;
+    const curTxt = prevNode.comment || '';
+    const nextTxt = window.prompt('Text before current move:', curTxt);
+    if (nextTxt === null) return;
+    pushUndoState();
+    prevNode.comment = nextTxt.trim() || undefined;
+    markBoardDirty(true);
+    saveLocalStudy();
+    renderNotation();
+  };
+}
+if ($('commentAfterBtn')) {
+  $('commentAfterBtn').onclick = () => {
+    $('commentInput')?.focus();
+    $('commentInput')?.select();
+  };
+}
+if ($('eraseAllAnnotBtn')) {
+  $('eraseAllAnnotBtn').onclick = () => {
+    if (!window.confirm('Delete ALL variations, comments, NAGs, and arrows (keeping only the clean mainline)?')) return;
+    pushUndoState();
+    delete study.root.comment;
+    delete study.root.shapes;
+    let node = study.root;
+    const cleanLine = [];
+    while (node.children && node.children.length) {
+      const main = node.children[0];
+      node.children = [main];
+      delete main.comment;
+      delete main.nag;
+      delete main.shapes;
+      cleanLine.push(main);
+      node = main;
+    }
+    study.line = cleanLine;
+    cursor = Math.min(cursor, study.line.length);
+    rebuildPosition();
+    syncShapesFromNode();
+    markBoardDirty(true);
+    saveLocalStudy();
+    renderAll();
+    toast('Deleted all variations and commentary');
+  };
+}
 $('deleteLineBtn').onclick = () => {
   const kept = study.deleteLine(cursor);
   if (kept) {
@@ -5056,11 +6274,12 @@ $('newBtn').onclick = () => {
 };
 
 // NAG buttons & comment form
-for (const b of document.querySelectorAll('.nags button')) {
+for (const b of document.querySelectorAll('.nags button[data-nag]')) {
   b.onclick = () => {
     const node = currentNode();
     if (!node) return;
     node.nag = node.nag === b.dataset.nag ? '' : b.dataset.nag;
+    markBoardDirty(true);
     saveLocalStudy();
     renderNotation();
   };
@@ -5155,6 +6374,7 @@ $('sfShowToggle').onclick = () => {
   if (cfg.sfEnabled && analyzePaused) analyzePaused = false;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
+  if (!cfg.sfEnabled) unloadEngineProcess('stockfish');
   scheduleAnalyze();
 };
 $('lc0ShowToggle').onclick = () => {
@@ -5164,6 +6384,7 @@ $('lc0ShowToggle').onclick = () => {
   if (cfg.lc0Enabled && analyzePaused) analyzePaused = false;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
+  if (!cfg.lc0Enabled) unloadEngineProcess('lc0');
   scheduleAnalyze();
 };
 $('sfRunToggle').onclick = () => {
@@ -5171,7 +6392,12 @@ $('sfRunToggle').onclick = () => {
   if (cfg.sfEnabled) cfg.sfVisible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
-  if (cfg.sfEnabled && analyzePaused) {
+  if (!cfg.sfEnabled) {
+    unloadEngineProcess('stockfish');
+    if (typeof compareState !== 'undefined' && compareState.active && typeof exitCompareMode === 'function') {
+      exitCompareMode();
+    }
+  } else if (analyzePaused) {
     analyzePaused = false;
     $('analyzeToggleText').textContent = 'Running';
     $('analyzeToggleBtn').querySelector('use').setAttribute('href', '#pause');
@@ -5183,7 +6409,9 @@ $('lc0RunToggle').onclick = () => {
   if (cfg.lc0Enabled) cfg.lc0Visible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
-  if (cfg.lc0Enabled && analyzePaused) {
+  if (!cfg.lc0Enabled) {
+    unloadEngineProcess('lc0');
+  } else if (analyzePaused) {
     analyzePaused = false;
     $('analyzeToggleText').textContent = 'Running';
     $('analyzeToggleBtn').querySelector('use').setAttribute('href', '#pause');
@@ -5986,10 +7214,10 @@ document.addEventListener('keydown', e => {
     } else if ((e.key === 'Escape' || e.key === 'Backspace') && isFullDb) {
       e.preventDefault();
       closeDatabaseFullView();
-    } else if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(miniCursor - 1); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); stepMiniGame(miniCursor + 1); }
-    else if (e.key === 'Home') { e.preventDefault(); stepMiniGame(0); }
-    else if (e.key === 'End') { e.preventDefault(); stepMiniGame(miniGameMoves.length - 1); }
+    } else if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); stepMiniGame(1); }
+    else if (e.key === 'Home') { e.preventDefault(); stepMiniGame('home'); }
+    else if (e.key === 'End') { e.preventDefault(); stepMiniGame('end'); }
     return;
   }
   if (varPopupState) {
@@ -6043,6 +7271,23 @@ document.addEventListener('keydown', e => {
     const topMove = engineLines.stockfish?.[1]?.pv?.[0] || engineLines.lc0?.[1]?.pv?.[0];
     if (topMove) playMove(topMove);
     else toast('Start engine to play top move with Space');
+  }
+  else if ((e.ctrlKey || e.metaKey) && e.key === 'PageUp') {
+    e.preventDefault();
+    loadAdjacentDbGame(-1);
+  }
+  else if ((e.ctrlKey || e.metaKey) && e.key === 'PageDown') {
+    e.preventDefault();
+    loadAdjacentDbGame(1);
+  }
+  else if ((e.ctrlKey || e.metaKey) && e.altKey && (e.key === '0' || e.code === 'Digit0')) {
+    e.preventDefault();
+    if (chess.inCheck()) {
+      toast('Cannot insert null move while in check');
+    } else {
+      playMove('--');
+      toast('Inserted null move (--)');
+    }
   }
   else if (e.key.toLowerCase() === 'x' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
@@ -6172,23 +7417,191 @@ timerTick = setInterval(() => {
 // --- Boot moved to bottom of file so all modules (including compareState) are initialized ---
 
 // ==========================================================================
-// Board Theme Cycle Button (Icon Side-Rail)
+// Board & Appearance Studio (Themes, Piece Styles, App Palettes & Live Preview)
 // ==========================================================================
-const BOARD_THEMES = ['wood', 'green', 'slate', 'walnut', 'obsidian', 'marble'];
-const BOARD_THEME_LABELS = {
-  wood: 'Classic Wood', green: 'Tournament Green', slate: 'Slate Blue',
-  walnut: 'Dark Walnut', obsidian: 'Obsidian', marble: 'Marble',
-};
+const BOARD_THEME_CATALOG = [
+  { id: 'mahogany', name: 'Mahogany Wood', l: '#e8d5b7', d: '#b55b2b' },
+  { id: 'walnut',   name: 'Walnut Wood',   l: '#dec8a4', d: '#865d3b' },
+  { id: 'wood',     name: 'Classic Wood',  l: '#f0d9b5', d: '#b58863' },
+  { id: 'green',    name: 'Tournament',    l: '#eeeed2', d: '#769656' },
+  { id: 'slate',    name: 'Slate Blue',    l: '#dee3e6', d: '#6b889e' },
+  { id: 'nordic',   name: 'Nordic Ice',    l: '#eaf0f6', d: '#7b9bb8' },
+  { id: 'linen',    name: 'Warm Linen',    l: '#f4efe6', d: '#c2b29b' },
+  { id: 'amethyst', name: 'Amethyst',      l: '#efebf7', d: '#7c6ba8' },
+  { id: 'emerald',  name: 'Emerald',       l: '#e5efe9', d: '#3d7a64' },
+  { id: 'obsidian', name: 'Obsidian',      l: '#94a3b8', d: '#334155' },
+];
+const PIECE_STYLE_CATALOG = [
+  { id: 'classic', name: 'Classic Staunton' },
+  { id: 'ivory',   name: 'Warm Ivory Wood' },
+  { id: 'bold',    name: 'High-Contrast' },
+  { id: 'flat',    name: 'Modern Flat' },
+  { id: 'steel',   name: 'Cool Steel' },
+];
+const UI_PALETTE_CATALOG = [
+  { mode: 'light', palette: 'porcelain', name: 'Light · Porcelain', bg: '#f5f6f8', fg: '#4f46e5' },
+  { mode: 'light', palette: 'paper',     name: 'Light · Warm Paper', bg: '#f5f0e6', fg: '#8b4513' },
+  { mode: 'light', palette: 'nord',      name: 'Light · Cool Mist',  bg: '#e8eef6', fg: '#3b6ea5' },
+  { mode: 'dark',  palette: 'obsidian',  name: 'Dark · Obsidian',    bg: '#161616', fg: '#6366f1' },
+  { mode: 'dark',  palette: 'midnight',  name: 'Dark · Midnight',    bg: '#111827', fg: '#6366f1' },
+  { mode: 'dark',  palette: 'espresso',  name: 'Dark · Espresso',    bg: '#1d1916', fg: '#d97706' },
+];
+
+const TABLE_SURFACE_CATALOG = [
+  { id: 'auto',     name: 'Match App Theme', c1: '#e5e7eb', c2: '#9ca3af' },
+  { id: 'walnut',   name: 'Walnut Table',    c1: '#5a412e', c2: '#3f2c1e' },
+  { id: 'oak',      name: 'Light Oak',       c1: '#dfcbad', c2: '#c5ab86' },
+  { id: 'felt',     name: 'Club Felt',       c1: '#2b5842', c2: '#1e3f2f' },
+  { id: 'slate',    name: 'Studio Slate',    c1: '#435064', c2: '#2d3748' },
+  { id: 'charcoal', name: 'Deep Charcoal',   c1: '#242730', c2: '#15171d' },
+];
+
+function applyAppearanceSettings() {
+  document.body.dataset.boardTheme = cfg.boardTheme || 'wood';
+  document.body.dataset.pieceStyle = cfg.pieceStyle || 'classic';
+  document.body.dataset.boardFrame = cfg.boardFrame || 'clean';
+  document.body.dataset.boardTable = cfg.boardTable || 'auto';
+  document.body.dataset.uiPalette = cfg.uiPalette || (cfg.uiTheme === 'dark' ? 'obsidian' : 'porcelain');
+  if ($('themeSelect')) $('themeSelect').value = cfg.boardTheme || 'wood';
+}
+applyAppearanceSettings();
+
+function renderAppearancePreview() {
+  const el = $('appearancePreviewBoard');
+  if (!el) return;
+  const sample = [
+    ['r', 'n', 'b', 'q'],
+    ['p', '',  'k', 'p'],
+    ['P', 'N', '',  'P'],
+    ['R', 'B', 'Q', 'K'],
+  ];
+  const frag = document.createDocumentFragment();
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      const sq = document.createElement('div');
+      sq.className = 'appearance-preview-sq' + ((r + c) % 2 === 1 ? ' dark' : '');
+      const pc = sample[r][c];
+      if (pc) {
+        const sp = document.createElement('span');
+        sp.className = 'piece';
+        sp.innerHTML = glyph(pc);
+        sq.append(sp);
+      }
+      frag.append(sq);
+    }
+  }
+  el.replaceChildren(frag);
+  const bt = BOARD_THEME_CATALOG.find(x => x.id === (cfg.boardTheme || 'wood'));
+  const ps = PIECE_STYLE_CATALOG.find(x => x.id === (cfg.pieceStyle || 'classic'));
+  if ($('appearancePreviewLabel')) {
+    $('appearancePreviewLabel').textContent = `${bt?.name || 'Wood'} · ${ps?.name || 'Classic'}`;
+  }
+  $('frameCleanBtn')?.classList.toggle('active', (cfg.boardFrame || 'clean') === 'clean');
+  $('frameWoodBtn')?.classList.toggle('active', cfg.boardFrame === 'wood');
+}
+
+function openAppearanceDialog() {
+  const swEl = $('apBoardSwatches');
+  if (swEl) {
+    swEl.innerHTML = '';
+    for (const t of BOARD_THEME_CATALOG) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'theme-swatch-btn' + ((cfg.boardTheme || 'wood') === t.id ? ' active' : '');
+      b.innerHTML = `<span class="mini-checker"><span style="background:${t.l}"></span><span style="background:${t.d}"></span><span style="background:${t.d}"></span><span style="background:${t.l}"></span></span><span>${escHtml(t.name)}</span>`;
+      b.onclick = () => {
+        cfg.boardTheme = t.id;
+        writeJSON(STORAGE_CFG, cfg);
+        applyAppearanceSettings();
+        openAppearanceDialog();
+      };
+      swEl.append(b);
+    }
+  }
+
+  const psEl = $('apPiecePills');
+  if (psEl) {
+    psEl.innerHTML = '';
+    for (const p of PIECE_STYLE_CATALOG) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'style-pill' + ((cfg.pieceStyle || 'classic') === p.id ? ' active' : '');
+      b.textContent = p.name;
+      b.onclick = () => {
+        cfg.pieceStyle = p.id;
+        writeJSON(STORAGE_CFG, cfg);
+        applyAppearanceSettings();
+        openAppearanceDialog();
+      };
+      psEl.append(b);
+    }
+  }
+
+  const tbEl = $('apTableSwatches');
+  if (tbEl) {
+    tbEl.innerHTML = '';
+    const curTbl = cfg.boardTable || 'auto';
+    for (const t of TABLE_SURFACE_CATALOG) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'theme-swatch-btn' + (curTbl === t.id ? ' active' : '');
+      b.innerHTML = `<span class="mini-checker"><span style="background:${t.c1}"></span><span style="background:${t.c2}"></span><span style="background:${t.c2}"></span><span style="background:${t.c1}"></span></span><span>${escHtml(t.name)}</span>`;
+      b.onclick = () => {
+        cfg.boardTable = t.id;
+        writeJSON(STORAGE_CFG, cfg);
+        applyAppearanceSettings();
+        openAppearanceDialog();
+      };
+      tbEl.append(b);
+    }
+  }
+
+  const uiEl = $('apUiPalettes');
+  if (uiEl) {
+    uiEl.innerHTML = '';
+    const curMode = cfg.uiTheme || 'light';
+    const curPal = cfg.uiPalette || (curMode === 'dark' ? 'obsidian' : 'porcelain');
+    for (const u of UI_PALETTE_CATALOG) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'theme-swatch-btn' + (curMode === u.mode && curPal === u.palette ? ' active' : '');
+      b.innerHTML = `<span class="mini-checker"><span style="background:${u.bg}"></span><span style="background:${u.fg}"></span><span style="background:${u.fg}"></span><span style="background:${u.bg}"></span></span><span>${escHtml(u.name)}</span>`;
+      b.onclick = () => {
+        cfg.uiTheme = u.mode;
+        cfg.uiPalette = u.palette;
+        writeJSON(STORAGE_CFG, cfg);
+        applyUiTheme(u.mode);
+        applyAppearanceSettings();
+        openAppearanceDialog();
+      };
+      uiEl.append(b);
+    }
+  }
+
+  if ($('frameCleanBtn')) {
+    $('frameCleanBtn').onclick = () => {
+      cfg.boardFrame = 'clean';
+      writeJSON(STORAGE_CFG, cfg);
+      applyAppearanceSettings();
+      renderAppearancePreview();
+    };
+  }
+  if ($('frameWoodBtn')) {
+    $('frameWoodBtn').onclick = () => {
+      cfg.boardFrame = 'wood';
+      writeJSON(STORAGE_CFG, cfg);
+      applyAppearanceSettings();
+      renderAppearancePreview();
+    };
+  }
+
+  renderAppearancePreview();
+  const dlg = $('appearanceDialog');
+  if (dlg && !dlg.open) dlg.showModal();
+}
+
 if ($('themeCycleBtn')) {
-  $('themeCycleBtn').onclick = () => {
-    const cur = cfg.boardTheme || 'wood';
-    const next = BOARD_THEMES[(BOARD_THEMES.indexOf(cur) + 1) % BOARD_THEMES.length];
-    cfg.boardTheme = next;
-    writeJSON(STORAGE_CFG, cfg);
-    document.body.dataset.boardTheme = next;
-    if ($('themeSelect')) $('themeSelect').value = next;
-    toast(`Board theme: ${BOARD_THEME_LABELS[next]}`);
-  };
+  $('themeCycleBtn').onclick = openAppearanceDialog;
 }
 
 // ==========================================================================

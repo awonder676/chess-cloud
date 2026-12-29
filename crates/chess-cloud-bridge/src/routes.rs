@@ -125,6 +125,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/compare/analyze", post(post_compare_analyze))
         .route("/compare/stop", post(post_compare_stop))
         .route("/engine/options", post(post_engine_options))
+        .route("/engine/unload", post(post_engine_unload))
         .route("/lc0/contempt", post(post_lc0_contempt))
         .route("/session/extend", post(post_session_extend))
         .route("/session/timer", post(post_session_timer))
@@ -143,6 +144,11 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/game", get(get_mywork_game))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
+        .route("/api/mywork/rename", post(post_mywork_rename))
+        .route("/api/mywork/trash", get(get_mywork_trash).post(post_mywork_trash).delete(delete_mywork_trash))
+        .route("/api/mywork/trash/restore", post(post_mywork_trash_restore))
+        .route("/api/mywork/import-online", post(post_mywork_import_online))
+        .route("/api/desktop-settings", get(get_desktop_settings).post(post_desktop_settings))
         .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
         .route("/api/vast/offers", post(post_vast_offers))
         .route("/api/vast/instances", get(get_vast_instances))
@@ -246,6 +252,33 @@ async fn post_analyze(
         let _ = state.lc0.stop().await;
     }
 
+    Ok(Json(state.status().await))
+}
+
+#[derive(Deserialize)]
+struct EngineUnloadReq {
+    engine: Option<String>, // "stockfish" | "lc0" | "all"
+}
+
+async fn post_engine_unload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EngineUnloadReq>,
+) -> Result<Json<BridgeStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let target = req.engine.as_deref().unwrap_or("all").to_ascii_lowercase();
+    if target == "stockfish" || target == "all" {
+        state.stockfish.unload().await;
+        if let Some(eng_b) = state.stockfish_b.lock().await.take() {
+            eng_b.unload().await;
+        }
+    }
+    if target == "lc0" || target == "all" {
+        state.lc0.unload().await;
+    }
     Ok(Json(state.status().await))
 }
 
@@ -748,6 +781,7 @@ struct MyWorkDeleteGamesReq {
 #[derive(Debug, Deserialize)]
 struct MyWorkSearchQuery {
     fen: String,
+    path: Option<String>,
 }
 
 async fn get_mywork_tree(
@@ -957,15 +991,500 @@ async fn get_mywork_search(
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let idx_ref = Arc::clone(&state.mywork_index);
     let fen = q.fen.clone();
-    let (hits, ready, indexed_games) = tokio::task::spawn_blocking(move || idx_ref.lookup_fen(&fen))
+    let filter_path = q.path.clone().filter(|s| !s.trim().is_empty());
+    let (mut hits, ready, indexed_games) = tokio::task::spawn_blocking(move || idx_ref.lookup_fen(&fen))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(fp) = filter_path {
+        hits.retain(|h| h.path.eq_ignore_ascii_case(&fp));
+    }
     Ok(Json(serde_json::json!({
         "hits": hits,
         "ready": ready,
         "indexed_games": indexed_games,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkRenameReq {
+    old_path: String,
+    new_name: String,
+}
+
+async fn post_mywork_rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkRenameReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let old_path = req.old_path.clone();
+    let new_name = req.new_name.clone();
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let new_path = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let renamed = mywork::rename_item(&root, &old_path, &new_name)?;
+        idx_ref.remove_path(&old_path);
+        idx_ref.reindex_file(&root, &renamed);
+        Ok(renamed)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "old_path": req.old_path, "new_path": new_path })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkTrashReq {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkTrashIdReq {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkTrashDelQuery {
+    id: Option<String>,
+}
+
+async fn get_mywork_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let items = tokio::task::spawn_blocking(move || mywork::list_trash(&root))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn post_mywork_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkTrashReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let path = req.path.clone();
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let id = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let tid = mywork::trash_item(&root, &path)?;
+        idx_ref.remove_path(&path);
+        Ok(tid)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "id": id, "path": req.path })))
+}
+
+async fn post_mywork_trash_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkTrashIdReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let id = req.id.clone();
+    let idx_ref = Arc::clone(&state.mywork_index);
+    let restored = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let p = mywork::restore_trash_item(&root, &id)?;
+        idx_ref.reindex_file(&root, &p);
+        Ok(p)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "restored_path": restored })))
+}
+
+async fn delete_mywork_trash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkTrashDelQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let id = q.id.clone();
+    let purged = tokio::task::spawn_blocking(move || mywork::purge_trash_item(&root, id.as_deref()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "purged": purged })))
+}
+
+#[derive(Debug, Deserialize)]
+struct OnlineImportReq {
+    chesscom_user: Option<String>,
+    lichess_user: Option<String>,
+    target_path: Option<String>,
+    max_months: Option<usize>,
+    max_games: Option<usize>,
+    time_class: Option<String>,
+    titled_tuesday_only: Option<bool>,
+}
+
+fn extract_pgn_tag(pgn: &str, tag: &str) -> Option<String> {
+    let needle = format!("[{tag} \"");
+    for line in pgn.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(&needle) {
+            if let Some(val) = rest.strip_suffix("\"]") {
+                return Some(val.to_string());
+            }
+        }
+        if !t.is_empty() && !t.starts_with('[') {
+            break;
+        }
+    }
+    None
+}
+
+fn split_simple_pgns(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut seen_moves = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        let is_hdr = t.starts_with('[') && t.ends_with(']');
+        if is_hdr && seen_moves {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+            cur.clear();
+            seen_moves = false;
+        }
+        if !is_hdr && !t.is_empty() {
+            seen_moves = true;
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    let trimmed = cur.trim().to_string();
+    if !trimmed.is_empty() {
+        out.push(trimmed);
+    }
+    out
+}
+
+async fn post_mywork_import_online(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OnlineImportReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let cc_user = req
+        .chesscom_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let li_user = req
+        .lichess_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if cc_user.is_none() && li_user.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provide a Chess.com and/or Lichess username".to_string(),
+        ));
+    }
+
+    let mut target_path = req
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("OnlineGames.pgn")
+        .to_string();
+    if !target_path.to_ascii_lowercase().ends_with(".pgn") {
+        target_path.push_str(".pgn");
+    }
+
+    let max_months = req.max_months.unwrap_or(6);
+    let max_games = req.max_games.unwrap_or(400).clamp(1, 5000);
+    let time_class = req
+        .time_class
+        .as_deref()
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let tt_only = req.titled_tuesday_only.unwrap_or(false);
+
+    // Load existing game URLs from target_path so re-syncing never creates duplicates.
+    let root_for_read = state.mywork_dir.clone();
+    let path_for_read = target_path.clone();
+    let existing_urls: std::collections::HashSet<String> = tokio::task::spawn_blocking(move || {
+        let mut urls = std::collections::HashSet::new();
+        if let Ok(raw) = mywork::read_pgn(&root_for_read, &path_for_read) {
+            for g in split_simple_pgns(&raw) {
+                if let Some(u) = extract_pgn_tag(&g, "Link")
+                    .or_else(|| extract_pgn_tag(&g, "GameURL"))
+                    .or_else(|| {
+                        extract_pgn_tag(&g, "Site").filter(|s| s.starts_with("http"))
+                    })
+                {
+                    urls.insert(u);
+                }
+            }
+        }
+        urls
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("TalonChess/1.0 (local desktop chess analysis client)")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut collected: Vec<(u64, String, &'static str)> = Vec::new(); // (end_time, pgn, source)
+    let mut skipped_duplicates = 0usize;
+    let mut seen_urls = existing_urls;
+
+    // 1. Chess.com Public API
+    if let Some(user) = cc_user {
+        let archives_url = format!("https://api.chess.com/pub/player/{user}/games/archives");
+        let resp = client
+            .get(&archives_url)
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Chess.com request failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Chess.com user '{user}' not found ({})", resp.status()),
+            ));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Chess.com JSON error: {e}")))?;
+        let mut archives: Vec<String> = body["archives"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        archives.reverse(); // newest month first
+        if max_months > 0 && archives.len() > max_months {
+            archives.truncate(max_months);
+        }
+
+        let mut cc_count = 0usize;
+        'months: for m_url in archives {
+            let Ok(m_resp) = client.get(&m_url).send().await else {
+                continue;
+            };
+            if !m_resp.status().is_success() {
+                continue;
+            }
+            let Ok(m_json) = m_resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            let Some(games) = m_json["games"].as_array() else {
+                continue;
+            };
+            for g in games.iter().rev() {
+                if cc_count >= max_games {
+                    break 'months;
+                }
+                if g["rules"].as_str().unwrap_or("chess") != "chess" {
+                    continue;
+                }
+                let tc = g["time_class"].as_str().unwrap_or("").to_ascii_lowercase();
+                if time_class != "all" && tc != time_class {
+                    continue;
+                }
+                let Some(raw_pgn) = g["pgn"].as_str() else {
+                    continue;
+                };
+                let url = g["url"].as_str().unwrap_or("").to_string();
+                let tourn = g["tournament"].as_str().unwrap_or("");
+                let is_tt = tourn.to_ascii_lowercase().contains("titled-tuesday")
+                    || raw_pgn.to_ascii_lowercase().contains("titled-tuesday")
+                    || raw_pgn.to_ascii_lowercase().contains("titled tuesday");
+                if tt_only && !is_tt {
+                    continue;
+                }
+                if !url.is_empty() && !seen_urls.insert(url.clone()) {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+                let mut pgn = raw_pgn.trim().to_string();
+                if is_tt && pgn.contains("[Event \"Live Chess\"]") {
+                    pgn = pgn.replacen("[Event \"Live Chess\"]", "[Event \"Titled Tuesday\"]", 1);
+                }
+                let end_time = g["end_time"].as_u64().unwrap_or(0);
+                collected.push((end_time, pgn, "chesscom"));
+                cc_count += 1;
+            }
+        }
+    }
+
+    // 2. Lichess Public API (skipped if Titled Tuesday only)
+    if let Some(user) = li_user {
+        if !tt_only {
+            let mut url = format!(
+                "https://lichess.org/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false"
+            );
+            if time_class != "all" {
+                url.push_str(&format!("&perfType={time_class}"));
+            }
+            let resp = client
+                .get(&url)
+                .header("Accept", "application/x-chess-pgn")
+                .send()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Lichess request failed: {e}")))?;
+            if !resp.status().is_success() {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("Lichess user '{user}' not found ({})", resp.status()),
+                ));
+            }
+            let raw_pgns = resp
+                .text()
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Lichess read error: {e}")))?;
+            for (i, g) in split_simple_pgns(&raw_pgns).into_iter().rev().enumerate() {
+                let site = extract_pgn_tag(&g, "Site").unwrap_or_default();
+                if site.starts_with("http") && !seen_urls.insert(site) {
+                    skipped_duplicates += 1;
+                    continue;
+                }
+                collected.push((i as u64, g, "lichess"));
+            }
+        }
+    }
+
+    // Sort oldest -> newest so latest games appear at the bottom of the DB
+    collected.sort_by_key(|(ts, _, _)| *ts);
+    let chesscom_added = collected.iter().filter(|(_, _, s)| *s == "chesscom").count();
+    let lichess_added = collected.iter().filter(|(_, _, s)| *s == "lichess").count();
+    let added = collected.len();
+
+    if added > 0 {
+        let root_for_write = state.mywork_dir.clone();
+        let path_for_write = target_path.clone();
+        let idx_ref = Arc::clone(&state.mywork_index);
+        let pgns_to_add: Vec<String> = collected.into_iter().map(|(_, p, _)| p).collect();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let existing = mywork::read_pgn(&root_for_write, &path_for_write).unwrap_or_default();
+            let mut combined = String::with_capacity(existing.len() + pgns_to_add.len() * 800);
+            if !existing.trim().is_empty() {
+                combined.push_str(existing.trim_end());
+                combined.push_str("\n\n");
+            }
+            for (i, p) in pgns_to_add.iter().enumerate() {
+                if i > 0 {
+                    combined.push_str("\n\n");
+                }
+                combined.push_str(p.trim());
+            }
+            combined.push('\n');
+            let _ = mywork::save_pgn(&root_for_write, &path_for_write, &combined)?;
+            idx_ref.reindex_file(&root_for_write, &path_for_write);
+            Ok(())
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "path": target_path,
+        "added": added,
+        "chesscom_added": chesscom_added,
+        "lichess_added": lichess_added,
+        "skipped_duplicates": skipped_duplicates,
+    })))
+}
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+struct DesktopSettings {
+    #[serde(default)]
+    disable_gpu: bool,
+    #[serde(default = "default_sf_hash_mb")]
+    stockfish_hash_mb: u32,
+}
+
+fn default_sf_hash_mb() -> u32 {
+    128
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            disable_gpu: false,
+            stockfish_hash_mb: 128,
+        }
+    }
+}
+
+fn desktop_settings_path(mywork_dir: &std::path::Path) -> std::path::PathBuf {
+    mywork_dir
+        .parent()
+        .unwrap_or(mywork_dir)
+        .join("desktop_settings.json")
+}
+
+async fn get_desktop_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DesktopSettings>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let p = desktop_settings_path(&state.mywork_dir);
+    let settings = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DesktopSettings>(&s).ok())
+        .unwrap_or_default();
+    Ok(Json(settings))
+}
+
+async fn post_desktop_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<DesktopSettings>,
+) -> Result<Json<DesktopSettings>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    req.stockfish_hash_mb = req.stockfish_hash_mb.clamp(16, 4096);
+    let p = desktop_settings_path(&state.mywork_dir);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(&req)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    std::fs::write(&p, body)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(req))
 }
 
 #[derive(Debug, Deserialize)]

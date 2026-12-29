@@ -44,6 +44,7 @@
     </div>
 
     <nav>
+      <button id="generalSettingsBtn" type="button" class="outline-btn" title="General Settings (Low-RAM GPU toggle, Engine auto-unload, Auto-Save, ECO)"><svg><use href="#gear"/></svg><span>Settings</span></button>
       <button id="uiThemeToggle" type="button" class="outline-btn" title="Switch between Dark and ChessBase Light theme">☀ Light</button>
       <button id="connBtn" class="conn-pill" title="Cloud / Vast.ai SSH connection &amp; timer">
         <span id="connLed" class="led"></span>
@@ -72,6 +73,7 @@
   <div id="boardsList" class="boards-list"></div>
   <button type="button" id="addBoardTabBtn" class="board-add-btn" title="Open a new board tab">+ Board</button>
   <button type="button" id="tabsOrientBtn" class="tabs-orient-btn" title="Toggle Top Tabs ↔ Left Sidebar Tabs">◧</button>
+  <div id="boardsBarResizer" class="sidebar-resizer" title="Drag to resize sidebar · double-click to reset"></div>
 </div>
 
 <!-- Mobile quick tab switcher (hidden on desktop 4-quadrant layout) -->
@@ -131,7 +133,7 @@
           <button id="sbExitBtn" type="button" class="rail-btn sb-rail-ctrl sb-exit" hidden title="Exit Sandbox &amp; restore original board (Esc)">↩</button>
           <button id="flipBtn" type="button" class="rail-btn" title="Flip board (F)"><svg><use href="#flip"/></svg></button>
           <button id="copyFenBtn" type="button" class="rail-btn" title="Copy current FEN"><svg><use href="#copy"/></svg></button>
-          <button id="themeCycleBtn" type="button" class="rail-btn" title="Cycle board theme">🎨</button>
+          <button id="themeCycleBtn" type="button" class="rail-btn" title="Board &amp; Appearance Studio (Themes, Pieces &amp; Colors)">🎨</button>
           <select id="themeSelect" hidden aria-hidden="true">
             <option value="wood">Classic Wood</option>
             <option value="green">Tournament Green</option>
@@ -180,6 +182,7 @@
         <div class="seg-tabs" role="tablist">
           <button type="button" class="seg-tab active" id="tabRefDb" data-dbtab="ref">17M DB</button>
           <button type="button" class="seg-tab" id="tabMyWork" data-dbtab="mywork">MyWork</button>
+          <button type="button" class="seg-tab" id="tabTempRef" data-dbtab="tempref" hidden title="Temporary Opening Reference Tree for this board (disappears when closed)">🌲 Ref</button>
         </div>
         <div class="tools">
           <button type="button" id="dbMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current notation">⊕ Merge</button>
@@ -234,22 +237,20 @@
     <section class="quad q-notation panel" id="paneNotation" data-mobile-pane="notation" aria-label="Notation and eval graph">
       <div class="heading">
         <div class="title-group">
-          <button type="button" id="notTitleBtn" class="not-title-btn" title="Click to edit game info or save">Notation</button>
           <span id="notEcoTag" class="not-eco-tag" hidden></span>
           <span id="activeFileBadge" class="file-badge" hidden></span>
+          <span id="dbGameNavWrap" class="db-game-nav" hidden>
+            <button type="button" id="prevDbGameBtn" title="Load Previous Game in Database (wraps around · Ctrl+PageUp)">◀</button>
+            <button type="button" id="nextDbGameBtn" title="Load Next Game in Database (wraps around · Ctrl+PageDown)">▶</button>
+          </span>
           <div class="transp-wrap" id="transpWrap" hidden>
             <button type="button" id="transpBadge" class="transp-badge" title="This position also appears in other MyWork files/games"></button>
             <div id="transpMenu" class="transp-menu" hidden></div>
           </div>
         </div>
-        <div class="tools font-tools">
+        <div class="tools" style="flex-wrap:nowrap;flex-shrink:0">
           <button id="smallerBtn" title="Smaller notation">A−</button>
           <button id="biggerBtn" title="Bigger notation">A+</button>
-        </div>
-        <div class="tools">
-          <button id="promoteVarBtn" disabled title="Promote variation up one level">↑ Promote</button>
-          <button id="makeMainBtn" disabled title="Make main line">⇑ Main</button>
-          <button id="deleteLineBtn" disabled title="Delete variation or truncate">✕ Del</button>
           <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
           <div class="not-settings-wrap" id="notSettingsWrap">
             <button type="button" id="notSettingsBtn" title="Notation display settings"><svg><use href="#gear"/></svg></button>
@@ -274,21 +275,32 @@
       <div id="history" class="notation"></div>
 
       <div class="anno-bar">
-        <div class="nags" role="group" aria-label="Move annotations">
-          <button type="button" data-nag="!!">!!</button>
-          <button type="button" data-nag="!">!</button>
-          <button type="button" data-nag="!?">!?</button>
-          <button type="button" data-nag="?!">?!</button>
-          <button type="button" data-nag="?">?</button>
-          <button type="button" data-nag="??">??</button>
+        <div class="nags" role="group" aria-label="Notation tools and annotations">
+          <button type="button" id="promoteVarBtn" class="cb-tool cb-promote" disabled title="Promote Variation (Alt+↑)">▲</button>
+          <button type="button" id="deleteLineBtn" class="cb-tool cb-del" disabled title="Delete Variation (Ctrl+Y)">✕</button>
+          <button type="button" id="truncateBtn" class="cb-tool" title="Delete Remaining Moves / Truncate Here ( ] )">]</button>
+          <button type="button" id="commentBeforeBtn" class="cb-tool" title="Text Before Move">ᵀ♟</button>
+          <button type="button" id="commentAfterBtn" class="cb-tool" title="Text After Move (C)">♟ᵀ</button>
           <span class="sep"></span>
-          <button type="button" data-nag="+-">+-</button>
-          <button type="button" data-nag="±">±</button>
-          <button type="button" data-nag="⩲">⩲</button>
-          <button type="button" data-nag="=">=</button>
-          <button type="button" data-nag="⩱">⩱</button>
-          <button type="button" data-nag="∓">∓</button>
-          <button type="button" data-nag="-+">-+</button>
+          <button type="button" data-nag="!!" title="Brilliant move">!!</button>
+          <button type="button" data-nag="!" title="Good move">!</button>
+          <button type="button" data-nag="!?" title="Interesting move">!?</button>
+          <button type="button" data-nag="?!" title="Dubious move">?!</button>
+          <button type="button" data-nag="?" title="Mistake">?</button>
+          <button type="button" data-nag="??" title="Blunder">??</button>
+          <span class="sep"></span>
+          <button type="button" data-nag="+-" title="White is winning">+-</button>
+          <button type="button" data-nag="±" title="White is clearly better">±</button>
+          <button type="button" data-nag="⩲" title="White is slightly better">⩲</button>
+          <button type="button" data-nag="=" title="Equal">=</button>
+          <button type="button" data-nag="∞" title="Unclear position">∞</button>
+          <button type="button" data-nag="=∞" title="Compensation for material">=∞</button>
+          <button type="button" data-nag="⩱" title="Black is slightly better">⩱</button>
+          <button type="button" data-nag="∓" title="Black is clearly better">∓</button>
+          <button type="button" data-nag="-+" title="Black is winning">-+</button>
+          <button type="button" data-nag="⇄" title="Counterplay">⇄</button>
+          <span class="sep"></span>
+          <button type="button" id="eraseAllAnnotBtn" class="cb-tool cb-erase" title="Delete All Variations &amp; Commentary (keep mainline only)">🧹</button>
         </div>
         <form id="commentForm" class="comment-row">
           <input id="commentInput" type="text" placeholder="Add comment to current move… (C)" autocomplete="off">
@@ -403,6 +415,8 @@
       <div class="dbm-bar">
         <strong id="dbmSectionTitle">My Databases</strong>
         <div class="tools">
+          <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync Online Games</button>
+          <button type="button" id="dbmAllFilterBtn" title="Search &amp; Filter across All or Selected Databases (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
           <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
           <button type="button" id="dbmRefreshBtn">↻ Refresh</button>
           <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Open Board →</button>
@@ -412,6 +426,7 @@
         <table class="games-table dbm-table">
           <thead>
             <tr>
+              <th style="width:26px;text-align:center"><input type="checkbox" id="dbmSelectAllDbs" title="Select/deselect all databases for Ctrl+F search"></th>
               <th class="sortable-th" data-dbm-sort="name">Title <span class="sort-ind"></span></th>
               <th class="sortable-th" data-dbm-sort="games" style="text-align:right">Games <span class="sort-ind"></span></th>
               <th class="sortable-th" data-dbm-sort="size" style="text-align:right">Size <span class="sort-ind"></span></th>
@@ -441,6 +456,7 @@
             <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
             <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…">
             <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
+            <button type="button" id="dbmTtBtn" class="chip" title="Filter for Titled Tuesday games">🏆 Titled Tuesday</button>
             <button type="button" id="dbmFilterModalBtn" title="Advanced Filter &amp; Position Search (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
             <button type="button" id="dbmSearchGo">Apply</button>
           </div>
@@ -450,24 +466,26 @@
             <thead>
               <tr>
                 <th style="width:24px"></th>
-                <th style="width:42px;text-align:right">#</th>
-                <th style="width:155px">White</th>
-                <th style="width:52px;text-align:right">Elo W</th>
-                <th style="width:155px">Black</th>
-                <th style="width:52px;text-align:right">Elo B</th>
-                <th style="width:50px;text-align:center">Result</th>
-                <th style="width:52px;text-align:right">Moves</th>
-                <th style="width:86px" title="Variations, Comments, and Symbols (ChessBase VCS)">Vars / VCS</th>
-                <th style="width:46px">ECO</th>
-                <th style="width:155px">Tournament</th>
-                <th style="width:86px;text-align:right">Date</th>
-                <th style="width:92px">Annotator</th>
+                <th class="sortable-th" data-g-sort="index" style="width:46px;text-align:right">#<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="white" style="width:155px">White<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="white_elo" style="width:54px;text-align:right">Elo W<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="black" style="width:155px">Black<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="black_elo" style="width:54px;text-align:right">Elo B<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="result" style="width:54px;text-align:center">Result<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="moves" style="width:56px;text-align:right">Moves<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="vcs" style="width:86px" title="Variations, Comments, and Symbols (ChessBase VCS)">Vars / VCS<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="eco" style="width:48px">ECO<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="event" style="width:155px">Tournament<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="date" style="width:88px;text-align:right">Date<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="annotator" style="width:94px">Annotator<span class="sort-ind"></span></th>
               </tr>
             </thead>
             <tbody id="dbmPreviewGames"></tbody>
           </table>
         </div>
       </div>
+
+      <div id="dbmPreviewSplitter" class="dbm-preview-splitter" title="Drag to resize preview &amp; notation pane · double-click to reset"></div>
 
       <div class="dbm-preview-right">
         <div id="dbmMiniInfo" class="dbm-mini-info">Select a game to preview</div>
@@ -543,6 +561,10 @@
       </div>
     </div>
 
+    <label style="margin-top:6px">Search Scope
+      <select id="fScopeSelect"></select>
+    </label>
+
     <div id="fTabFields">
       <div class="grid-2">
         <label>White<input id="fWhite" type="text" placeholder="e.g. Carlsen"></label>
@@ -576,17 +598,9 @@
     </div>
 
     <div id="fTabPosition" hidden>
-      <div class="grid-2" style="margin-top:4px">
-        <label style="margin-top:0">FEN
-          <input id="fFenInput" type="text" spellcheck="false" placeholder="Paste any FEN or edit on the board below">
-        </label>
-        <label style="margin-top:0">Search In
-          <select id="fPosTarget">
-            <option value="baza">17M Baza DB (Zobrist)</option>
-            <option value="mywork">MyWork PGNs (Zobrist)</option>
-          </select>
-        </label>
-      </div>
+      <label style="margin-top:4px">FEN
+        <input id="fFenInput" type="text" spellcheck="false" placeholder="Paste any FEN or edit on the board below">
+      </label>
       <div class="setup-wrap">
         <div id="fSetupBoard" class="setup-board"></div>
         <div class="setup-controls">
@@ -864,13 +878,165 @@
 </dialog>
 
 <dialog id="closeBoardDialog" class="dialog-compact">
-  <h2>Save before closing?</h2>
-  <p class="note" id="closeBoardMsg" style="margin-top:0">Do you want to save this board before closing it?</p>
+  <div class="dlg-head">
+    <h2>Unsaved Changes</h2>
+    <button type="button" id="closeBoardXBtn" style="min-height:24px;padding:0 8px" title="Cancel (do not close)">✕</button>
+  </div>
+  <p class="note" id="closeBoardMsg" style="margin-top:6px">Save changes before closing this board?</p>
   <footer>
     <button type="button" id="closeBoardCancelBtn">Cancel</button>
-    <button type="button" id="closeBoardDiscardBtn" class="outline-btn">Don’t Save</button>
-    <button type="button" id="closeBoardSaveBtn" class="primary">💾 Save &amp; Close</button>
+    <button type="button" id="closeBoardDiscardBtn" class="outline-btn" title="Close board without saving">OK (Don’t Save)</button>
+    <button type="button" id="closeBoardSaveBtn" class="primary">💾 Save</button>
   </footer>
+</dialog>
+
+<dialog id="appearanceDialog" class="appearance-dialog">
+  <div class="dlg-head">
+    <h2>🎨 Board &amp; Appearance Studio</h2>
+    <button type="button" data-close style="min-height:24px;padding:0 8px">✕</button>
+  </div>
+  <div class="appearance-grid">
+    <div class="appearance-preview-col">
+      <div id="appearancePreviewBoard" class="appearance-preview-board"></div>
+      <div id="appearancePreviewLabel" class="note" style="margin:0;text-align:center">Live Preview</div>
+      <div class="pill-row" style="justify-content:center;margin-top:4px">
+        <button type="button" class="style-pill" id="frameCleanBtn">Clean Border</button>
+        <button type="button" class="style-pill" id="frameWoodBtn">Wood Frame</button>
+      </div>
+    </div>
+    <div>
+      <div class="sec-lbl">Board Theme</div>
+      <div id="apBoardSwatches" class="swatch-grid"></div>
+      <div class="sec-lbl">Piece Style</div>
+      <div id="apPiecePills" class="pill-row"></div>
+      <div class="sec-lbl">Table Surface (Area Around Board)</div>
+      <div id="apTableSwatches" class="swatch-grid"></div>
+      <div class="sec-lbl">App Theme (Light &amp; Dark)</div>
+      <div id="apUiPalettes" class="swatch-grid"></div>
+    </div>
+  </div>
+  <footer style="margin-top:12px">
+    <button type="button" data-close class="primary">Done</button>
+  </footer>
+</dialog>
+
+<dialog id="dbPropsDialog" class="dialog-compact">
+  <form id="dbPropsForm">
+    <h2>⚙ Database Properties</h2>
+    <p class="note" id="dbPropsMeta" style="margin-top:0"></p>
+    <label>Database Name
+      <input id="dbPropsName" type="text" autocomplete="off" placeholder="e.g. TotalRepertoire.pgn">
+    </label>
+    <label>Database Icon
+      <select id="dbPropsIcon">
+        <option value="">Auto (Smart Default)</option>
+        <option value="crown">👑 Crown (Reference)</option>
+        <option value="heart">❤️ Heart (My / Online Games)</option>
+        <option value="book">📖 Book (Repertoire / Prep)</option>
+        <option value="trophy">🏆 Trophy (Tournament / TT)</option>
+        <option value="star">⭐ Star (Favorites)</option>
+        <option value="bolt">⚡ Bolt (Tactics / Blitz)</option>
+        <option value="pawn">♟ Chess Pawn (General)</option>
+      </select>
+    </label>
+    <p class="error" id="dbPropsError"></p>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Save Properties</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="generalSettingsDialog" class="dialog-compact">
+  <form id="generalSettingsForm">
+    <h2>⚙ General Settings</h2>
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)">Performance &amp; RAM</div>
+      <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:0;cursor:pointer">
+        <input id="gsDisableGpu" type="checkbox" style="width:auto;margin-top:2px">
+        <span><b>Low-RAM Mode (Disable WebView2 GPU Process)</b><br><span class="note" style="margin:0">Saves ~90–100 MB RAM using software rendering. Restart Talon after changing to test.</span></span>
+      </label>
+      <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:0;cursor:pointer">
+        <input id="gsAutoUnload" type="checkbox" style="width:auto;margin-top:2px">
+        <span><b>Auto-unload Stockfish / Lc0 when off or closing board</b><br><span class="note" style="margin:0">Frees ~355 MB RAM immediately; re-spawns in ~100 ms when turned back on.</span></span>
+      </label>
+      <label style="margin:2px 0 0">Default Local Stockfish Hash (MB) <span class="note" style="margin:0">(applies on next engine start)</span>
+        <select id="gsSfHash">
+          <option value="64">64 MB (Ultra-Low RAM)</option>
+          <option value="128">128 MB (Balanced Default)</option>
+          <option value="256">256 MB</option>
+          <option value="512">512 MB (Deep Local Analysis)</option>
+          <option value="1024">1024 MB</option>
+        </select>
+      </label>
+
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Workspace &amp; Notation</div>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin:0;cursor:pointer">
+        <input id="gsAutoSave" type="checkbox" style="width:auto;margin:0">
+        <span><b>Auto-Save linked games</b> (2 s after edits, in-place)</span>
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin:0;cursor:pointer">
+        <input id="gsShowEco" type="checkbox" style="width:auto;margin:0">
+        <span><b>Show ECO / Opening name</b> in notation header</span>
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin:0;cursor:pointer">
+        <input id="gsVerticalTabs" type="checkbox" style="width:auto;margin:0">
+        <span><b>Vertical left sidebar tabs</b> (instead of top tab bar)</span>
+      </label>
+    </div>
+    <p class="note" id="gsStatus" style="margin:8px 0 0;min-height:16px"></p>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Save Settings</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="onlineImportDialog" class="dialog-compact">
+  <form id="onlineImportForm">
+    <h2>☁ Sync Online Games (Chess.com &amp; Lichess)</h2>
+    <p class="note" style="margin-top:0">Fetches your games directly from the free public APIs into a local <code>MyWork</code> PGN database. Re-syncing automatically skips duplicates.</p>
+    <div class="grid-2">
+      <label>Chess.com Username
+        <input id="oiChessComUser" type="text" placeholder="e.g. Hikaru" autocomplete="off">
+      </label>
+      <label>Lichess Username
+        <input id="oiLichessUser" type="text" placeholder="e.g. DrNykterstein" autocomplete="off">
+      </label>
+    </div>
+    <div class="grid-2">
+      <label>Target Database Name
+        <input id="oiTargetDb" type="text" value="OnlineGames.pgn" placeholder="OnlineGames.pgn" autocomplete="off">
+      </label>
+      <label>Time Control
+        <select id="oiTimeClass">
+          <option value="all">All Time Controls</option>
+          <option value="blitz">Blitz</option>
+          <option value="rapid">Rapid</option>
+          <option value="bullet">Bullet</option>
+          <option value="classical">Classical</option>
+        </select>
+      </label>
+    </div>
+    <div class="grid-2">
+      <label>Chess.com Months Back (0 = all)
+        <input id="oiMonths" type="number" min="0" max="120" value="6">
+      </label>
+      <label>Max Games per Site
+        <input id="oiMaxGames" type="number" min="10" max="5000" step="50" value="400">
+      </label>
+    </div>
+    <label style="flex-direction:row;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+      <input id="oiTtOnly" type="checkbox" style="width:auto;margin:0">
+      <span>🏆 Only import <b>Titled Tuesday</b> games (Chess.com)</span>
+    </label>
+    <p class="error" id="oiError"></p>
+    <p class="note" id="oiStatus" style="margin:4px 0 0;min-height:16px"></p>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" id="oiSubmitBtn" class="primary">Sync Games</button>
+    </footer>
+  </form>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>

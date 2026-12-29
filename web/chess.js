@@ -370,7 +370,16 @@ class Chess {
 
   /** Play either a UCI move ("e2e4", "e7e8q") or a SAN move ("Nf3", "O-O", "exd5"). Returns { uci, san }. */
   play(input) {
-    const clean = input.trim().replace(/[+#!?]+$/g, '');
+    const raw = (input || '').trim();
+    if (raw === '--' || raw === '0000' || raw === 'Z0') {
+      if (this.inCheck()) throw new Error('Cannot play null move while in check');
+      if (this.turn === 'b') this.fullmove += 1;
+      this.turn = this.turn === 'w' ? 'b' : 'w';
+      this.ep = -1;
+      this.halfmove += 1;
+      return { uci: '0000', san: '--' };
+    }
+    const clean = raw.replace(/[+#!?]+$/g, '');
     const legal = this.legalMoves();
 
     // 1. Direct UCI match

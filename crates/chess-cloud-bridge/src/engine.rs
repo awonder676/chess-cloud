@@ -336,4 +336,16 @@ impl UciEngine {
             eng.running = false;
         }
     }
+
+    /// Terminate the UCI engine child process and drop its handle so RAM immediately returns to 0 MB.
+    /// The next `start_analysis` call transparently re-spawns it on demand.
+    pub async fn unload(&self) {
+        let mut guard = self.inner.lock().await;
+        if let Some(mut eng) = guard.take() {
+            let _ = eng.stdin.write_all(b"stop\nquit\n").await;
+            let _ = eng.stdin.flush().await;
+            let _ = eng._child.kill().await;
+            info!(id = %self.id, "UCI engine unloaded to free RAM");
+        }
+    }
 }

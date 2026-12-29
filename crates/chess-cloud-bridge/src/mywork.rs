@@ -57,6 +57,8 @@ pub struct MyWorkSearchHit {
     pub ply: usize,
     pub next_move: Option<String>,
     pub event: String,
+    pub result: String,
+    pub year: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,8 @@ struct IndexedGameMeta {
     white: Box<str>,
     black: Box<str>,
     event: Box<str>,
+    result_code: u8, // 0=*, 1=1-0, 2=1/2-1/2, 3=0-1
+    year: u16,
 }
 
 /// 8-byte compact hit entry (interned game metadata & SAN move string) — cuts RAM by ~25x!
@@ -213,6 +217,12 @@ impl MyWorkIndex {
                 } else {
                     None
                 };
+                let res_str = match meta.result_code {
+                    1 => "1-0",
+                    2 => "1/2-1/2",
+                    3 => "0-1",
+                    _ => "*",
+                };
                 hits.push(MyWorkSearchHit {
                     path: meta.path.to_string(),
                     name: meta.name.to_string(),
@@ -222,6 +232,8 @@ impl MyWorkIndex {
                     ply: ch.ply as usize,
                     next_move,
                     event: meta.event.to_string(),
+                    result: res_str.to_string(),
+                    year: meta.year,
                 });
             }
             i += 1;
@@ -261,6 +273,8 @@ fn index_single_game_into(
     let mut event = String::new();
     let mut white = String::new();
     let mut black = String::new();
+    let mut result_code = 0u8;
+    let mut year = 0u16;
     let mut movetext = String::new();
 
     for line in pgn.lines() {
@@ -275,6 +289,21 @@ fn index_single_game_into(
                     "Event" => event = v.to_string(),
                     "White" => white = v.to_string(),
                     "Black" => black = v.to_string(),
+                    "Result" => {
+                        result_code = match v {
+                            "1-0" => 1,
+                            "1/2-1/2" => 2,
+                            "0-1" => 3,
+                            _ => 0,
+                        };
+                    }
+                    "Date" => {
+                        if v.len() >= 4 {
+                            if let Ok(y) = v[..4].parse::<u16>() {
+                                year = y;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -300,6 +329,8 @@ fn index_single_game_into(
         white: white.into_boxed_str(),
         black: black.into_boxed_str(),
         event: event.into_boxed_str(),
+        result_code,
+        year,
     });
 
     let bytes = movetext.as_bytes();
@@ -310,8 +341,8 @@ fn index_single_game_into(
     let mut ply = 0usize;
     let mut seen_in_game: HashSet<u64> = HashSet::new();
 
-    // Index opening/repertoire plies (2..=44) unless custom FEN (0..=44) to keep total RAM < 10 MB
-    let min_ply = if start_fen.is_some() { 0 } else { 2 };
+    // Index plies 0..=44 so per-DB Opening Reference Tree works from move 1!
+    let min_ply = 0usize;
     const MAX_INDEX_PLY: usize = 44;
 
     while i < bytes.len() {
@@ -936,6 +967,8 @@ pub fn search_position(root: &Path, fen: &str) -> Result<Vec<MyWorkSearchHit>> {
                 ply,
                 next_move,
                 event,
+                result: "*".to_string(),
+                year: 0,
             });
         }
     }
@@ -947,6 +980,9 @@ pub fn search_position(root: &Path, fen: &str) -> Result<Vec<MyWorkSearchHit>> {
 fn collect_pgn_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         let path = entry.path();
         let meta = entry.metadata()?;
         if meta.is_dir() {
@@ -961,6 +997,197 @@ fn collect_pgn_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Rename a PGN database inside `MyWork` safely, rejecting collisions and invalid filenames.
+pub fn rename_item(root: &Path, old_rel: &str, new_name_raw: &str) -> Result<String> {
+    let src = safe_resolve(root, old_rel)?;
+    if !src.exists() {
+        return Err(anyhow!("Source database '{old_rel}' not found"));
+    }
+    let clean_name = new_name_raw.trim();
+    if clean_name.is_empty() {
+        return Err(anyhow!("New database name cannot be empty"));
+    }
+    if clean_name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err(anyhow!("Database name contains invalid characters"));
+    }
+    let mut final_name = clean_name.to_string();
+    if src.is_file() && !final_name.to_ascii_lowercase().ends_with(".pgn") {
+        final_name.push_str(".pgn");
+    }
+    let parent_rel = Path::new(old_rel)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let new_rel = if parent_rel.is_empty() {
+        final_name
+    } else {
+        format!("{parent_rel}/{final_name}")
+    };
+    if new_rel.eq_ignore_ascii_case(old_rel) {
+        return Ok(old_rel.to_string());
+    }
+    let dst = safe_resolve(root, &new_rel)?;
+    if dst.exists() {
+        return Err(anyhow!("A database named '{new_rel}' already exists"));
+    }
+    fs::rename(&src, &dst)
+        .with_context(|| format!("failed to rename {} -> {}", src.display(), dst.display()))?;
+    if let Ok(mut guard) = pgn_offsets_cache().write() {
+        *guard = None;
+    }
+    Ok(new_rel)
+}
+
+const TRASH_RETENTION_SECS: u64 = 14 * 24 * 60 * 60; // 14 days
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashEntry {
+    pub id: String,
+    pub original_path: String,
+    pub name: String,
+    pub deleted_ms: u64,
+    pub days_left: u64,
+    pub size_bytes: u64,
+}
+
+fn trash_dir(root: &Path) -> PathBuf {
+    root.join(".trash")
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn encode_trash_id(ts_secs: u64, rel_path: &str) -> String {
+    let encoded = rel_path.replace('/', "__SLASH__");
+    format!("{ts_secs}__{encoded}")
+}
+
+fn decode_trash_id(id: &str) -> Option<(u64, String)> {
+    let (ts_str, rest) = id.split_once("__")?;
+    let ts = ts_str.parse::<u64>().ok()?;
+    let orig = rest.replace("__SLASH__", "/");
+    Some((ts, orig))
+}
+
+/// Remove any trashed databases older than 14 days.
+pub fn flush_expired_trash(root: &Path) {
+    let dir = trash_dir(root);
+    let Ok(rd) = fs::read_dir(&dir) else { return; };
+    let now = now_unix_secs();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((ts, _)) = decode_trash_id(&name) {
+            if now.saturating_sub(ts) >= TRASH_RETENTION_SECS {
+                let p = entry.path();
+                let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+            }
+        }
+    }
+}
+
+pub fn trash_item(root: &Path, rel_path: &str) -> Result<String> {
+    let src = safe_resolve(root, rel_path)?;
+    if !src.exists() {
+        return Err(anyhow!("Database '{rel_path}' not found"));
+    }
+    let dir = trash_dir(root);
+    fs::create_dir_all(&dir)?;
+    flush_expired_trash(root);
+    let id = encode_trash_id(now_unix_secs(), rel_path);
+    let dst = dir.join(&id);
+    fs::rename(&src, &dst)
+        .with_context(|| format!("failed to move {} to trash", src.display()))?;
+    if let Ok(mut guard) = pgn_offsets_cache().write() {
+        *guard = None;
+    }
+    Ok(id)
+}
+
+pub fn list_trash(root: &Path) -> Result<Vec<TrashEntry>> {
+    flush_expired_trash(root);
+    let dir = trash_dir(root);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let now = now_unix_secs();
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let Some((ts, orig)) = decode_trash_id(&id) else { continue; };
+        let meta = entry.metadata()?;
+        let age = now.saturating_sub(ts);
+        let rem_secs = TRASH_RETENTION_SECS.saturating_sub(age);
+        let days_left = (rem_secs + 86399) / 86400;
+        let name = Path::new(&orig)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| orig.clone());
+        out.push(TrashEntry {
+            id,
+            original_path: orig,
+            name,
+            deleted_ms: ts * 1000,
+            days_left,
+            size_bytes: meta.len(),
+        });
+    }
+    out.sort_by(|a, b| b.deleted_ms.cmp(&a.deleted_ms));
+    Ok(out)
+}
+
+pub fn restore_trash_item(root: &Path, id: &str) -> Result<String> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err(anyhow!("invalid trash id"));
+    }
+    let src = trash_dir(root).join(id);
+    if !src.exists() {
+        return Err(anyhow!("trash item not found"));
+    }
+    let (_, mut target_rel) = decode_trash_id(id).ok_or_else(|| anyhow!("invalid trash id"))?;
+    let mut dst = safe_resolve(root, &target_rel)?;
+    if dst.exists() {
+        let stem = target_rel.strip_suffix(".pgn").unwrap_or(&target_rel);
+        target_rel = format!("{stem}_restored.pgn");
+        dst = safe_resolve(root, &target_rel)?;
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&src, &dst)?;
+    Ok(target_rel)
+}
+
+pub fn purge_trash_item(root: &Path, id: Option<&str>) -> Result<usize> {
+    let dir = trash_dir(root);
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    if let Some(one) = id {
+        if one.contains('/') || one.contains('\\') || one.contains("..") {
+            return Err(anyhow!("invalid trash id"));
+        }
+        let p = dir.join(one);
+        if p.exists() {
+            if p.is_dir() { fs::remove_dir_all(&p)?; } else { fs::remove_file(&p)?; }
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() { fs::remove_dir_all(&p)?; } else { fs::remove_file(&p)?; }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Walk PGN movetext (including nested `(...)` variations) looking for `target_z`.

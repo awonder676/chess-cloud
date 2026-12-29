@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 #[cfg(not(windows))]
 use tao::window::Icon;
 use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
+
+enum UserEvent {
+    ForceClose,
+}
 
 #[cfg(not(windows))]
 const APP_ICON_RGBA: &[u8] = include_bytes!("icon_64.rgba");
@@ -159,6 +163,37 @@ fn detect_local_lc0() -> Option<(String, String)> {
     Some((bin, weights))
 }
 
+fn read_desktop_flag(root: &Path, key: &str) -> bool {
+    let p = root.join("data").join("desktop_settings.json");
+    let Ok(txt) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    // Lightweight zero-dep check for `"key": true`
+    let needle = format!("\"{key}\"");
+    if let Some(pos) = txt.find(&needle) {
+        let rest = &txt[pos + needle.len()..];
+        if let Some(colon) = rest.find(':') {
+            return rest[colon + 1..].trim_start().starts_with("true");
+        }
+    }
+    false
+}
+
+fn read_desktop_u32(root: &Path, key: &str) -> Option<u32> {
+    let p = root.join("data").join("desktop_settings.json");
+    let txt = std::fs::read_to_string(p).ok()?;
+    let needle = format!("\"{key}\"");
+    let pos = txt.find(&needle)?;
+    let rest = &txt[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let digits: String = rest[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
 fn spawn_bridge_nowait(root: &Path) -> Option<Child> {
     if port_is_open(8787) {
         return None;
@@ -183,7 +218,8 @@ fn spawn_bridge_nowait(root: &Path) -> Option<Child> {
             cmd.env("STOCKFISH_THREADS", "8");
         }
         if env::var("STOCKFISH_HASH_MB").is_err() {
-            cmd.env("STOCKFISH_HASH_MB", "128");
+            let hash = read_desktop_u32(root, "stockfish_hash_mb").unwrap_or(128).clamp(16, 4096);
+            cmd.env("STOCKFISH_HASH_MB", hash.to_string());
         }
     } else {
         cmd.env("STOCKFISH_BIN", "");
@@ -232,10 +268,18 @@ fn kill_process_tree_async(child: &mut Child) {
 
 fn main() -> wry::Result<()> {
     let root = find_project_root();
+    // Apply optional Low-RAM WebView2 GPU disable flag BEFORE WebContext/WebView2 initializes
+    if read_desktop_flag(&root, "disable_gpu") {
+        env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-gpu --disable-gpu-compositing",
+        );
+    }
     // Kick off bridge startup immediately in parallel with window + WebView2 creation
     let mut bridge_child = spawn_bridge_nowait(&root);
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
     let wb = WindowBuilder::new()
         .with_title("Talon")
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
@@ -262,10 +306,15 @@ fn main() -> wry::Result<()> {
     let mut web_context = WebContext::new(Some(data_dir));
 
     // Release bridge binds 127.0.0.1:8787 in ~15ms while WebView2 initializes in parallel.
-    let _webview = WebViewBuilder::with_web_context(&mut web_context)
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((221, 226, 235, 255))
         .with_url("http://127.0.0.1:8787")
         .with_devtools(true)
+        .with_ipc_handler(move |req| {
+            if req.body().trim() == "app-close-confirm" {
+                let _ = proxy.send_event(UserEvent::ForceClose);
+            }
+        })
         .build(&window)?;
 
     event_loop.run(move |event, _, control_flow| {
@@ -275,6 +324,18 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // Ask the UI to cycle through any unsaved boards (Save / OK / Cancel).
+                // If no boards are dirty, JS immediately posts `app-close-confirm` (<2ms).
+                let script = "if (typeof window.__talonRequestAppClose === 'function') { window.__talonRequestAppClose(); } else if (window.ipc) { window.ipc.postMessage('app-close-confirm'); }";
+                if webview.evaluate_script(script).is_err() {
+                    window.set_visible(false);
+                    if let Some(mut child) = bridge_child.take() {
+                        kill_process_tree_async(&mut child);
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::ForceClose) => {
                 // Hide window immediately (<1ms perceived close) before tearing down bridge & WebView2
                 window.set_visible(false);
                 if let Some(mut child) = bridge_child.take() {
