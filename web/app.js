@@ -6,8 +6,12 @@ const STORAGE_STUDY = 'chess-cloud-study-v1';
 const STORAGE_BOARDS = 'chess-cloud-boards-v1';
 const STORAGE_CFG = 'chess-cloud-cfg-v1';
 
-const glyph = p =>
-  `<svg aria-hidden="true" class="piece ${p === p.toLowerCase() ? 'black' : 'white'}" viewBox="0 0 80 80"><use href="/pieces.svg#${p.toLowerCase()}"/></svg>`;
+const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const glyph = p => {
+  const side = p === p.toUpperCase() ? 'w' : 'b';
+  return `<img aria-hidden="true" draggable="false" class="piece" src="/pieces/${side}${p.toUpperCase()}.svg" alt="">`;
+};
 
 const readJSON = k => { try { return JSON.parse(localStorage.getItem(k)) || {}; } catch { return {}; } };
 const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
@@ -46,6 +50,7 @@ let tempBoardBackup = null; // Snapshot of original board when previewing DB gam
 let activeEngParamsTarget = 'stockfish';
 let setupFenDirty = false;
 let activeMyWorkPath = null;
+let activeMyWorkGameIndex = null;
 let myWorkSelected = new Set();
 let myWorkCollapsed = new Set();
 let myWorkFolders = [];
@@ -71,7 +76,7 @@ let drag = null;
 let rdrag = null;
 let shapes = [];
 let toastTimer = null;
-let analyzePaused = false;
+let analyzePaused = true;
 let analyzeDebounce = null;
 
 // --- Bridge & Dual Engine State ---
@@ -79,7 +84,20 @@ let ws = null;
 let wsReconnectTimer = null;
 let connected = false;
 let bridgeStatus = null;
-let engineLines = { stockfish: {}, lc0: {} }; // engine -> { multipv: info }
+let engineLines = { stockfish: {}, stockfish_b: {}, lc0: {} }; // engine -> { multipv: info }
+const compareState = {
+  active: false,
+  linked: false,
+  mirroring: false,
+  baseFen: Chess.START_FEN,
+  baseMovesUci: [],
+  baseNode: null, // notation tree node where Compare started so Board B writes directly as a variation
+  movesB: [], // [{ uci, san }]
+  cursorB: 0,
+  selectedB: null,
+  chessB: new Chess(Chess.START_FEN),
+  threadsEach: 4,
+};
 let engineMeta = { stockfish: {}, lc0: {} };
 let timerTick = null;
 let timerState = { enabled: false, remaining_seconds: null, warning_active: false };
@@ -210,6 +228,7 @@ function snapshotActiveBoard() {
   cur.cursor = cursor;
   cur.flipped = flipped;
   cur.activeMyWorkPath = activeMyWorkPath;
+  cur.activeMyWorkGameIndex = activeMyWorkGameIndex;
   cur.headers = { ...activeGameHeaders };
 }
 
@@ -222,15 +241,27 @@ function persistBoards() {
   });
 }
 
+function isAnyEngineRunning() {
+  return Boolean(connected && !analyzePaused && (cfg.sfEnabled !== false || cfg.lc0Enabled !== false || compareState.active));
+}
+
 function renderBoardsBar() {
   const list = $('boardsList');
   if (!list) return;
+  const engActive = isAnyEngineRunning();
   const frag = document.createDocumentFragment();
   for (const b of boards) {
+    const isAct = b.id === activeBoardId;
     const tab = document.createElement('div');
-    tab.className = 'board-tab' + (b.id === activeBoardId ? ' active' : '');
+    tab.className = 'board-tab' + (isAct ? ' active' : '');
     tab.role = 'tab';
-    tab.title = b.title;
+    tab.title = b.title + (isAct && engActive ? ' · Engine running' : '');
+    if (isAct && engActive) {
+      const dot = document.createElement('span');
+      dot.className = 'tab-eng-dot';
+      dot.title = 'Engine running on this board';
+      tab.append(dot);
+    }
     const label = document.createElement('span');
     label.className = 'board-tab-title';
     label.textContent = b.title;
@@ -303,10 +334,10 @@ function switchToBoard(id) {
     { white: '', black: '', whiteElo: '', blackElo: '', event: '', site: '', date: '', round: '?', eco: '', result: '*', annotator: '' },
     target.headers || {}
   );
-  setActiveMyWorkFile(target.activeMyWorkPath || null);
+  setActiveMyWorkFile(target.activeMyWorkPath || null, target.activeMyWorkGameIndex ?? null);
   selected = null;
-  shapes = [];
   rebuildPosition();
+  syncShapesFromNode();
   persistBoards();
   renderBoardsBar();
   renderAll();
@@ -327,6 +358,7 @@ function createNewBoardTab(title = null, switchNow = true) {
     cursor: 0,
     flipped: false,
     activeMyWorkPath: null,
+    activeMyWorkGameIndex: null,
     headers: {},
   };
   boards.push(b);
@@ -335,7 +367,9 @@ function createNewBoardTab(title = null, switchNow = true) {
   return b;
 }
 
-function closeBoardTab(id) {
+let pendingCloseBoardId = null;
+
+function forceCloseBoardTab(id) {
   if (boards.length <= 1) return;
   const idx = boards.findIndex(b => b.id === id);
   if (idx < 0) return;
@@ -350,17 +384,63 @@ function closeBoardTab(id) {
   }
 }
 
-function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetCursor = null) {
+function markBoardDirty(val = true) {
+  const cur = boards.find(b => b.id === activeBoardId);
+  if (cur) cur.dirty = val;
+}
+
+function closeBoardTab(id) {
+  if (boards.length <= 1) return;
+  snapshotActiveBoard();
+  const b = boards.find(x => x.id === id);
+  if (!b) return;
+  if (!b.dirty) {
+    forceCloseBoardTab(id);
+    return;
+  }
+  pendingCloseBoardId = id;
+  if ($('closeBoardMsg')) {
+    $('closeBoardMsg').textContent = `Save changes to "${b.title}" before closing?`;
+  }
+  $('closeBoardDialog').showModal();
+}
+
+if ($('closeBoardCancelBtn')) {
+  $('closeBoardCancelBtn').onclick = () => {
+    pendingCloseBoardId = null;
+    $('closeBoardDialog').close();
+  };
+}
+if ($('closeBoardDiscardBtn')) {
+  $('closeBoardDiscardBtn').onclick = () => {
+    const id = pendingCloseBoardId;
+    pendingCloseBoardId = null;
+    $('closeBoardDialog').close();
+    if (id) forceCloseBoardTab(id);
+  };
+}
+if ($('closeBoardSaveBtn')) {
+  $('closeBoardSaveBtn').onclick = () => {
+    const id = pendingCloseBoardId;
+    $('closeBoardDialog').close();
+    if (!id) return;
+    if (activeBoardId !== id) switchToBoard(id);
+    openSaveDialog();
+  };
+}
+
+function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetCursor = null, gameIndex = null) {
   const isCurrentBlank = study.line.length === 0 && !activeMyWorkPath && !activeGameHeaders.white && !activeGameHeaders.black;
   if (!isCurrentBlank) {
     createNewBoardTab(fallbackLabel || 'Game', true);
   }
   importPgnText(pgnText, '', targetCursor);
-  setActiveMyWorkFile(myworkPath);
+  setActiveMyWorkFile(myworkPath, myworkPath ? (gameIndex ?? 0) : null);
   const cur = boards.find(b => b.id === activeBoardId);
   if (cur && !cur.customTitle) {
     cur.title = autoBoardTitle(activeGameHeaders, myworkPath, fallbackLabel || cur.title);
   }
+  if (cur) cur.dirty = false;
   persistBoards();
   renderBoardsBar();
 }
@@ -397,13 +477,19 @@ function restoreLocalStudy() {
   switchToBoard(initial.id);
 }
 
+function syncShapesFromNode() {
+  const node = currentNode() || study.root;
+  shapes = Array.isArray(node?.shapes) ? node.shapes.map(s => ({ ...s })) : [];
+}
+
 function go(idx) {
+  clearThreatMode(false);
   const target = Math.max(0, Math.min(idx, study.line.length));
   if (target === cursor) return;
   cursor = target;
   selected = null;
-  shapes = [];
   rebuildPosition();
+  syncShapesFromNode();
   saveLocalStudy();
   renderAll();
   scheduleAnalyze();
@@ -414,8 +500,8 @@ function jumpToPath(path) {
   study.select(path);
   cursor = path.length;
   selected = null;
-  shapes = [];
   rebuildPosition();
+  syncShapesFromNode();
   saveLocalStudy();
   renderAll();
   scheduleAnalyze();
@@ -423,7 +509,9 @@ function jumpToPath(path) {
 }
 
 function playMove(uciOrSan) {
+  clearThreatMode(false);
   try {
+    pushUndoState();
     const res = chess.play(uciOrSan);
     const prefix = study.line.slice(0, cursor);
     const parent = prefix.at(-1) || study.root;
@@ -436,11 +524,22 @@ function playMove(uciOrSan) {
     study.select(newPath);
     cursor = newPath.length;
     selected = null;
-    shapes = [];
+    markBoardDirty(true);
+    syncShapesFromNode();
     saveLocalStudy();
     renderAll();
     scheduleAnalyze();
     loadDatabase();
+    // Tandem Compare Mode: mirror move played on Board A onto Board B if linked
+    if (compareState.active && compareState.linked && !compareState.mirroring) {
+      compareState.mirroring = true;
+      const ok = playCompareMoveB(res.uci) || playCompareMoveB(res.san);
+      compareState.mirroring = false;
+      if (!ok) {
+        if ($('cmpStatusText')) $('cmpStatusText').textContent = `⚡ ${res.san} is not legal on Board B`;
+        toast(`⚡ ${res.san} is not legal on Board B`);
+      }
+    }
     return true;
   } catch (err) {
     toast(err.message);
@@ -454,8 +553,126 @@ function coordinates(sq) {
   return flipped ? [7 - x, 7 - y] : [x, y];
 }
 
+let sandboxMode = false;
+let sandboxPieces = null; // { sq: 'P' | 'k' ... }
+let sandboxTurn = 'w';
+let sandboxOrigFen = null;
+
+function buildSandboxFen() {
+  const rows = [];
+  for (let r = 8; r >= 1; r--) {
+    let row = '', empty = 0;
+    for (const f of FILES) {
+      const p = sandboxPieces[f + r];
+      if (p) { if (empty) { row += empty; empty = 0; } row += p; }
+      else empty++;
+    }
+    if (empty) row += empty;
+    rows.push(row);
+  }
+  let castling = '';
+  if (sandboxPieces.e1 === 'K' && sandboxPieces.h1 === 'R') castling += 'K';
+  if (sandboxPieces.e1 === 'K' && sandboxPieces.a1 === 'R') castling += 'Q';
+  if (sandboxPieces.e8 === 'k' && sandboxPieces.h8 === 'r') castling += 'k';
+  if (sandboxPieces.e8 === 'k' && sandboxPieces.a8 === 'r') castling += 'q';
+  return `${rows.join('/')} ${sandboxTurn} ${castling || '-'} - 0 1`;
+}
+
+function enterSandboxMode() {
+  sandboxMode = true;
+  sandboxOrigFen = chess.fen();
+  sandboxPieces = { ...chess.piecesMap() };
+  sandboxTurn = chess.turn || 'w';
+  selected = null;
+  $('paneBoard')?.classList.add('sandbox-mode');
+  $('sandboxToggleBtn')?.classList.add('active');
+  for (const el of document.querySelectorAll('.sb-rail-ctrl')) el.hidden = false;
+  if ($('sbTurnBtn')) $('sbTurnBtn').textContent = sandboxTurn === 'w' ? '⚪' : '⚫';
+  renderBoard();
+  analyzeSandboxFen();
+  toast('✎ Sandbox ON — drag any piece freely · right-click to delete · Esc to restore');
+}
+
+function exitSandboxMode() {
+  if (!sandboxMode) return;
+  sandboxMode = false;
+  sandboxPieces = null;
+  selected = null;
+  $('paneBoard')?.classList.remove('sandbox-mode');
+  $('sandboxToggleBtn')?.classList.remove('active');
+  for (const el of document.querySelectorAll('.sb-rail-ctrl')) el.hidden = true;
+  rebuildPosition();
+  renderBoard();
+  scheduleAnalyze();
+  toast('↩ Restored original position');
+}
+
+function analyzeSandboxFen() {
+  if (!sandboxMode) return;
+  const fen = buildSandboxFen();
+  try { chess = new Chess(fen); } catch {}
+  engineLines.stockfish = {};
+  engineLines.lc0 = {};
+  renderEnginePane('stockfish');
+  renderEnginePane('lc0');
+  if (!connected) return;
+  const hasWK = Object.values(sandboxPieces).includes('K');
+  const hasBK = Object.values(sandboxPieces).includes('k');
+  if (!hasWK || !hasBK) {
+    toast('Both kings must be on the board for engine eval');
+    return;
+  }
+  const engines = [];
+  if (cfg.sfEnabled !== false) engines.push('stockfish');
+  if (cfg.lc0Enabled !== false) engines.push('lc0');
+  if (!engines.length) return;
+  if (analyzePaused) {
+    analyzePaused = false;
+    syncEngineTogglesUi();
+  }
+  bridgeFetch('/analyze', {
+    method: 'POST',
+    body: JSON.stringify({
+      fen,
+      moves: [],
+      multipv: cfg.sfMultipv || 3,
+      stockfish_multipv: cfg.sfMultipv || 3,
+      lc0_multipv: cfg.lc0Multipv || 3,
+      engines,
+    }),
+  }).catch(() => {});
+}
+
+if ($('sandboxToggleBtn')) {
+  $('sandboxToggleBtn').onclick = () => {
+    if (sandboxMode) exitSandboxMode();
+    else enterSandboxMode();
+  };
+}
+if ($('sbExitBtn')) $('sbExitBtn').onclick = exitSandboxMode;
+if ($('sbResetBtn')) {
+  $('sbResetBtn').onclick = () => {
+    if (!sandboxMode || !sandboxOrigFen) return;
+    const c = new Chess(sandboxOrigFen);
+    sandboxPieces = { ...c.piecesMap() };
+    sandboxTurn = c.turn || 'w';
+    if ($('sbTurnBtn')) $('sbTurnBtn').textContent = sandboxTurn === 'w' ? '⚪' : '⚫';
+    renderBoard();
+    analyzeSandboxFen();
+  };
+}
+if ($('sbTurnBtn')) {
+  $('sbTurnBtn').onclick = () => {
+    if (!sandboxMode) return;
+    sandboxTurn = sandboxTurn === 'w' ? 'b' : 'w';
+    $('sbTurnBtn').textContent = sandboxTurn === 'w' ? '⚪' : '⚫';
+    renderBoard();
+    analyzeSandboxFen();
+  };
+}
+
 function renderBoard() {
-  const pieces = chess.piecesMap();
+  const pieces = sandboxMode && sandboxPieces ? sandboxPieces : chess.piecesMap();
   const order = [...FILES], ranks = [8, 7, 6, 5, 4, 3, 2, 1];
   if (flipped) { order.reverse(); ranks.reverse(); }
   $('meter').classList.toggle('flipped', flipped);
@@ -466,10 +683,12 @@ function renderBoard() {
   const result = chess.result();
 
   const turnEl = $('turn');
-  turnEl.className = result !== '*' ? 'done' : (turn === 'b' ? 'black' : '');
-  turnEl.textContent = result !== '*'
+  const turnText = result !== '*'
     ? (result === '1/2-1/2' ? 'Draw' : (result === '1-0' ? 'White wins (checkmate)' : 'Black wins (checkmate)'))
     : (turn === 'w' ? 'White to move' : 'Black to move') + (inCheck ? ' · Check' : '');
+  turnEl.className = 'rail-turn ' + (result !== '*' ? 'done' : (turn === 'b' ? 'black' : ''));
+  turnEl.title = turnText;
+  turnEl.textContent = '';
 
   const cells = [];
   for (let rIdx = 0; rIdx < ranks.length; rIdx++) {
@@ -522,10 +741,116 @@ function arrowSvg(fromSq, toSq, color, opacity = 0.78) {
   return `<path transform="translate(${x * 100 + 50} ${y * 100 + 50}) rotate(${angle})" d="M20 -7.5 H${length - 30} v-13.5 l34 21 -34 21 v-13.5 H20 Z" fill="${color}" opacity="${opacity}"/>`;
 }
 
+let threatMode = false;
+let undoStack = [];
+let redoStack = [];
+
+function captureUndoSnapshot() {
+  return JSON.stringify({
+    startFen,
+    root: study.root,
+    lineMoves: study.line.map(n => n.move),
+    cursor,
+  });
+}
+
+function pushUndoState() {
+  const snap = captureUndoSnapshot();
+  if (undoStack.at(-1) !== snap) {
+    undoStack.push(snap);
+    if (undoStack.length > 60) undoStack.shift();
+    redoStack = [];
+  }
+}
+
+function restoreUndoSnapshot(raw) {
+  const data = JSON.parse(raw);
+  startFen = data.startFen || Chess.START_FEN;
+  study = new Study(data.root || { children: [] });
+  const path = [];
+  let node = study.root;
+  for (const mv of data.lineMoves || []) {
+    const ch = node.children?.find(c => c.move === mv);
+    if (!ch) break;
+    path.push(ch);
+    node = ch;
+  }
+  study.select(path);
+  cursor = Math.max(0, Math.min(data.cursor || 0, study.line.length));
+  selected = null;
+  rebuildPosition();
+  syncShapesFromNode();
+  saveLocalStudy();
+  renderAll();
+  scheduleAnalyze();
+  loadDatabase();
+}
+
+function undoStudy() {
+  if (!undoStack.length) { toast('Nothing to undo'); return; }
+  redoStack.push(captureUndoSnapshot());
+  restoreUndoSnapshot(undoStack.pop());
+  toast('Undid last change');
+}
+
+function redoStudy() {
+  if (!redoStack.length) { toast('Nothing to redo'); return; }
+  undoStack.push(captureUndoSnapshot());
+  restoreUndoSnapshot(redoStack.pop());
+  toast('Redid change');
+}
+
+function clearThreatMode(reanalyze = false) {
+  if (!threatMode) return;
+  threatMode = false;
+  if (reanalyze) scheduleAnalyze();
+  renderEngineArrows();
+}
+
+function toggleThreatMode() {
+  if (threatMode) {
+    clearThreatMode(true);
+    toast('Threat mode OFF');
+    return;
+  }
+  if (chess.inCheck()) {
+    toast('Cannot show null-move threat while in check');
+    return;
+  }
+  const parts = chess.fen().split(' ');
+  parts[1] = parts[1] === 'w' ? 'b' : 'w';
+  parts[3] = '-'; // clear en passant
+  const nullFen = parts.join(' ');
+  threatMode = true;
+  engineLines.stockfish = {};
+  if (analyzePaused) {
+    analyzePaused = false;
+    syncEngineTogglesUi();
+  }
+  bridgeFetch('/analyze', {
+    method: 'POST',
+    body: JSON.stringify({
+      fen: nullFen,
+      moves: [],
+      multipv: 1,
+      stockfish_multipv: 1,
+      engines: ['stockfish'],
+    }),
+  }).catch(() => {});
+  toast('⚡ Threat mode ON (red arrow) — press X again to clear');
+}
+
 function renderEngineArrows() {
   const parts = [];
   const sfTop = engineLines.stockfish[1]?.pv?.[0];
   const lc0Top = engineLines.lc0[1]?.pv?.[0];
+  if (threatMode) {
+    if (sfTop && sfTop.length >= 4) {
+      parts.push(arrowSvg(sfTop.slice(0, 2), sfTop.slice(2, 4), '#ef4444', 0.85));
+    }
+    $('arrows').innerHTML = parts.join('');
+    return;
+  }
   if (sfTop && sfTop.length >= 4) {
     parts.push(arrowSvg(sfTop.slice(0, 2), sfTop.slice(2, 4), '#75d9cf', 0.72));
   }
@@ -567,6 +892,12 @@ function toggleShape(from, to, color) {
   } else {
     shapes.push({ from, to, color });
   }
+  const node = currentNode() || study.root;
+  if (node) {
+    node.shapes = shapes.length ? shapes.map(s => ({ ...s })) : undefined;
+    markBoardDirty(true);
+    saveLocalStudy();
+  }
   renderShapes();
 }
 
@@ -604,15 +935,23 @@ $('board').addEventListener('pointerdown', e => {
   if (!cell) return;
   if (e.button === 2) {
     e.preventDefault();
+    if (sandboxMode && sandboxPieces) {
+      const sq = cell.dataset.square;
+      if (sandboxPieces[sq] && sandboxPieces[sq].toLowerCase() !== 'k') {
+        delete sandboxPieces[sq];
+        renderBoard();
+        analyzeSandboxFen();
+      }
+      return;
+    }
     rdrag = { from: cell.dataset.square, to: cell.dataset.square, color: shapeColor(e), id: e.pointerId };
     cell.setPointerCapture(e.pointerId);
     renderShapes({ ...rdrag, preview: true });
     return;
   }
   if (e.button !== 0) return;
-  if (shapes.length) { shapes = []; renderShapes(); }
   const sq = cell.dataset.square;
-  const pieces = chess.piecesMap();
+  const pieces = sandboxMode && sandboxPieces ? sandboxPieces : chess.piecesMap();
   drag = { cell, sq, x: e.clientX, y: e.clientY, id: e.pointerId, moved: false, hasPiece: Boolean(pieces[sq]) };
   cell.setPointerCapture(e.pointerId);
 });
@@ -628,17 +967,20 @@ $('board').addEventListener('pointermove', e => {
   }
   if (!drag || drag.id !== e.pointerId || !drag.hasPiece) return;
   if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 6) {
-    const legal = chess.legalMap();
-    if (!Object.keys(legal).some(m => m.startsWith(drag.sq))) return;
+    if (!sandboxMode) {
+      const legal = chess.legalMap();
+      if (!Object.keys(legal).some(m => m.startsWith(drag.sq))) return;
+    }
     drag.moved = true;
     selected = drag.sq;
-    markSelection();
+    if (!sandboxMode) markSelection();
     drag.cell.classList.add('dragging');
     const ghost = document.createElement('div');
     ghost.id = 'ghost';
     ghost.style.width = `${drag.cell.offsetWidth}px`;
     ghost.style.height = `${drag.cell.offsetHeight}px`;
-    ghost.innerHTML = glyph(chess.piecesMap()[drag.sq]);
+    const pMap = sandboxMode && sandboxPieces ? sandboxPieces : chess.piecesMap();
+    ghost.innerHTML = glyph(pMap[drag.sq]);
     document.body.append(ghost);
     drag.ghost = ghost;
   }
@@ -659,7 +1001,21 @@ $('board').addEventListener('pointerup', e => {
   drag = null;
   d.cell.classList.remove('dragging');
   d.ghost?.remove();
-  const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.square')?.dataset.square;
+  const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('#board .square')?.dataset.square;
+  if (sandboxMode && sandboxPieces) {
+    if (d.moved && target && target !== d.sq && sandboxPieces[d.sq]) {
+      if ((sandboxPieces[target] || '').toLowerCase() === 'k') {
+        toast('Cannot remove a king in Sandbox');
+      } else {
+        sandboxPieces[target] = sandboxPieces[d.sq];
+        delete sandboxPieces[d.sq];
+        renderBoard();
+        analyzeSandboxFen();
+      }
+    }
+    selected = null;
+    return;
+  }
   if (d.moved) {
     if (target && target !== d.sq) attemptSquareChoice(target);
   } else {
@@ -667,17 +1023,29 @@ $('board').addEventListener('pointerup', e => {
   }
 });
 
+const collapsedVars = new WeakSet();
+const GAME_REF_RE = /(?:1-0|0-1|1\/2-1\/2|½-½|\*)\s*(?:\(\d+\)\s*)?[^()]+?\(\d{3,4}\)\s*[-–]\s*[^()]+/;
+
 // --- Notation, Variations & Eval Graph ---
 function renderNotation() {
   const host = $('history');
   host.style.setProperty('--moves', `${cfg.fontSize}px`);
   const activeNode = currentNode();
+  const activePathSet = new Set(study.line.slice(0, cursor));
 
-  if (!study.root.children.length) {
+  if (!study.root.children.length && !study.root.comment) {
     host.innerHTML = '<div class="empty">Play moves on the board, click an opening tree move, or click <b>Import</b> to load a PGN/FEN.</div>';
   } else {
     const initPly = new Chess(startFen).ply();
     const frag = document.createDocumentFragment();
+
+    if (study.root.comment) {
+      const rootCm = document.createElement('div');
+      rootCm.className = 'comment';
+      rootCm.style.marginBottom = '3px';
+      rootCm.textContent = study.root.comment;
+      frag.append(rootCm);
+    }
 
     function renderFlow(container, first, alternatives, ply, prefix) {
       let showNum = true;
@@ -697,14 +1065,15 @@ function renderNotation() {
 
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'mv' + (node === activeNode ? ' active' : '');
+        const isOnPath = activePathSet.has(node);
+        btn.className = 'mv' + (node === activeNode ? ' active' : (isOnPath ? ' on-path' : ''));
         btn.innerHTML = node.san + (node.nag ? `<span class="nag">${node.nag}</span>` : '');
         btn.onclick = () => jumpToPath(thisPath);
         container.append(btn, ' ');
 
         if (node.comment) {
           const cm = document.createElement('span');
-          cm.className = 'comment';
+          cm.className = 'comment' + (GAME_REF_RE.test(node.comment) ? ' game-ref' : '');
           cm.textContent = node.comment + ' ';
           container.append(cm);
         }
@@ -712,8 +1081,37 @@ function renderNotation() {
         if (alts.length) {
           for (const alt of alts) {
             const vb = document.createElement('div');
-            vb.className = 'var-block';
-            renderFlow(vb, alt, [], ply, path.slice(0, -1));
+            const isCollapsed = collapsedVars.has(alt);
+            vb.className = 'var-block' + (isCollapsed ? ' collapsed' : '');
+
+            const bar = document.createElement('button');
+            bar.type = 'button';
+            bar.className = 'var-bar';
+            bar.title = isCollapsed ? 'Expand variation' : 'Collapse variation';
+            bar.onclick = e => {
+              e.stopPropagation();
+              if (collapsedVars.has(alt)) collapsedVars.delete(alt);
+              else collapsedVars.add(alt);
+              renderNotation();
+            };
+
+            const summary = document.createElement('button');
+            summary.type = 'button';
+            summary.className = 'var-summary';
+            const moveLbl = `${Math.floor(ply / 2) + 1}${ply % 2 ? '...' : '.'}${alt.san}`;
+            summary.textContent = `▸ ${moveLbl} …`;
+            summary.title = 'Click to expand variation';
+            summary.onclick = e => {
+              e.stopPropagation();
+              collapsedVars.delete(alt);
+              renderNotation();
+            };
+
+            const content = document.createElement('div');
+            content.className = 'var-content';
+            renderFlow(content, alt, [], ply, path.slice(0, -1));
+
+            vb.append(bar, summary, content);
             container.append(vb);
           }
         }
@@ -976,10 +1374,20 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') hideGenericC
     row.className = 'pv-row';
     const scClass = sc && ((sc.type === 'cp' && sc.value > 20) || (sc.type === 'mate' && sc.value > 0))
       ? 'plus' : (sc && ((sc.type === 'cp' && sc.value < -20) || (sc.type === 'mate' && sc.value < 0)) ? 'neg' : '');
-    const first = numbered[0] || '';
-    const rest = numbered.slice(1).join(' ');
-    row.innerHTML = `<span class="pv-num">${k}.</span><span class="pv-score ${scClass}">(${formatScore(sc)}):</span><span class="pv-first">${first}</span> ${rest}`;
-    row.title = 'Click: play move · Shift+Click: play 3 moves · Right-click: insert/copy line';
+    const moveSpans = numbered.map((txt, idx) =>
+      `<span class="pv-mv${idx === 0 ? ' pv-first' : ''}" data-pv-idx="${idx}">${txt}</span>`
+    ).join(' ');
+    row.innerHTML = `<span class="pv-num">${k}.</span><span class="pv-score ${scClass}">(${formatScore(sc)}):</span>${moveSpans}`;
+    row.title = 'Hover any move to preview board · Click: play move · Shift+Click: play 3 moves · Right-click: insert/copy';
+    row.onmousemove = e => {
+      const sp = e.target.closest('.pv-mv');
+      if (!sp) { hidePvPreview(); return; }
+      const idx = Number(sp.dataset.pvIdx);
+      if (Number.isFinite(idx) && info.pv?.length) {
+        showPvPreview(chess.fen(), info.pv, idx, sp.textContent, e.clientX, e.clientY);
+      }
+    };
+    row.onmouseleave = hidePvPreview;
     row.onclick = e => {
       if (!info.pv?.length) return;
       const count = e.shiftKey ? Math.min(3, info.pv.length) : 1;
@@ -1088,6 +1496,97 @@ function keepTempAsPermanentTab() {
   toast('Kept game in its own board tab');
 }
 
+// --- Merge 1 or more games into the current study tree (with ChessBase-style game citation) ---
+function formatGameCitation(pgnText, fallbackMeta = null, plyCount = 0) {
+  const h = extractPgnHeaders(pgnText || '');
+  const res = h.result || fallbackMeta?.result || '*';
+  const w = h.white || fallbackMeta?.white || '?';
+  const b = h.black || fallbackMeta?.black || '?';
+  const wElo = h.whiteElo || fallbackMeta?.white_elo || '';
+  const bElo = h.blackElo || fallbackMeta?.black_elo || '';
+  const ev = h.event || fallbackMeta?.event || '';
+  const yr = (h.date || '').slice(0, 4) || fallbackMeta?.year || '';
+  const fullMoves = Math.ceil(plyCount / 2);
+  const wStr = wElo ? `${w} (${wElo})` : w;
+  const bStr = bElo ? `${b} (${bElo})` : b;
+  const tail = [ev, yr].filter(Boolean).join(' ');
+  return `${res}${fullMoves ? ` (${fullMoves})` : ''} ${wStr}-${bStr}${tail ? ' ' + tail : ''}`.trim();
+}
+
+function mergeNodeTree(dstParent, srcNode) {
+  let child = dstParent.children.find(c => c.move === srcNode.move);
+  if (!child) {
+    child = { move: srcNode.move, san: srcNode.san, children: [] };
+    dstParent.children.push(child);
+  }
+  if (srcNode.nag && !child.nag) child.nag = srcNode.nag;
+  if (srcNode.comment && (!child.comment || !child.comment.includes(srcNode.comment))) {
+    child.comment = child.comment ? `${child.comment} ${srcNode.comment}` : srcNode.comment;
+  }
+  if (srcNode.shapes?.length) {
+    child.shapes = child.shapes || [];
+    for (const sh of srcNode.shapes) {
+      if (!child.shapes.some(e => e.from === sh.from && e.to === sh.to && e.color === sh.color)) {
+        child.shapes.push({ ...sh });
+      }
+    }
+  }
+  for (const sc of srcNode.children || []) {
+    mergeNodeTree(child, sc);
+  }
+  return child;
+}
+
+function mergeGamesIntoCurrentStudy(entries) {
+  if (!entries || !entries.length) return;
+  let mergedCount = 0;
+  for (const entry of entries) {
+    if (!entry.pgn) continue;
+    const { study: srcStudy, mainPath } = Study.parsePgn(entry.pgn, Chess, startFen);
+    if (!mainPath.length) continue;
+    const citation = formatGameCitation(entry.pgn, entry.meta, mainPath.length);
+    const leaf = mainPath[mainPath.length - 1];
+    if (citation && (!leaf.comment || !leaf.comment.includes(citation))) {
+      leaf.comment = leaf.comment ? `${leaf.comment} ${citation}` : citation;
+    }
+    for (const rootChild of srcStudy.root.children) {
+      mergeNodeTree(study.root, rootChild);
+    }
+    mergedCount++;
+  }
+  if (mergedCount) {
+    study.select(study.line.slice(0, cursor));
+    markBoardDirty(true);
+    saveLocalStudy();
+    renderAll();
+    toast(`Merged ${mergedCount} game${mergedCount === 1 ? '' : 's'} into notation`);
+  }
+}
+
+const dbSelectedGames = new Map();
+function updateDbMergeBtn() {
+  const btn = $('dbMergeSelBtn');
+  if (!btn) return;
+  const n = dbSelectedGames.size;
+  btn.hidden = n === 0;
+  btn.textContent = `⊕ Merge (${n})`;
+}
+if ($('dbMergeSelBtn')) {
+  $('dbMergeSelBtn').onclick = async () => {
+    const items = [...dbSelectedGames.values()];
+    if (!items.length) return;
+    const entries = [];
+    for (const g of items) {
+      const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
+      if (pgn) entries.push({ pgn, meta: g });
+    }
+    mergeGamesIntoCurrentStudy(entries);
+    dbSelectedGames.clear();
+    updateDbMergeBtn();
+    for (const cb of document.querySelectorAll('#matchingGames .row-check')) cb.checked = false;
+  };
+}
+
 // --- Opening Tree & Matching Games (Phase 3 ready) ---
 async function loadDatabase(force = false) {
   const queryFen = frozenDbFen || chess.fen();
@@ -1170,11 +1669,14 @@ function renderDbResults(moves, games) {
   if (!games.length) {
     gamesEl.innerHTML = '<div class="empty" style="padding:10px">No matching games for this position with the current filters.</div>';
   } else {
+    dbSelectedGames.clear();
+    updateDbMergeBtn();
     const table = document.createElement('table');
     table.className = 'games-table';
     table.innerHTML = `
       <thead>
         <tr>
+          <th style="width:20px"></th>
           <th>White</th>
           <th style="text-align:right">Elo</th>
           <th>Black</th>
@@ -1189,21 +1691,30 @@ function renderDbResults(moves, games) {
       <tbody></tbody>
     `;
     const tbody = table.querySelector('tbody');
-    for (const g of games) {
+    const capped = games.slice(0, 500);
+  for (const g of capped) {
       const tr = document.createElement('tr');
-      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Click to load full PGN`;
+      tr.title = `${g.white} (${g.white_elo || '?'}) – ${g.black} (${g.black_elo || '?'}) · ${g.event || ''} (${g.year || ''}) · Click to preview · Right-click to merge`;
       const shortRes = g.result === '1/2-1/2' ? '½-½' : g.result;
       tr.innerHTML = `
-        <td class="g-player">${g.white}</td>
-        <td class="g-elo">${g.white_elo || '—'}</td>
-        <td class="g-player">${g.black}</td>
-        <td class="g-elo">${g.black_elo || '—'}</td>
-        <td class="g-res">${shortRes}</td>
-        <td class="g-yr">${g.year || '—'}</td>
-        <td class="g-eco">${g.eco || ''}</td>
-        <td class="g-ev">${g.event || ''}</td>
-        <td class="g-cat">${g.category || ''}</td>
+        <td style="text-align:center;width:20px"><input type="checkbox" class="row-check" title="Select to merge into notation"></td>
+        <td class="g-player">${escHtml(g.white)}</td>
+        <td class="g-elo">${escHtml(g.white_elo || '—')}</td>
+        <td class="g-player">${escHtml(g.black)}</td>
+        <td class="g-elo">${escHtml(g.black_elo || '—')}</td>
+        <td class="g-res">${escHtml(shortRes)}</td>
+        <td class="g-yr">${escHtml(g.year || '—')}</td>
+        <td class="g-eco">${escHtml(g.eco || '')}</td>
+        <td class="g-ev">${escHtml(g.event || '')}</td>
+        <td class="g-cat">${escHtml(g.category || '')}</td>
       `;
+      const cb = tr.querySelector('.row-check');
+      cb.onclick = e => e.stopPropagation();
+      cb.onchange = () => {
+        if (cb.checked) dbSelectedGames.set(g.id, g);
+        else dbSelectedGames.delete(g.id);
+        updateDbMergeBtn();
+      };
       tr.onclick = async () => {
         const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
         if (g.pgn) {
@@ -1223,6 +1734,13 @@ function renderDbResults(moves, games) {
       tr.oncontextmenu = e => {
         const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
         showContextMenu(e, [
+          {
+            label: '⊕ Merge into Current Notation',
+            action: async () => {
+              const pgn = g.pgn || (await bridgeFetch(`/api/db/game/${g.id}`)).pgn;
+              if (pgn) mergeGamesIntoCurrentStudy([{ pgn, meta: g }]);
+            },
+          },
           { label: '👁 Preview in Temp Board (at this move)', action: () => tr.click() },
           {
             label: '♟ Open in New Board Tab',
@@ -1234,6 +1752,7 @@ function renderDbResults(moves, games) {
               }
             },
           },
+          'sep',
           {
             label: '📋 Copy Full PGN',
             action: async () => {
@@ -1376,8 +1895,17 @@ function connectBridge() {
       case 'engine_info':
         // Ignore currmove-only UCI info lines (no PV and no score) so they never wipe out Stockfish's real PV lines!
         if ((!evt.info.pv || !evt.info.pv.length) && !evt.info.score) break;
+        if (!engineLines[evt.engine]) engineLines[evt.engine] = {};
         engineLines[evt.engine][evt.info.multipv || 1] = evt.info;
-        scheduleEngineRender(evt.engine);
+        if (evt.engine === 'stockfish_b') {
+          renderCompareEngine();
+        } else {
+          scheduleEngineRender(evt.engine);
+          if (evt.engine === 'stockfish' && compareState.active) {
+            renderCompareEngineA();
+            updateCompareDelta();
+          }
+        }
         break;
       case 'contempt_updated':
         highlightContempt(evt.profile.id);
@@ -1503,29 +2031,15 @@ function importPgnText(pgnText, fenText, targetCursor = null) {
   activeGameHeaders = extractPgnHeaders(pgnText);
   const fen = (fenText || '').trim() || Study.extractFenHeader(pgnText) || Chess.START_FEN;
   const testChess = new Chess(fen); // validates FEN
-  const paths = Study.paths(pgnText || '');
-  const nextStudy = new Study();
-  let mainPath = [];
-
-  for (let pIdx = 0; pIdx < paths.length; pIdx++) {
-    const sim = new Chess(fen);
-    const moves = [], labels = [];
-    for (const tok of paths[pIdx]) {
-      const res = sim.play(tok);
-      moves.push(res.uci);
-      labels.push(res.san);
-    }
-    const added = nextStudy.add({ moves, labels });
-    if (pIdx === 0) mainPath = added;
-  }
+  const { study: nextStudy, mainPath } = Study.parsePgn(pgnText || '', Chess, testChess.fen());
 
   startFen = testChess.fen();
   study = nextStudy;
   study.select(mainPath);
   cursor = targetCursor !== null ? Math.max(0, Math.min(targetCursor, mainPath.length)) : mainPath.length;
   selected = null;
-  shapes = [];
   rebuildPosition();
+  syncShapesFromNode();
   saveLocalStudy();
   renderAll();
   scheduleAnalyze();
@@ -1593,10 +2107,18 @@ function fitBoardToPane() {
   const pane = $('paneBoard');
   if (!pane) return;
   const rect = pane.getBoundingClientRect();
-  const maxW = Math.max(220, rect.width - 46);
-  const maxH = Math.max(220, rect.height - 46);
-  const sz = Math.floor(Math.min(maxW, maxH, 760));
-  document.documentElement.style.setProperty('--board', `${sz}px`);
+  if (typeof compareState !== 'undefined' && compareState.active) {
+    // Twin-Board layout: fit Board A + Rail + Board B cleanly with both Engine boxes directly beneath
+    const maxW = Math.max(200, Math.floor((rect.width - 104) / 2));
+    const maxH = Math.max(200, Math.floor(rect.height - 190));
+    const sz = Math.floor(Math.min(maxW, maxH, 540));
+    document.documentElement.style.setProperty('--board', `${sz}px`);
+  } else {
+    const maxW = Math.max(220, rect.width - 68);
+    const maxH = Math.max(220, rect.height - 18);
+    const sz = Math.floor(Math.min(maxW, maxH, 760));
+    document.documentElement.style.setProperty('--board', `${sz}px`);
+  }
 }
 if (window.ResizeObserver && $('paneBoard')) {
   new ResizeObserver(fitBoardToPane).observe($('paneBoard'));
@@ -1774,18 +2296,57 @@ function renderMiniBoard(fen) {
   el.replaceChildren(frag);
 }
 
-function loadMiniGame(pgn) {
-  const c = new Chess(Study.extractFenHeader(pgn) || Chess.START_FEN);
-  miniGameMoves = [{ san: null, fen: c.fen() }];
-  const path = Study.paths(pgn || '')[0] || [];
-  for (const tok of path) {
-    try {
-      const res = c.play(tok);
-      miniGameMoves.push({ san: res.san, fen: c.fen() });
-    } catch { break; }
+function extractMainlineTokens(pgn) {
+  let body = (pgn || '').replace(/\r\n?/g, '\n');
+  body = body.replace(/^\[[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\]\s*$/gm, '');
+  const out = [];
+  let i = 0, n = body.length, depth = 0;
+  while (i < n) {
+    const ch = body[i];
+    if (ch === '{') {
+      const end = body.indexOf('}', i + 1);
+      i = end === -1 ? n : end + 1;
+    } else if (ch === ';') {
+      const end = body.indexOf('\n', i + 1);
+      i = end === -1 ? n : end + 1;
+    } else if (ch === '(') {
+      depth++; i++;
+    } else if (ch === ')') {
+      if (depth > 0) depth--;
+      i++;
+    } else if (depth > 0 || /\s/.test(ch)) {
+      i++;
+    } else {
+      let j = i;
+      while (j < n && !/[\s(){};]/.test(body[j])) j++;
+      const tok = body.slice(i, j).replace(/^\d+\.+/, '').replace(/[!?]{1,2}$/, '');
+      i = j;
+      if (tok && !tok.startsWith('$') && !['1-0', '0-1', '1/2-1/2', '*', '...'].includes(tok)) {
+        out.push(tok);
+      }
+    }
   }
-  miniCursor = 0;
-  renderMiniState();
+  return out;
+}
+
+function loadMiniGame(pgn) {
+  try {
+    const c = new Chess(Study.extractFenHeader(pgn || '') || Chess.START_FEN);
+    miniGameMoves = [{ san: null, fen: c.fen() }];
+    const tokens = extractMainlineTokens(pgn || '');
+    for (const tok of tokens) {
+      try {
+        const res = c.play(tok);
+        miniGameMoves.push({ san: res.san, fen: c.fen() });
+      } catch { break; }
+    }
+    miniCursor = 0;
+    renderMiniState();
+  } catch {
+    miniGameMoves = [{ san: null, fen: Chess.START_FEN }];
+    miniCursor = 0;
+    renderMiniState();
+  }
 }
 
 function stepMiniGame(idx) {
@@ -1828,33 +2389,85 @@ function resetMiniPreview(label = 'Select a game to preview') {
   renderMiniBoard(Chess.START_FEN);
 }
 
-function renderPreviewGamesRows(games, isMyWorkPath = null) {
+const dbmCheckedGames = new Map();
+function updateDbmMergeBtn() {
+  const btn = $('dbmMergeSelBtn');
+  if (!btn) return;
+  const n = dbmCheckedGames.size;
+  btn.hidden = n === 0;
+  btn.textContent = `⊕ Merge into Board (${n})`;
+}
+if ($('dbmMergeSelBtn')) {
+  $('dbmMergeSelBtn').onclick = async () => {
+    const items = [...dbmCheckedGames.values()];
+    if (!items.length) return;
+    const entries = [];
+    for (const item of items) {
+      const pgn = await item.loadPgn();
+      if (pgn) entries.push({ pgn, meta: item.g });
+    }
+    mergeGamesIntoCurrentStudy(entries);
+    dbmCheckedGames.clear();
+    updateDbmMergeBtn();
+    switchMainView('board');
+  };
+}
+
+let dbmCurrentMyWorkPath = null;
+let dbmCurrentMyWorkGames = [];
+
+function openDatabaseFullView() {
+  $('databasesView')?.classList.add('db-opened');
+  if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
+}
+
+function closeDatabaseFullView() {
+  $('databasesView')?.classList.remove('db-opened');
+  if ($('dbmBackBtn')) $('dbmBackBtn').hidden = true;
+}
+
+if ($('dbmBackBtn')) $('dbmBackBtn').onclick = closeDatabaseFullView;
+
+function renderPreviewGamesRows(games, isMyWorkPath = null, showAll = false) {
+  dbmCheckedGames.clear();
+  updateDbmMergeBtn();
   resetMiniPreview(games.length ? 'Loading preview…' : 'No games in this view');
   const tbody = $('dbmPreviewGames');
   tbody.innerHTML = '';
   if (!games.length) {
-    tbody.innerHTML = '<tr><td colspan="10" style="color:var(--muted);padding:10px">No games match the current filter.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" style="color:var(--muted);padding:10px">No games match the current filter.</td></tr>';
     return;
   }
-  for (const g of games) {
+  const frag = document.createDocumentFragment();
+  const list = showAll ? games : games.slice(0, 500);
+  for (const g of list) {
     const tr = document.createElement('tr');
-    const num = isMyWorkPath ? g.index : (g.id + 1);
+    const num = isMyWorkPath ? (g.index + 1) : (g.id + 1);
+    const rowKey = isMyWorkPath ? `${isMyWorkPath}#${g.index}` : `baza#${g.id}`;
     tr.innerHTML = `
-      <td class="g-elo">${num}</td>
-      <td class="g-player">${g.white}</td>
-      <td class="g-elo">${g.white_elo || '—'}</td>
-      <td class="g-player">${g.black}</td>
-      <td class="g-elo">${g.black_elo || '—'}</td>
-      <td class="g-res">${g.result}</td>
-      <td class="g-elo">${g.moves || '—'}</td>
-      <td class="g-eco">${g.eco || ''}</td>
-      <td class="g-ev">${g.event || ''}</td>
-      <td class="g-yr">${g.year || '—'}</td>
+      <td style="text-align:center;width:22px"><input type="checkbox" class="row-check" title="Select to merge into Board notation"></td>
+      <td class="g-elo">${escHtml(num)}</td>
+      <td class="g-player">${escHtml(g.white)}</td>
+      <td class="g-elo">${escHtml(g.white_elo || '—')}</td>
+      <td class="g-player">${escHtml(g.black)}</td>
+      <td class="g-elo">${escHtml(g.black_elo || '—')}</td>
+      <td class="g-res">${escHtml(g.result)}</td>
+      <td class="g-elo">${escHtml(g.moves || '—')}</td>
+      <td class="g-eco">${escHtml(g.eco || '')}</td>
+      <td class="g-ev">${escHtml(g.event || '')}</td>
+      <td class="g-yr">${escHtml(g.year || '—')}</td>
     `;
     const loadPgn = async () => {
       if (g.pgn) return g.pgn;
       const gd = await bridgeFetch(`/api/db/game/${g.id}`);
       return gd.pgn;
+    };
+    const cb = tr.querySelector('.row-check');
+    cb.onclick = e => e.stopPropagation();
+    cb.onchange = () => {
+      if (cb.checked) dbmCheckedGames.set(rowKey, { g, loadPgn });
+      else dbmCheckedGames.delete(rowKey);
+      updateDbmMergeBtn();
     };
     tr.onclick = async () => {
       for (const r of tbody.querySelectorAll('tr')) r.classList.remove('active-row');
@@ -1863,14 +2476,14 @@ function renderPreviewGamesRows(games, isMyWorkPath = null) {
       $('dbmLoadSelectedBtn').disabled = false;
       try {
         const pgn = await loadPgn();
-        dbmSelectedGame = { pgn, label: `${g.white} – ${g.black}`, myworkPath: isMyWorkPath };
+        dbmSelectedGame = { pgn, label: `${g.white} – ${g.black}`, myworkPath: isMyWorkPath, gameIndex: isMyWorkPath ? (g.index ?? 0) : null };
         loadMiniGame(pgn);
       } catch {}
     };
     tr.ondblclick = async () => {
       try {
         const pgn = await loadPgn();
-        openGameInTab(pgn, isMyWorkPath, `${shortSurname(g.white)} – ${shortSurname(g.black)}`);
+        openGameInTab(pgn, isMyWorkPath, `${shortSurname(g.white)} – ${shortSurname(g.black)}`, null, isMyWorkPath ? (g.index ?? 0) : null);
         switchMainView('board');
         toast(`Opened: ${g.white} – ${g.black}`);
       } catch {}
@@ -1878,31 +2491,117 @@ function renderPreviewGamesRows(games, isMyWorkPath = null) {
     tr.oncontextmenu = e => {
       showContextMenu(e, [
         { label: '♟ Open Game in Board', action: () => tr.ondblclick() },
+        {
+          label: '⊕ Merge into Current Board Notation',
+          action: async () => {
+            const pgn = await loadPgn();
+            if (pgn) { mergeGamesIntoCurrentStudy([{ pgn, meta: g }]); switchMainView('board'); }
+          },
+        },
         { label: '👁 Preview on Mini-Board', action: () => tr.click() },
         { label: '📋 Copy PGN', action: async () => copyText(await loadPgn(), 'Copied PGN') },
       ]);
     };
-    tbody.append(tr);
+    frag.append(tr);
   }
+  tbody.replaceChildren(frag);
   // Automatically preview the first game of the current database so mini-board is never stale
   const firstRow = tbody.querySelector('tr');
   if (firstRow) firstRow.click();
 }
 
-async function loadMyWorkDatabasePreview(relPath) {
-  $('dbmPreviewTitle').textContent = `MyWork PGN: ${relPath} (loading…)`;
+let dbmPreviewSeq = 0;
+
+function filterAndRenderMyWorkGames(fullView = false) {
+  const playerQ = ($('dbmSearchPlayer')?.value || '').trim().toLowerCase();
+  const evQ = ($('dbmSearchEvent')?.value || '').trim().toLowerCase();
+  const filtered = dbmCurrentMyWorkGames.filter(g => {
+    if (playerQ && !(`${g.white || ''} ${g.black || ''}`).toLowerCase().includes(playerQ)) return false;
+    if (evQ && !(`${g.event || ''} ${g.eco || ''}`).toLowerCase().includes(evQ)) return false;
+    return true;
+  });
+  const total = dbmCurrentMyWorkGames.length;
+  const shown = filtered.length;
+  const label = shown === total
+    ? `${total.toLocaleString()} game${total === 1 ? '' : 's'}`
+    : `${shown.toLocaleString()} / ${total.toLocaleString()} games`;
+  $('dbmPreviewTitle').textContent = `${dbmCurrentMyWorkPath} · ${label}`;
+  renderPreviewGamesRows(filtered, dbmCurrentMyWorkPath, fullView || $('databasesView')?.classList.contains('db-opened'));
+}
+
+async function loadMyWorkDatabasePreview(relPath, fullView = false) {
+  const seq = ++dbmPreviewSeq;
+  dbmCurrentMyWorkPath = relPath;
+  $('dbmPreviewTitle').textContent = `${relPath} (loading…)`;
   try {
     const data = await bridgeFetch(`/api/mywork/games?path=${encodeURIComponent(relPath)}`);
-    const games = data.games || [];
-    $('dbmPreviewTitle').textContent = `MyWork PGN: ${relPath} (${games.length} game${games.length === 1 ? '' : 's'})`;
-    renderPreviewGamesRows(games, relPath);
-    if (games.length) {
-      const firstRow = $('dbmPreviewGames').querySelector('tr');
-      if (firstRow) firstRow.click();
-    }
+    if (seq !== dbmPreviewSeq) return;
+    dbmCurrentMyWorkGames = data.games || [];
+    filterAndRenderMyWorkGames(fullView);
   } catch (err) {
+    if (seq !== dbmPreviewSeq) return;
     $('dbmPreviewTitle').textContent = `Error reading ${relPath}: ${err.message}`;
   }
+}
+
+let dbmSortKey = 'modified';
+let dbmSortDir = -1; // -1 = desc, 1 = asc
+
+function formatBytesShort(b) {
+  if (!b) return '—';
+  if (b >= 1e9) return (b / 1e9).toFixed(1) + ' GB';
+  if (b >= 1e6) return (b / 1e6).toFixed(1) + ' MB';
+  if (b >= 1e3) return (b / 1e3).toFixed(1) + ' KB';
+  return b + ' B';
+}
+
+function formatShortDate(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function updateDbmSortIndicators() {
+  for (const th of document.querySelectorAll('.sortable-th[data-dbm-sort]')) {
+    const ind = th.querySelector('.sort-ind');
+    if (!ind) continue;
+    if (th.dataset.dbmSort === dbmSortKey) ind.textContent = dbmSortDir > 0 ? '▲' : '▼';
+    else ind.textContent = '';
+  }
+}
+
+for (const th of document.querySelectorAll('.sortable-th[data-dbm-sort]')) {
+  th.onclick = () => {
+    const k = th.dataset.dbmSort;
+    if (dbmSortKey === k) dbmSortDir = -dbmSortDir;
+    else { dbmSortKey = k; dbmSortDir = (k === 'name') ? 1 : -1; }
+    updateDbmSortIndicators();
+    loadDatabasesWindow();
+  };
+}
+updateDbmSortIndicators();
+
+if ($('dbmNewDbBtn')) {
+  $('dbmNewDbBtn').onclick = async () => {
+    const raw = window.prompt('New PGN database name (e.g. SicilianPrep):');
+    if (!raw || !raw.trim()) return;
+    const clean = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.pgn$/i, '');
+    if (!clean) return;
+    const path = `${clean}.pgn`;
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+    const emptyPgn = `[Event "${clean}"]\n[Site "chess-cloud"]\n[Date "${today}"]\n[Round "?"]\n[White "?"]\n[Black "?"]\n[Result "*"]\n\n*\n`;
+    try {
+      await bridgeFetch('/api/mywork/file', { method: 'POST', body: JSON.stringify({ path, pgn: emptyPgn }) });
+      toast(`Created database MyWork/${path}`);
+      loadDatabasesWindow();
+      loadMyWorkTree();
+    } catch (err) {
+      toast(`Create failed: ${err.message}`);
+    }
+  };
 }
 
 async function loadDatabasesWindow() {
@@ -1956,13 +2655,16 @@ async function loadDatabasesWindow() {
   for (const f of folders) mkSide(`📁 ${f}`, `folder:${f}`);
 
   listEl.innerHTML = '';
-  const addDbRow = (title, countStr, fmt, path, onSelect, onOpen) => {
+  const addDbRow = (title, gamesStr, sizeStr, modStr, crtStr, fmt, path, onSelect, onOpen) => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td class="g-player">${title}</td>
-      <td class="g-elo">${countStr}</td>
-      <td class="g-eco">${fmt}</td>
-      <td class="g-ev" style="max-width:340px">${path}</td>
+      <td class="g-player">${escHtml(title)}</td>
+      <td class="g-elo">${escHtml(gamesStr)}</td>
+      <td class="g-elo">${escHtml(sizeStr)}</td>
+      <td class="g-yr">${escHtml(modStr)}</td>
+      <td class="g-yr">${escHtml(crtStr)}</td>
+      <td class="g-eco">${escHtml(fmt)}</td>
+      <td class="g-ev" style="max-width:260px">${escHtml(path)}</td>
     `;
     tr.onclick = () => {
       for (const r of listEl.querySelectorAll('tr')) r.classList.remove('active-row');
@@ -1979,33 +2681,49 @@ async function loadDatabasesWindow() {
     const bazaRow = addDbRow(
       'Baza (Reference DB)',
       refCount.toLocaleString(),
+      '12.7 GB',
+      '—',
+      '—',
       'ZOBRIST',
-      'data/db (indexed from Baza.cbh)',
-      () => loadBazaPreview(),
-      () => switchMainView('board')
+      'data/db',
+      () => { dbmCurrentMyWorkPath = null; loadBazaPreview(); },
+      () => { dbmCurrentMyWorkPath = null; openDatabaseFullView(); loadBazaPreview(); }
     );
     bazaRow.classList.add('active-row');
     loadBazaPreview();
     autoLoaded = true;
   }
 
-  for (const f of mwFiles) {
+  const filteredMw = mwFiles.filter(f => {
     if (dbmActiveSource.startsWith('folder:')) {
-      const want = dbmActiveSource.slice(7) + '/';
-      if (!f.path.startsWith(want)) continue;
+      return f.path.startsWith(dbmActiveSource.slice(7) + '/');
     }
+    return true;
+  });
+
+  filteredMw.sort((a, b) => {
+    let cmp = 0;
+    if (dbmSortKey === 'name') cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    else if (dbmSortKey === 'games') cmp = (a.games || 0) - (b.games || 0);
+    else if (dbmSortKey === 'size') cmp = (a.size_bytes || 0) - (b.size_bytes || 0);
+    else if (dbmSortKey === 'created') cmp = (a.created_ms || 0) - (b.created_ms || 0);
+    else cmp = (a.modified_ms || 0) - (b.modified_ms || 0);
+    return cmp * dbmSortDir;
+  });
+
+  for (const f of filteredMw) {
     const row = addDbRow(
       f.name.replace(/\.pgn$/i, ''),
-      `${f.games || 1} game${(f.games || 1) === 1 ? '' : 's'}`,
+      (f.games || 1).toLocaleString(),
+      formatBytesShort(f.size_bytes),
+      formatShortDate(f.modified_ms),
+      formatShortDate(f.created_ms),
       'PGN',
       `MyWork/${f.path}`,
-      () => loadMyWorkDatabasePreview(f.path),
-      async () => {
-        const data = await bridgeFetch(`/api/mywork/file?path=${encodeURIComponent(f.path)}`);
-        importPgnText(data.pgn, '');
-        setActiveMyWorkFile(f.path);
-        switchMainView('board');
-        toast(`Opened MyWork/${f.path}`);
+      () => loadMyWorkDatabasePreview(f.path, false),
+      () => {
+        openDatabaseFullView();
+        loadMyWorkDatabasePreview(f.path, true);
       }
     );
     if (!autoLoaded) {
@@ -2046,9 +2764,13 @@ async function loadBazaPreview() {
   }
 }
 
-$('dbmSearchGo').onclick = loadBazaPreview;
-$('dbmSearchPlayer').onkeydown = e => { if (e.key === 'Enter') loadBazaPreview(); };
-$('dbmSearchEvent').onkeydown = e => { if (e.key === 'Enter') loadBazaPreview(); };
+function applyDbmQuickFilter() {
+  if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames();
+  else loadBazaPreview();
+}
+$('dbmSearchGo').onclick = applyDbmQuickFilter;
+$('dbmSearchPlayer').onkeydown = e => { if (e.key === 'Enter') applyDbmQuickFilter(); };
+$('dbmSearchEvent').onkeydown = e => { if (e.key === 'Enter') applyDbmQuickFilter(); };
 $('dbmEliteBtn').onclick = () => {
   const on = !$('dbmEliteBtn').classList.contains('active');
   $('dbmEliteBtn').classList.toggle('active', on);
@@ -2059,7 +2781,7 @@ $('dbmRefreshBtn').onclick = loadDatabasesWindow;
 $('dbmNewFolderBtn').onclick = () => $('mwNewFolderBtn').click();
 $('dbmLoadSelectedBtn').onclick = () => {
   if (!dbmSelectedGame?.pgn) return;
-  openGameInTab(dbmSelectedGame.pgn, dbmSelectedGame.myworkPath || null, dbmSelectedGame.label);
+  openGameInTab(dbmSelectedGame.pgn, dbmSelectedGame.myworkPath || null, dbmSelectedGame.label, null, dbmSelectedGame.gameIndex ?? null);
   switchMainView('board');
   toast(`Opened ${dbmSelectedGame.label}`);
 };
@@ -2374,8 +3096,9 @@ document.addEventListener('keydown', e => {
 });
 
 // --- MyWork Local Folder & PGN Management ---
-function setActiveMyWorkFile(path) {
+function setActiveMyWorkFile(path, gameIndex = null) {
   activeMyWorkPath = path;
+  activeMyWorkGameIndex = path ? (gameIndex !== null ? gameIndex : activeMyWorkGameIndex) : null;
   const badge = $('activeFileBadge');
   if (badge) {
     if (path) {
@@ -2537,17 +3260,95 @@ async function loadMyWorkTree() {
   }
 }
 
-function openSaveDialog(prefillFolder = '', prefillFile = '') {
-  $('saveError').textContent = '';
-  let folder = prefillFolder;
-  let file = prefillFile;
-  if (!folder && !file && activeMyWorkPath) {
-    const parts = activeMyWorkPath.split('/');
-    file = (parts.pop() || '').replace(/\.pgn$/i, '');
-    folder = parts.join('/');
+function collectFilePaths(nodes, out = []) {
+  for (const n of nodes || []) {
+    if (n.kind === 'folder') collectFilePaths(n.children, out);
+    else if (n.kind === 'pgn' || n.kind === 'file') out.push(n.path);
   }
-  $('saveFolderInput').value = folder;
-  $('saveFileInput').value = file;
+  return out;
+}
+
+let myWorkFiles = [];
+
+function populateSaveFileSelect(preferredPath = '') {
+  const sel = $('saveFileSelect');
+  const newWrap = $('saveNewFileWrap');
+  const newInp = $('saveNewFileInput');
+  if (!sel) return;
+  sel.innerHTML = '';
+  for (const p of myWorkFiles) {
+    const opt = document.createElement('option');
+    opt.value = p;
+    opt.textContent = p;
+    sel.append(opt);
+  }
+  const newOpt = document.createElement('option');
+  newOpt.value = '__new__';
+  newOpt.textContent = '+ New PGN file…';
+  sel.append(newOpt);
+
+  if (preferredPath && myWorkFiles.includes(preferredPath)) {
+    sel.value = preferredPath;
+    if (newWrap) newWrap.hidden = true;
+  } else if (preferredPath) {
+    sel.value = '__new__';
+    if (newWrap) newWrap.hidden = false;
+    if (newInp) newInp.value = preferredPath.replace(/\.pgn$/i, '');
+  } else if (myWorkFiles.length) {
+    sel.value = myWorkFiles[0];
+    if (newWrap) newWrap.hidden = true;
+  } else {
+    sel.value = '__new__';
+    if (newWrap) newWrap.hidden = false;
+    if (newInp) newInp.value = '';
+  }
+}
+
+function updateSaveModeDefaults() {
+  const selVal = $('saveFileSelect')?.value || '__new__';
+  const canReplaceGame = selVal !== '__new__' && activeMyWorkPath && selVal === activeMyWorkPath && activeMyWorkGameIndex !== null;
+  const lbl = $('saveModeReplaceGameLbl');
+  const txt = $('saveModeReplaceGameText');
+  const replaceGameRadio = document.querySelector('input[name="saveMode"][value="replace-game"]');
+  const appendRadio = document.querySelector('input[name="saveMode"][value="append"]');
+  if (lbl) lbl.hidden = !canReplaceGame;
+  if (canReplaceGame) {
+    if (txt) txt.textContent = `Replace game #${activeMyWorkGameIndex + 1} in this PGN`;
+    if (replaceGameRadio) replaceGameRadio.checked = true;
+  } else {
+    if (appendRadio) appendRadio.checked = true;
+  }
+}
+
+if ($('saveFileSelect')) {
+  $('saveFileSelect').onchange = () => {
+    const isNew = $('saveFileSelect').value === '__new__';
+    if ($('saveNewFileWrap')) $('saveNewFileWrap').hidden = !isNew;
+    if (isNew && $('saveNewFileInput')) $('saveNewFileInput').focus();
+    updateSaveModeDefaults();
+  };
+}
+
+async function openSaveDialog(prefillFolder = '', prefillFile = '') {
+  $('saveError').textContent = '';
+  // Refresh file list so newly created PGNs appear immediately
+  try {
+    const data = await bridgeFetch('/api/mywork/tree');
+    myWorkFiles = collectFilePaths(data.nodes || []);
+  } catch { /* keep cached list */ }
+
+  let targetPath = '';
+  if (prefillFile) {
+    const cleanFile = prefillFile.replace(/\.pgn$/i, '') + '.pgn';
+    targetPath = prefillFolder ? `${prefillFolder}/${cleanFile}` : cleanFile;
+  } else if (activeMyWorkPath) {
+    targetPath = activeMyWorkPath;
+  } else if (cfg.lastSaveDb && myWorkFiles.includes(cfg.lastSaveDb)) {
+    targetPath = cfg.lastSaveDb;
+  }
+  populateSaveFileSelect(targetPath);
+  updateSaveModeDefaults();
+
   const today = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
   $('saveWhite').value = activeGameHeaders.white || '';
   $('saveBlack').value = activeGameHeaders.black || '';
@@ -2560,9 +3361,12 @@ function openSaveDialog(prefillFolder = '', prefillFile = '') {
   $('saveEco').value = activeGameHeaders.eco || '';
   $('saveResult').value = activeGameHeaders.result || '*';
   $('saveAnnotator').value = activeGameHeaders.annotator || '';
-  loadMyWorkTree();
   $('saveDialog').showModal();
-  $('saveFileInput').focus();
+  if ($('saveFileSelect')?.value === '__new__' && $('saveNewFileInput')) {
+    $('saveNewFileInput').focus();
+  } else {
+    $('saveWhite').focus();
+  }
 }
 
 $('saveTodayBtn').onclick = () => {
@@ -2577,17 +3381,23 @@ $('saveBtn').onclick = () => openSaveDialog();
 $('mwSaveBtn').onclick = () => openSaveDialog();
 $('saveForm').onsubmit = async e => {
   e.preventDefault();
-  const folder = $('saveFolderInput').value.trim().replace(/^\/+|\/+$/g, '');
-  const file = $('saveFileInput').value.trim().replace(/\.pgn$/i, '');
-  if (!file) { $('saveError').textContent = 'Please enter a database / file name.'; return; }
-  const relPath = folder ? `${folder}/${file}.pgn` : `${file}.pgn`;
+  const selVal = $('saveFileSelect')?.value || '__new__';
+  let relPath = '';
+  if (selVal === '__new__') {
+    const raw = ($('saveNewFileInput')?.value || '').trim().replace(/^\/+|\/+$/g, '').replace(/\.pgn$/i, '');
+    if (!raw) { $('saveError').textContent = 'Please enter a name for the new PGN file.'; return; }
+    relPath = `${raw}.pgn`;
+  } else {
+    relPath = selVal;
+  }
+  const baseName = relPath.split('/').pop().replace(/\.pgn$/i, '');
   const mode = document.querySelector('input[name="saveMode"]:checked')?.value || 'append';
   activeGameHeaders = {
     white: $('saveWhite').value.trim(),
     black: $('saveBlack').value.trim(),
     whiteElo: $('saveWhiteElo').value.trim(),
     blackElo: $('saveBlackElo').value.trim(),
-    event: $('saveEvent').value.trim() || file,
+    event: $('saveEvent').value.trim() || baseName,
     site: $('saveSite').value.trim(),
     date: $('saveDate').value.trim(),
     round: $('saveRound').value.trim() || '?',
@@ -2597,15 +3407,34 @@ $('saveForm').onsubmit = async e => {
   };
   try {
     const pgn = buildRichPgnDocument(activeGameHeaders);
-    const endpoint = mode === 'append' ? '/api/mywork/append' : '/api/mywork/file';
+    let endpoint = '/api/mywork/append';
+    let payload = { path: relPath, pgn };
+    if (mode === 'replace-game' && activeMyWorkGameIndex !== null) {
+      endpoint = '/api/mywork/replace-game';
+      payload = { path: relPath, index: activeMyWorkGameIndex, pgn };
+    } else if (mode === 'replace') {
+      endpoint = '/api/mywork/file';
+    }
     const res = await bridgeFetch(endpoint, {
       method: 'POST',
-      body: JSON.stringify({ path: relPath, pgn }),
+      body: JSON.stringify(payload),
     });
-    setActiveMyWorkFile(res.path || relPath);
+    const savedPath = res.path || relPath;
+    const savedIdx = typeof res.index === 'number' ? res.index : (mode === 'replace' ? 0 : activeMyWorkGameIndex);
+    setActiveMyWorkFile(savedPath, savedIdx);
+    markBoardDirty(false);
+    cfg.lastSaveDb = savedPath;
+    writeJSON(STORAGE_CFG, cfg);
     $('saveDialog').close();
     loadMyWorkTree();
-    toast(`${mode === 'append' ? 'Appended to' : 'Saved'} MyWork/${res.path || relPath}`);
+    if ($('databasesView') && !$('databasesView').hidden) loadDatabasesWindow();
+    const verb = mode === 'replace-game' ? `Updated game #${(savedIdx ?? 0) + 1} in` : (mode === 'append' ? 'Appended to' : 'Overwrote');
+    toast(`${verb} MyWork/${savedPath}`);
+    if (pendingCloseBoardId) {
+      const idToClose = pendingCloseBoardId;
+      pendingCloseBoardId = null;
+      forceCloseBoardTab(idToClose);
+    }
   } catch (err) {
     $('saveError').textContent = err.message;
   }
@@ -2849,6 +3678,11 @@ function syncEngineTogglesUi() {
   $('sfRunToggle').setAttribute('aria-checked', String(sfOn));
   $('lc0RunToggle').classList.toggle('on', lc0On);
   $('lc0RunToggle').setAttribute('aria-checked', String(lc0On));
+  if ($('analyzeToggleText')) $('analyzeToggleText').textContent = analyzePaused ? 'Paused' : 'Running';
+  if ($('analyzeToggleBtn')?.querySelector('use')) {
+    $('analyzeToggleBtn').querySelector('use').setAttribute('href', analyzePaused ? '#play' : '#pause');
+  }
+  renderBoardsBar();
 }
 syncEngineTogglesUi();
 
@@ -2935,6 +3769,72 @@ function openEngineParams(engineId) {
 }
 $('sfParamsBtn').onclick = () => openEngineParams('stockfish');
 $('lc0ParamsBtn').onclick = () => openEngineParams('lc0');
+
+// Quick 1-click Stockfish CPU thread picker popover
+function updateSfCpuBtnLabel() {
+  if ($('sfCpuBtn')) $('sfCpuBtn').textContent = `${cfg.sfThreads || 8} CPUs`;
+}
+updateSfCpuBtnLabel();
+
+let cpuPopEl = null;
+function closeCpuPopover() {
+  if (cpuPopEl) { cpuPopEl.remove(); cpuPopEl = null; }
+}
+async function setStockfishThreads(n) {
+  const threads = Math.max(1, Math.min(512, Math.round(Number(n) || 1)));
+  cfg.sfThreads = threads;
+  writeJSON(STORAGE_CFG, cfg);
+  updateSfCpuBtnLabel();
+  closeCpuPopover();
+  try {
+    await bridgeFetch('/engine/options', {
+      method: 'POST',
+      body: JSON.stringify({ engine: 'stockfish', options: { Threads: String(threads) }, multipv: cfg.sfMultipv || 3 }),
+    });
+    toast(`Stockfish set to ${threads} CPU${threads === 1 ? '' : 's'}`);
+  } catch (err) {
+    toast(`Failed to set CPUs: ${err.message}`);
+  }
+}
+if ($('sfCpuBtn')) {
+  $('sfCpuBtn').onclick = e => {
+    e.stopPropagation();
+    if (cpuPopEl) { closeCpuPopover(); return; }
+    const pop = document.createElement('div');
+    pop.className = 'cpu-popover';
+    const presets = [1, 2, 4, 8, 12, 16, 32, 64, 96, 128, 192, 256];
+    const grid = document.createElement('div');
+    grid.className = 'cpu-pop-grid';
+    for (const p of presets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = String(p);
+      if (Number(cfg.sfThreads) === p) b.classList.add('active');
+      b.onclick = () => setStockfishThreads(p);
+      grid.append(b);
+    }
+    const form = document.createElement('form');
+    form.className = 'cpu-pop-custom';
+    form.innerHTML = `<input type="number" min="1" max="512" value="${cfg.sfThreads || 8}" placeholder="Threads"><button type="submit">Set</button>`;
+    form.onsubmit = ev => {
+      ev.preventDefault();
+      setStockfishThreads(form.querySelector('input').value);
+    };
+    pop.append(grid, form);
+    document.body.append(pop);
+    cpuPopEl = pop;
+    const rect = $('sfCpuBtn').getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.right - 214, window.innerWidth - 222));
+    const top = Math.min(rect.bottom + 4, window.innerHeight - pop.offsetHeight - 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  };
+}
+document.addEventListener('click', e => {
+  if (cpuPopEl && !cpuPopEl.contains(e.target) && e.target !== $('sfCpuBtn')) closeCpuPopover();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeCpuPopover(); });
+
 $('engineParamsForm').onsubmit = async e => {
   e.preventDefault();
   const isSf = activeEngParamsTarget === 'stockfish';
@@ -2942,6 +3842,7 @@ $('engineParamsForm').onsubmit = async e => {
   let multipv = 3;
   if (isSf) {
     cfg.sfThreads = Number($('pSfThreads').value) || 4;
+    updateSfCpuBtnLabel();
     cfg.sfHash = Number($('pSfHash').value) || 1024;
     cfg.sfMultipv = Math.max(1, Math.min(10, Number($('pSfMultiPv').value) || 3));
     $('sfMultipvVal').textContent = String(cfg.sfMultipv);
@@ -2974,6 +3875,7 @@ $('analyzeToggleBtn').onclick = async () => {
   analyzePaused = !analyzePaused;
   $('analyzeToggleText').textContent = analyzePaused ? 'Paused' : 'Running';
   $('analyzeToggleBtn').querySelector('use').setAttribute('href', analyzePaused ? '#play' : '#pause');
+  renderBoardsBar();
   if (analyzePaused) {
     try { await bridgeFetch('/stop', { method: 'POST' }); } catch {}
   } else {
@@ -3202,6 +4104,25 @@ for (const tab of document.querySelectorAll('.mtab')) {
 
 // Keyboard shortcuts
 document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.target.matches('input, textarea, select')) {
+    e.preventDefault();
+    if (e.shiftKey) redoStudy();
+    else undoStudy();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !e.target.matches('input, textarea, select')) {
+    e.preventDefault();
+    redoStudy();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+    if ($('databasesView').hidden && !e.target.matches('input, textarea, select') && !window.getSelection()?.toString()) {
+      e.preventDefault();
+      const pgn = buildRichPgnDocument(activeGameHeaders);
+      copyText(pgn, 'Copied PGN to clipboard');
+      return;
+    }
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault();
     quickSaveMyWork();
@@ -3214,7 +4135,12 @@ document.addEventListener('keydown', e => {
   }
   if (!$('databasesView').hidden) {
     if (e.target.matches('input, textarea, select')) return;
-    if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(miniCursor - 1); }
+    if (e.key === 'Escape' && sandboxMode) {
+    e.preventDefault();
+    exitSandboxMode();
+    return;
+  }
+  if (e.key === 'ArrowLeft') { e.preventDefault(); stepMiniGame(miniCursor - 1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); stepMiniGame(miniCursor + 1); }
     else if (e.key === 'Home') { e.preventDefault(); stepMiniGame(0); }
     else if (e.key === 'End') { e.preventDefault(); stepMiniGame(miniGameMoves.length - 1); }
@@ -3245,16 +4171,155 @@ document.addEventListener('keydown', e => {
     }
   }
   if (e.target.matches('input, textarea, select')) return;
-  if (e.key === 'ArrowLeft') { e.preventDefault(); go(cursor - 1); }
+  if (e.key === 'Escape' && sandboxMode) {
+    e.preventDefault();
+    exitSandboxMode();
+    return;
+  }
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    go(cursor - 1);
+    if (compareState.active && compareState.linked) goCompareB(compareState.cursorB - 1);
+  }
   else if (e.key === 'ArrowRight') {
     e.preventDefault();
-    if (!showVarPopup()) go(cursor + 1);
+    if (!showVarPopup()) {
+      go(cursor + 1);
+      if (compareState.active && compareState.linked) goCompareB(compareState.cursorB + 1);
+    }
   }
   else if (e.key === 'Home') { e.preventDefault(); go(0); }
   else if (e.key === 'End') { e.preventDefault(); go(study.line.length); }
+  else if (e.key === ']') {
+    e.preventDefault();
+    pushUndoState();
+    if (study.deleteAfter(cursor)) {
+      rebuildPosition();
+      markBoardDirty(true);
+      saveLocalStudy();
+      renderAll();
+      scheduleAnalyze();
+      toast('Deleted moves after current position (kept game citation)');
+    }
+  }
+  else if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    const topMove = engineLines.stockfish?.[1]?.pv?.[0] || engineLines.lc0?.[1]?.pv?.[0];
+    if (topMove) playMove(topMove);
+    else toast('Start engine to play top move with Space');
+  }
+  else if (e.key.toLowerCase() === 'x' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    toggleThreatMode();
+  }
+  else if (e.altKey && e.key === 'ArrowUp') {
+    e.preventDefault();
+    pushUndoState();
+    if (study.promoteOne(cursor)) { markBoardDirty(true); saveLocalStudy(); renderNotation(); toast('Promoted variation'); }
+  }
+  else if (e.shiftKey && e.key === 'Delete') {
+    e.preventDefault();
+    pushUndoState();
+    const kept = study.deleteLine(cursor);
+    if (kept) {
+      cursor = kept.length;
+      rebuildPosition();
+      markBoardDirty(true);
+      saveLocalStudy();
+      renderAll();
+      scheduleAnalyze();
+      toast('Deleted variation');
+    }
+  }
+  else if ((e.ctrlKey || e.metaKey) && ['1', '2', '3', '4', '5', '6'].includes(e.key)) {
+    e.preventDefault();
+    const nagMap = { '1': '!', '2': '?', '3': '!!', '4': '??', '5': '!?', '6': '?!' };
+    const node = currentNode();
+    if (node) {
+      pushUndoState();
+      const sym = nagMap[e.key];
+      node.nag = node.nag === sym ? '' : sym;
+      markBoardDirty(true);
+      saveLocalStudy();
+      renderNotation();
+    }
+  }
   else if (e.key.toLowerCase() === 'f') { flipped = !flipped; renderBoard(); }
   else if (e.key.toLowerCase() === 'c' && currentNode()) { e.preventDefault(); $('commentInput').focus(); }
 });
+
+// --- Ctrl+V Paste PGN / FEN onto Board (asks Merge vs Replace if board already has moves) ---
+let pendingPastePgn = '';
+function looksLikeFen(text) {
+  const line = (text || '').trim();
+  if (!line || line.includes('\n')) return false;
+  const parts = line.split(/\s+/);
+  return parts.length >= 2 && parts[0].split('/').length === 8;
+}
+
+if ($('pasteCancelBtn')) $('pasteCancelBtn').onclick = () => { pendingPastePgn = ''; $('pasteChoiceDialog').close(); };
+if ($('pasteReplaceBtn')) $('pasteReplaceBtn').onclick = () => {
+  const txt = pendingPastePgn;
+  pendingPastePgn = '';
+  $('pasteChoiceDialog').close();
+  if (!txt) return;
+  try {
+    importPgnText(txt, '');
+    toast('Replaced board with pasted PGN');
+  } catch (err) { toast(`Paste failed: ${err.message}`); }
+};
+if ($('pasteMergeBtn')) $('pasteMergeBtn').onclick = () => {
+  const txt = pendingPastePgn;
+  pendingPastePgn = '';
+  $('pasteChoiceDialog').close();
+  if (!txt) return;
+  try {
+    mergeGamesIntoCurrentStudy([{ pgn: txt, meta: null }]);
+  } catch (err) { toast(`Merge failed: ${err.message}`); }
+};
+
+document.addEventListener('paste', e => {
+  if (!$('databasesView').hidden) return;
+  if (e.target && e.target.matches('input, textarea, select')) return;
+  const text = (e.clipboardData?.getData('text') || '').trim();
+  if (!text) return;
+  e.preventDefault();
+
+  if (looksLikeFen(text)) {
+    try {
+      importPgnText('', text);
+      toast('Loaded FEN from clipboard');
+    } catch (err) { toast(`Invalid FEN: ${err.message}`); }
+    return;
+  }
+
+  if (study.line.length > 0) {
+    pendingPastePgn = text;
+    $('pasteChoiceDialog').showModal();
+  } else {
+    try {
+      importPgnText(text, '');
+      toast('Pasted PGN onto board');
+    } catch (err) { toast(`Could not parse clipboard PGN: ${err.message}`); }
+  }
+});
+
+// --- Dark / ChessBase Light Theme Toggle ---
+function applyUiTheme(mode) {
+  const isLight = mode === 'light';
+  document.body.dataset.theme = isLight ? 'light' : 'dark';
+  if ($('uiThemeToggle')) {
+    $('uiThemeToggle').textContent = isLight ? '🌙 Dark' : '☀ Light';
+  }
+}
+applyUiTheme(cfg.uiTheme || 'dark');
+if ($('uiThemeToggle')) {
+  $('uiThemeToggle').onclick = () => {
+    cfg.uiTheme = (cfg.uiTheme === 'light') ? 'dark' : 'light';
+    writeJSON(STORAGE_CFG, cfg);
+    applyUiTheme(cfg.uiTheme);
+  };
+}
 
 // 1-second local countdown ticker
 timerTick = setInterval(() => {
@@ -3264,8 +4329,650 @@ timerTick = setInterval(() => {
   }
 }, 1000);
 
-// --- Boot ---
+// --- Boot moved to bottom of file so all modules (including compareState) are initialized ---
+
+// ==========================================================================
+// Board Theme Cycle Button (Icon Side-Rail)
+// ==========================================================================
+const BOARD_THEMES = ['wood', 'green', 'slate', 'walnut', 'obsidian', 'marble'];
+const BOARD_THEME_LABELS = {
+  wood: 'Classic Wood', green: 'Tournament Green', slate: 'Slate Blue',
+  walnut: 'Dark Walnut', obsidian: 'Obsidian', marble: 'Marble',
+};
+if ($('themeCycleBtn')) {
+  $('themeCycleBtn').onclick = () => {
+    const cur = cfg.boardTheme || 'wood';
+    const next = BOARD_THEMES[(BOARD_THEMES.indexOf(cur) + 1) % BOARD_THEMES.length];
+    cfg.boardTheme = next;
+    writeJSON(STORAGE_CFG, cfg);
+    document.body.dataset.boardTheme = next;
+    if ($('themeSelect')) $('themeSelect').value = next;
+    toast(`Board theme: ${BOARD_THEME_LABELS[next]}`);
+  };
+}
+
+// ==========================================================================
+// Live + Compare Mode (Simultaneous Split-CPU Dual Stockfish + Auto-Rollout)
+// ==========================================================================
+function rebuildCompareBoard() {
+  const c = new Chess(compareState.baseFen);
+  for (let i = 0; i < compareState.cursorB && i < compareState.movesB.length; i++) {
+    try { c.play(compareState.movesB[i].uci); } catch { break; }
+  }
+  compareState.chessB = c;
+}
+
+function renderBoardB() {
+  if (!compareState.active) return;
+  const host = $('boardB');
+  if (!host) return;
+  const piecesA = chess.piecesMap();
+  const piecesB = compareState.chessB.piecesMap();
+  const order = [...FILES], ranks = [8, 7, 6, 5, 4, 3, 2, 1];
+  if (flipped) { order.reverse(); ranks.reverse(); }
+  $('meterB')?.classList.toggle('flipped', flipped);
+
+  const lastUci = compareState.cursorB > 0 ? compareState.movesB[compareState.cursorB - 1].uci : '';
+  const legalMap = compareState.selectedB ? compareState.chessB.legalMap() : {};
+  const targets = compareState.selectedB
+    ? Object.keys(legalMap).filter(m => m.startsWith(compareState.selectedB)).map(m => m.slice(2, 4))
+    : [];
+
+  const cells = [];
+  for (let rIdx = 0; rIdx < ranks.length; rIdx++) {
+    const rank = ranks[rIdx];
+    for (let fIdx = 0; fIdx < order.length; fIdx++) {
+      const file = order[fIdx];
+      const sq = file + rank;
+      const p = piecesB[sq];
+      const dark = (FILES.indexOf(file) + rank) % 2 === 1;
+      const isDiff = (piecesA[sq] || '') !== (p || '');
+      const isLast = lastUci && (lastUci.slice(0, 2) === sq || lastUci.slice(2, 4) === sq);
+      const isSel = compareState.selectedB === sq;
+      const isTarget = targets.includes(sq);
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = [
+        'square', dark ? 'dark' : '',
+        isDiff ? 'cmp-diff' : '',
+        isLast ? 'last' : '',
+        isSel ? 'selected' : '',
+        isTarget && !p ? 'target' : '',
+        isTarget && p ? 'capture' : '',
+      ].filter(Boolean).join(' ');
+      cell.dataset.square = sq;
+      let html = '';
+      if (fIdx === 0) html += `<span class="coord-rank">${rank}</span>`;
+      if (rIdx === 7) html += `<span class="coord-file">${file}</span>`;
+      if (p) html += glyph(p);
+      cell.innerHTML = html;
+      cells.push(cell);
+    }
+  }
+  host.replaceChildren(...cells);
+
+  // Render clickable move strip for Board B so you can jump to any move without losing the line
+  const mvBar = $('cmpMovesText');
+  if (mvBar) {
+    if (!compareState.movesB.length) {
+      mvBar.innerHTML = '<span style="color:var(--muted);font-size:11px">Drag or click pieces on Board B…</span>';
+    } else {
+      const mfrag = document.createDocumentFragment();
+      const baseBtn = document.createElement('button');
+      baseBtn.type = 'button';
+      baseBtn.className = 'cmp-mv-btn' + (compareState.cursorB === 0 ? ' active' : '');
+      baseBtn.textContent = 'Start';
+      baseBtn.onclick = () => goCompareB(0);
+      mfrag.append(baseBtn);
+      compareState.movesB.forEach((m, i) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cmp-mv-btn' + (compareState.cursorB === i + 1 ? ' active' : '');
+        b.textContent = m.san;
+        b.onclick = () => goCompareB(i + 1);
+        mfrag.append(b);
+      });
+      mvBar.replaceChildren(mfrag);
+      const actBtn = mvBar.querySelector('.cmp-mv-btn.active');
+      if (actBtn) mvBar.scrollLeft = Math.max(0, actBtn.offsetLeft - mvBar.clientWidth / 2);
+    }
+  }
+}
+
+function goCompareB(idx) {
+  const target = Math.max(0, Math.min(idx, compareState.movesB.length));
+  if (target === compareState.cursorB) return;
+  compareState.cursorB = target;
+  compareState.selectedB = null;
+  rebuildCompareBoard();
+  renderBoardB();
+  analyzeCompareBoardB();
+}
+
+// Smooth Drag-and-Drop + Click-to-Move on Board B (matches Live Board A)
+let dragB = null;
+if ($('boardB')) {
+  $('boardB').addEventListener('contextmenu', e => e.preventDefault());
+  $('boardB').addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    const cell = e.target.closest('.square');
+    if (!cell) return;
+    const sq = cell.dataset.square;
+    const pieces = compareState.chessB.piecesMap();
+    dragB = { cell, sq, x: e.clientX, y: e.clientY, id: e.pointerId, moved: false, hasPiece: Boolean(pieces[sq]) };
+    cell.setPointerCapture(e.pointerId);
+  });
+  $('boardB').addEventListener('pointermove', e => {
+    if (!dragB || dragB.id !== e.pointerId || !dragB.hasPiece) return;
+    if (!dragB.moved && Math.hypot(e.clientX - dragB.x, e.clientY - dragB.y) > 5) {
+      dragB.moved = true;
+      compareState.selectedB = dragB.sq;
+      dragB.cell.classList.add('dragging');
+      const ghost = document.createElement('div');
+      ghost.id = 'ghost';
+      ghost.style.width = `${dragB.cell.offsetWidth}px`;
+      ghost.style.height = `${dragB.cell.offsetHeight}px`;
+      ghost.innerHTML = glyph(compareState.chessB.piecesMap()[dragB.sq]);
+      document.body.append(ghost);
+      dragB.ghost = ghost;
+    }
+    if (dragB.ghost) {
+      dragB.ghost.style.left = `${e.clientX}px`;
+      dragB.ghost.style.top = `${e.clientY}px`;
+    }
+  });
+  $('boardB').addEventListener('pointerup', e => {
+    if (!dragB || dragB.id !== e.pointerId) return;
+    const d = dragB;
+    dragB = null;
+    d.cell.classList.remove('dragging');
+    d.ghost?.remove();
+    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('#boardB .square')?.dataset.square;
+    if (d.moved) {
+      if (target && target !== d.sq) {
+        const legal = compareState.chessB.legalMap();
+        const mv = Object.keys(legal).find(m => m.startsWith(d.sq + target));
+        if (mv) { playCompareMoveB(mv); return; }
+      }
+      compareState.selectedB = null;
+      renderBoardB();
+    } else {
+      onClickBoardBSquare(d.sq);
+    }
+  });
+}
+
+if ($('cmpBStartBtn')) $('cmpBStartBtn').onclick = () => goCompareB(0);
+if ($('cmpBBackBtn')) $('cmpBBackBtn').onclick = () => goCompareB(compareState.cursorB - 1);
+if ($('cmpBFwdBtn')) $('cmpBFwdBtn').onclick = () => goCompareB(compareState.cursorB + 1);
+if ($('cmpBEndBtn')) $('cmpBEndBtn').onclick = () => goCompareB(compareState.movesB.length);
+
+function onClickBoardBSquare(sq) {
+  const legal = compareState.chessB.legalMap();
+  if (compareState.selectedB) {
+    const mv = Object.keys(legal).find(m => m.startsWith(compareState.selectedB + sq));
+    if (mv) {
+      playCompareMoveB(mv);
+      return;
+    }
+  }
+  const hasFrom = Object.keys(legal).some(m => m.startsWith(sq));
+  compareState.selectedB = (compareState.selectedB !== sq && hasFrom) ? sq : null;
+  renderBoardB();
+}
+
+function syncCompareLineBToNotation() {
+  if (!compareState.active || !compareState.baseNode) return;
+  let parent = compareState.baseNode;
+  for (let i = 0; i < compareState.cursorB && i < compareState.movesB.length; i++) {
+    const m = compareState.movesB[i];
+    let child = parent.children.find(c => c.move === m.uci);
+    if (!child) {
+      child = { move: m.uci, san: m.san, children: [] };
+      parent.children.push(child);
+    }
+    parent = child;
+  }
+  markBoardDirty(true);
+  saveLocalStudy();
+  renderNotation();
+}
+
+function playCompareMoveB(uciOrSan) {
+  try {
+    const res = compareState.chessB.play(uciOrSan);
+    // If stepping along the already-recorded line, just advance cursorB instead of wiping future moves
+    if (compareState.movesB[compareState.cursorB]?.uci === res.uci) {
+      compareState.cursorB++;
+    } else {
+      compareState.movesB = compareState.movesB.slice(0, compareState.cursorB);
+      compareState.movesB.push({ uci: res.uci, san: res.san });
+      compareState.cursorB = compareState.movesB.length;
+    }
+    compareState.selectedB = null;
+    syncCompareLineBToNotation();
+    renderBoardB();
+    analyzeCompareBoardB();
+    // Tandem Compare Mode: mirror move played on Board B onto Board A if linked
+    if (compareState.active && compareState.linked && !compareState.mirroring) {
+      compareState.mirroring = true;
+      let ok = false;
+      try {
+        // Check legality quietly before calling playMove so we don't show raw chess error
+        const legal = chess.legalMap();
+        if (legal[res.uci]) ok = playMove(res.uci);
+        else {
+          const sim = new Chess(chess.fen());
+          const rA = sim.play(res.san);
+          ok = playMove(rA.uci);
+        }
+      } catch { ok = false; }
+      compareState.mirroring = false;
+      if (!ok) {
+        if ($('cmpStatusText')) $('cmpStatusText').textContent = `⚡ ${res.san} is not legal on Board A`;
+        toast(`⚡ ${res.san} is not legal on Board A`);
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function whitePovScoreFor(chessInst, sc) {
+  if (!sc) return null;
+  const sign = chessInst.turn === 'w' ? 1 : -1;
+  return { type: sc.type, value: sc.value * sign };
+}
+
+function scoreToPawns(sc) {
+  if (!sc) return null;
+  if (sc.type === 'mate') return sc.value > 0 ? 15 : -15;
+  return sc.value / 100;
+}
+
+function formatPvWithNumbersFor(chessInst, sanList) {
+  if (!sanList || !sanList.length) return [];
+  let moveNo = chessInst.fullmove || 1;
+  let turn = chessInst.turn || 'w';
+  const out = [];
+  for (let i = 0; i < sanList.length; i++) {
+    const san = sanList[i];
+    if (turn === 'w') {
+      out.push(`${moveNo}. ${san}`);
+      turn = 'b';
+    } else {
+      out.push(i === 0 ? `${moveNo}... ${san}` : san);
+      turn = 'w';
+      moveNo++;
+    }
+  }
+  return out;
+}
+
+function renderCompareEngine() {
+  if (!compareState.active) return;
+  const linesObj = engineLines.stockfish_b || {};
+  const keys = Object.keys(linesObj).map(Number).sort((a, b) => a - b);
+  const scoreEl = $('sfBScore');
+  const metaEl = $('sfBMeta');
+  const linesEl = $('sfBLines');
+  if (!keys.length) {
+    if (scoreEl) scoreEl.textContent = '—';
+    if (metaEl) metaEl.textContent = 'waiting…';
+    if (linesEl) linesEl.innerHTML = '';
+    return;
+  }
+  const top = linesObj[keys[0]];
+  const topSc = whitePovScoreFor(compareState.chessB, top.score);
+  if (scoreEl) scoreEl.textContent = formatScore(topSc);
+  if (metaEl) metaEl.textContent = `d${top.depth ?? '?'} · ${formatNps(top.nps)}`;
+
+  // Update Board B eval bar
+  const fillB = $('meterFillB');
+  const txtB = $('meterScoreB');
+  if (fillB && topSc) {
+    const pct = topSc.type === 'mate'
+      ? (topSc.value > 0 ? 100 : 0)
+      : Math.max(4, Math.min(96, 50 + 50 * Math.tanh(topSc.value / 400)));
+    fillB.style.height = `${pct}%`;
+    if (txtB) txtB.textContent = formatScore(topSc);
+  }
+
+  if (linesEl) {
+    const frag = document.createDocumentFragment();
+    for (const k of keys) {
+      const info = linesObj[k];
+      const sc = whitePovScoreFor(compareState.chessB, info.score);
+      const sanList = compareState.chessB.pvToSan(info.pv || [], 18);
+      const numbered = formatPvWithNumbersFor(compareState.chessB, sanList);
+      const scClass = sc && ((sc.type === 'cp' && sc.value > 20) || (sc.type === 'mate' && sc.value > 0))
+        ? 'plus' : (sc && ((sc.type === 'cp' && sc.value < -20) || (sc.type === 'mate' && sc.value < 0)) ? 'neg' : '');
+      const first = numbered[0] || '';
+      const rest = numbered.slice(1).join(' ');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmp-pv';
+      btn.innerHTML = `<span class="pv-num">${k}.</span><span class="pv-score ${scClass}">(${formatScore(sc)}):</span><span class="pv-first">${first}</span> ${rest}`;
+      btn.onclick = () => { if (info.pv?.[0]) playCompareMoveB(info.pv[0]); };
+      frag.append(btn);
+    }
+    linesEl.replaceChildren(frag);
+  }
+  updateCompareDelta();
+}
+
+function updateCompareDelta() {
+  if (!compareState.active) return;
+  const topA = engineLines.stockfish?.[1];
+  const topB = engineLines.stockfish_b?.[1];
+  const badge = $('cmpDeltaBadge');
+  if (!badge || !topA?.score || !topB?.score) return;
+  const pA = scoreToPawns(whitePovScore(topA.score));
+  const pB = scoreToPawns(whitePovScoreFor(compareState.chessB, topB.score));
+  if (pA === null || pB === null) return;
+  const diff = pB - pA;
+  const abs = Math.abs(diff);
+  const leader = abs < 0.05 ? 'Equal' : (diff > 0 ? `B +${abs.toFixed(2)}` : `A +${abs.toFixed(2)}`);
+  badge.textContent = `Δ ${leader}`;
+  badge.classList.toggle('diverged', abs >= 0.45);
+}
+
+async function analyzeCompareBoardB() {
+  if (!compareState.active || !connected) return;
+  engineLines.stockfish_b = {};
+  renderCompareEngine();
+  try {
+    await bridgeFetch('/compare/analyze', {
+      method: 'POST',
+      body: JSON.stringify({
+        fen: compareState.baseFen,
+        moves: compareState.movesB.slice(0, compareState.cursorB).map(m => m.uci),
+        multipv: 3,
+      }),
+    });
+  } catch (err) {
+    toast(`Compare B error: ${err.message}`);
+  }
+}
+
+async function ensureBoardAStockfishRunning() {
+  let changed = false;
+  if (cfg.sfEnabled === false) { cfg.sfEnabled = true; changed = true; }
+  if (analyzePaused) { analyzePaused = false; changed = true; }
+  if (changed) {
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineTogglesUi();
+  }
+  scheduleAnalyze();
+}
+
+function syncCompareLinkUi() {
+  const btn = $('cmpLinkBtn');
+  if (!btn) return;
+  btn.classList.toggle('active', compareState.linked);
+  btn.textContent = compareState.linked ? '🔗 Linked' : '🔗 Link Moves';
+  if ($('cmpStatusText')) {
+    $('cmpStatusText').textContent = compareState.linked
+      ? `Tandem ON (${compareState.threadsEach}t each) · Moves mirror on both boards`
+      : `Setup (${compareState.threadsEach}t each) · Make your diff on A/B, then click 🔗 Link Moves`;
+  }
+}
+
+function renderCompareEngineA() {
+  if (!compareState.active) return;
+  const linesObj = engineLines.stockfish || {};
+  const keys = Object.keys(linesObj).map(Number).sort((a, b) => a - b);
+  const scoreEl = $('sfAScore');
+  const metaEl = $('sfAMeta');
+  const linesEl = $('sfALines');
+  if (!keys.length) {
+    if (scoreEl) scoreEl.textContent = '—';
+    if (metaEl) metaEl.textContent = 'waiting…';
+    if (linesEl) linesEl.innerHTML = '';
+    return;
+  }
+  const top = linesObj[keys[0]];
+  const topSc = whitePovScore(top.score);
+  if (scoreEl) scoreEl.textContent = formatScore(topSc);
+  if (metaEl) metaEl.textContent = `d${top.depth ?? '?'} · ${formatNps(top.nps)}`;
+  if (linesEl) {
+    const frag = document.createDocumentFragment();
+    for (const k of keys) {
+      const info = linesObj[k];
+      const sc = whitePovScore(info.score);
+      const sanList = chess.pvToSan(info.pv || [], 18);
+      const numbered = formatPvWithNumbersFor(chess, sanList);
+      const scClass = sc && ((sc.type === 'cp' && sc.value > 20) || (sc.type === 'mate' && sc.value > 0))
+        ? 'plus' : (sc && ((sc.type === 'cp' && sc.value < -20) || (sc.type === 'mate' && sc.value < 0)) ? 'neg' : '');
+      const first = numbered[0] || '';
+      const rest = numbered.slice(1).join(' ');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmp-pv';
+      btn.innerHTML = `<span class="pv-num">${k}.</span><span class="pv-score ${scClass}">(${formatScore(sc)}):</span><span class="pv-first">${first}</span> ${rest}`;
+      btn.onclick = () => { if (info.pv?.[0]) playMove(info.pv[0]); };
+      frag.append(btn);
+    }
+    linesEl.replaceChildren(frag);
+  }
+}
+
+async function startCompareMode() {
+  compareState.active = true;
+  compareState.linked = false;
+  compareState.mirroring = false;
+  compareState.baseFen = chess.fen();
+  compareState.baseMovesUci = currentMovesUci();
+  compareState.baseNode = currentNode() || study.root;
+  compareState.movesB = [];
+  compareState.cursorB = 0;
+  compareState.selectedB = null;
+  rebuildCompareBoard();
+
+  $('workspace')?.classList.add('twin-compare');
+  $('compareStrip').hidden = false;
+  $('compareCol').hidden = false;
+  if ($('cmpKibA')) $('cmpKibA').hidden = false;
+  $('compareToggleBtn')?.classList.add('active');
+  requestAnimationFrame(fitBoardToPane);
+  renderBoardB();
+
+  engineLines.stockfish_b = {};
+  renderCompareEngineA();
+  renderCompareEngine();
+  try {
+    const res = await bridgeFetch('/compare/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        fen: compareState.baseFen,
+        moves: [],
+        multipv: 3,
+        total_threads: cfg.sfThreads || 8,
+      }),
+    });
+    compareState.threadsEach = res.threads_each || Math.max(1, Math.floor((cfg.sfThreads || 8) / 2));
+    await ensureBoardAStockfishRunning();
+    syncCompareLinkUi();
+    toast(`Twin-Board Compare (${compareState.threadsEach} CPUs each)`);
+  } catch (err) {
+    toast(`Compare start failed: ${err.message}`);
+  }
+}
+
+async function stopCompareMode() {
+  if (!compareState.active) return;
+  compareState.active = false;
+  compareState.linked = false;
+  $('workspace')?.classList.remove('twin-compare');
+  $('compareStrip').hidden = true;
+  $('compareCol').hidden = true;
+  if ($('cmpKibA')) $('cmpKibA').hidden = true;
+  $('compareToggleBtn')?.classList.remove('active');
+  applySplits();
+  try {
+    await bridgeFetch('/compare/stop', { method: 'POST' });
+    toast('Uncompared · restored 100% CPUs & workspace');
+  } catch {}
+}
+
+if ($('compareToggleBtn')) {
+  $('compareToggleBtn').onclick = () => {
+    if (compareState.active) stopCompareMode();
+    else startCompareMode();
+  };
+}
+if ($('cmpCloseBtn')) $('cmpCloseBtn').onclick = stopCompareMode;
+if ($('cmpLinkBtn')) {
+  $('cmpLinkBtn').onclick = () => {
+    compareState.linked = !compareState.linked;
+    if (compareState.linked && chess.turn !== compareState.chessB.turn) {
+      // Catch up if Board A is 1 move ahead of Board B (play Board A's last move onto B if legal)
+      const lastA = cursor > 0 ? study.line[cursor - 1] : null;
+      if (lastA) {
+        compareState.mirroring = true;
+        const ok = playCompareMoveB(lastA.move) || playCompareMoveB(lastA.san);
+        compareState.mirroring = false;
+        if (ok) {
+          syncCompareLinkUi();
+          toast(`🔗 Linked · caught up Board B with ${lastA.san}`);
+          return;
+        }
+      }
+    }
+    syncCompareLinkUi();
+    toast(compareState.linked ? '🔗 Tandem ON — moves mirror on both boards' : 'Tandem OFF — boards move independently');
+  };
+}
+if ($('cmpCopyABtn')) {
+  $('cmpCopyABtn').onclick = () => {
+    if (!compareState.active) return;
+    compareState.baseFen = chess.fen();
+    compareState.baseMovesUci = currentMovesUci();
+    compareState.baseNode = currentNode() || study.root;
+    compareState.movesB = [];
+    compareState.cursorB = 0;
+    compareState.selectedB = null;
+    rebuildCompareBoard();
+    renderBoardB();
+    analyzeCompareBoardB();
+    toast('Copied Board A → Board B');
+  };
+}
+if ($('cmpStepBackBtn')) {
+  $('cmpStepBackBtn').onclick = () => {
+    go(cursor - 1);
+    if (compareState.cursorB > 0) {
+      compareState.cursorB--;
+      rebuildCompareBoard();
+      renderBoardB();
+      analyzeCompareBoardB();
+    }
+  };
+}
+if ($('cmpStepFwdBtn')) {
+  $('cmpStepFwdBtn').onclick = () => {
+    go(cursor + 1);
+    if (compareState.cursorB < compareState.movesB.length) {
+      compareState.cursorB++;
+      rebuildCompareBoard();
+      renderBoardB();
+      analyzeCompareBoardB();
+    }
+  };
+}
+if ($('cmpMergeBBtn')) {
+  $('cmpMergeBBtn').onclick = () => {
+    const sans = compareState.movesB.slice(0, compareState.cursorB).map(m => m.san);
+    if (!sans.length) { toast('Play moves on Board B first'); return; }
+    const pgn = `[SetUp "1"]\n[FEN "${compareState.baseFen}"]\n\n${sans.join(' ')} *\n`;
+    const prefix = study.line.slice(0, cursor);
+    let parent = prefix.at(-1) || study.root;
+    const sim = new Chess(compareState.baseFen);
+    for (const m of compareState.movesB.slice(0, compareState.cursorB)) {
+      try {
+        const res = sim.play(m.uci);
+        let child = parent.children.find(c => c.move === res.uci);
+        if (!child) {
+          child = { move: res.uci, san: res.san, children: [] };
+          parent.children.push(child);
+        }
+        parent = child;
+      } catch { break; }
+    }
+    markBoardDirty(true);
+    saveLocalStudy();
+    renderAll();
+    toast(`Merged ${sans.length}-ply Compare B line into notation`);
+  };
+}
+
+// Keep Board B diff highlights synced whenever Board A changes
+const _origRenderBoard = renderBoard;
+renderBoard = function () {
+  _origRenderBoard();
+  if (compareState.active) renderBoardB();
+};
+
+// ==========================================================================
+// Hover PV Move -> Instant Mini-Board Preview
+// ==========================================================================
+let pvPreviewEl = null;
+let pvPreviewKey = '';
+
+function hidePvPreview() {
+  if (pvPreviewEl) pvPreviewEl.hidden = true;
+  pvPreviewKey = '';
+}
+
+function showPvPreview(baseFen, pvUci, targetIdx, label, clientX, clientY) {
+  const key = `${baseFen}|${targetIdx}|${pvUci[targetIdx]}`;
+  if (!pvPreviewEl) {
+    pvPreviewEl = document.createElement('div');
+    pvPreviewEl.className = 'pv-preview-pop';
+    pvPreviewEl.innerHTML = '<div class="pv-preview-cap"></div><div class="pv-preview-board"></div>';
+    document.body.append(pvPreviewEl);
+  }
+  pvPreviewEl.hidden = false;
+  if (key !== pvPreviewKey) {
+    pvPreviewKey = key;
+    const sim = new Chess(baseFen);
+    let lastUci = '';
+    for (let i = 0; i <= targetIdx && i < pvUci.length; i++) {
+      try { lastUci = sim.play(pvUci[i]).uci; } catch { break; }
+    }
+    const cap = pvPreviewEl.querySelector('.pv-preview-cap');
+    const brd = pvPreviewEl.querySelector('.pv-preview-board');
+    if (cap) cap.textContent = label || '';
+    if (brd) {
+      const pieces = sim.piecesMap();
+      const order = [...FILES], ranks = [8, 7, 6, 5, 4, 3, 2, 1];
+      if (flipped) { order.reverse(); ranks.reverse(); }
+      const frag = document.createDocumentFragment();
+      for (const r of ranks) {
+        for (const f of order) {
+          const sq = f + r;
+          const dark = (FILES.indexOf(f) + r) % 2 === 1;
+          const isLast = lastUci && (lastUci.slice(0, 2) === sq || lastUci.slice(2, 4) === sq);
+          const cell = document.createElement('div');
+          cell.className = 'dbm-mini-sq' + (dark ? ' dark' : '') + (isLast ? ' last' : '');
+          if (pieces[sq]) cell.innerHTML = glyph(pieces[sq]);
+          frag.append(cell);
+        }
+      }
+      brd.replaceChildren(frag);
+    }
+  }
+  const popW = 192, popH = 210;
+  const left = Math.max(8, Math.min(clientX + 14, window.innerWidth - popW - 8));
+  const top = Math.max(8, clientY - popH - 14);
+  pvPreviewEl.style.left = `${left}px`;
+  pvPreviewEl.style.top = `${top}px`;
+}
+
+// --- Boot (open on Databases scene by default, like ChessBase) ---
 restoreLocalStudy();
 renderAll();
 loadDatabase();
 connectBridge();
+switchMainView('databases');

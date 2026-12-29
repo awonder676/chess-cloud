@@ -13,7 +13,16 @@ pub struct MyWorkNode {
     pub kind: String, // "folder" | "pgn"
     pub size_bytes: u64,
     pub games: usize,
+    pub modified_ms: u64,
+    pub created_ms: u64,
     pub children: Vec<MyWorkNode>,
+}
+
+fn system_time_ms(t: std::io::Result<std::time::SystemTime>) -> u64 {
+    t.ok()
+        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +105,8 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<MyWorkNode>> {
         if name.starts_with('.') {
             continue;
         }
+        let modified_ms = system_time_ms(meta.modified());
+        let created_ms = system_time_ms(meta.created());
         if meta.is_dir() {
             let children = list_dir(root, &path)?;
             folders.push(MyWorkNode {
@@ -104,6 +115,8 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<MyWorkNode>> {
                 kind: "folder".to_string(),
                 size_bytes: 0,
                 games: 0,
+                modified_ms,
+                created_ms,
                 children,
             });
         } else if name.to_ascii_lowercase().ends_with(".pgn") {
@@ -116,6 +129,8 @@ fn list_dir(root: &Path, dir: &Path) -> Result<Vec<MyWorkNode>> {
                 kind: "pgn".to_string(),
                 size_bytes: meta.len(),
                 games,
+                modified_ms,
+                created_ms,
                 children: Vec::new(),
             });
         }
@@ -160,7 +175,8 @@ pub fn save_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<String> {
 }
 
 /// Append a game to an existing multi-game `.pgn` database in MyWork (or create it if new).
-pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<String> {
+/// Returns `(relative_path, new_game_index)`.
+pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<(String, usize)> {
     ensure_root(root)?;
     let mut target_rel = rel_path.trim().replace('\\', "/");
     if target_rel.is_empty() {
@@ -173,21 +189,59 @@ pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<String> {
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut content = if full.exists() {
+    let existing = if full.exists() {
         fs::read_to_string(&full).unwrap_or_default()
     } else {
         String::new()
     };
-    if !content.is_empty() && !content.ends_with("\n\n") {
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push('\n');
+    let mut chunks = split_pgn_games(&existing);
+    let new_idx = chunks.len();
+    chunks.push(pgn.trim().to_string());
+    let mut out = chunks.join("\n\n");
+    out.push('\n');
+    fs::write(&full, out)?;
+    Ok((rel_slash(root, &full), new_idx))
+}
+
+/// Replace a single game at `index` inside a multi-game `.pgn` file without disturbing other games.
+/// If `index` is out of bounds or the file doesn't exist yet, appends it instead.
+/// Returns `(relative_path, saved_game_index)`.
+pub fn replace_game_in_pgn(
+    root: &Path,
+    rel_path: &str,
+    index: usize,
+    pgn: &str,
+) -> Result<(String, usize)> {
+    ensure_root(root)?;
+    let mut target_rel = rel_path.trim().replace('\\', "/");
+    if target_rel.is_empty() {
+        return Err(anyhow!("file path cannot be empty"));
     }
-    content.push_str(pgn.trim());
-    content.push('\n');
-    fs::write(&full, content)?;
-    Ok(rel_slash(root, &full))
+    if !target_rel.to_ascii_lowercase().ends_with(".pgn") {
+        target_rel.push_str(".pgn");
+    }
+    let full = safe_resolve(root, &target_rel)?;
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = if full.exists() {
+        fs::read_to_string(&full).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut chunks = split_pgn_games(&existing);
+    let saved_idx = if index < chunks.len() {
+        chunks[index] = pgn.trim().to_string();
+        index
+    } else {
+        let idx = chunks.len();
+        chunks.push(pgn.trim().to_string());
+        idx
+    };
+    let mut out = chunks.join("\n\n");
+    out.push('\n');
+    fs::write(&full, out)?;
+    Ok((rel_slash(root, &full), saved_idx))
 }
 
 /// Split a multi-game PGN text into individual game chunks.

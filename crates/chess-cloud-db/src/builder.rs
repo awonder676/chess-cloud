@@ -750,3 +750,24 @@ fn warn_if_zero(count: u64) -> u64 {
     }
     count
 }
+
+/// Export a ChessBase `.cbh`/`.2cbh` database (read-only) to full annotated PGN (including variations, comments, NAGs).
+pub fn export_cbh_to_pgn(cbh_path: &Path, out_pgn: &Path) -> Result<u64> {
+    if let Some(parent) = out_pgn.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(out_pgn)
+        .with_context(|| format!("failed to create PGN output {}", out_pgn.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let stem = cbvault::stem_of(cbh_path);
+    let stats = cbvault::pgn::export_parallel(
+        &stem,
+        &mut writer,
+        2,
+        cbvault::pgn::DEFAULT_BATCH,
+        100,
+    )
+    .map_err(|e| anyhow!("cbvault export failed for {}: {e}", cbh_path.display()))?;
+    writer.flush()?;
+    Ok(stats.games)
+}

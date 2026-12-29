@@ -8,6 +8,8 @@ use std::fmt;
 #[serde(rename_all = "lowercase")]
 pub enum EngineId {
     Stockfish,
+    #[serde(rename = "stockfish_b")]
+    StockfishB,
     Lc0,
 }
 
@@ -15,6 +17,7 @@ impl fmt::Display for EngineId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EngineId::Stockfish => f.write_str("stockfish"),
+            EngineId::StockfishB => f.write_str("stockfish_b"),
             EngineId::Lc0 => f.write_str("lc0"),
         }
     }

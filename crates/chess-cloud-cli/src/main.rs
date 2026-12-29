@@ -7,8 +7,8 @@ use chess_cloud_core::{
     AnalyzeRequest, ContemptMode, ContemptProfileId, EngineId, UpdateContemptRequest,
 };
 use chess_cloud_db::{
-    build_from_cbh, import_pgn_file, retag_categories, update_twic_range, BuildOptions,
-    CategoryFilter, CategoryFlags, DbMeta, DbReader,
+    build_from_cbh, export_cbh_to_pgn, import_pgn_file, retag_categories, update_twic_range,
+    BuildOptions, CategoryFilter, CategoryFlags, DbMeta, DbReader,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -164,6 +164,14 @@ enum DbCommands {
     Retag {
         /// Index directory (default: data/db)
         #[arg(long, default_value = "data/db")]
+        out: PathBuf,
+    },
+
+    /// Export a ChessBase .cbh/.2cbh database (read-only) to full annotated .pgn
+    CbhToPgn {
+        /// Path to .cbh or .2cbh file (read-only)
+        cbh: PathBuf,
+        /// Destination .pgn file path
         out: PathBuf,
     },
 
@@ -764,6 +772,11 @@ async fn main() -> Result<()> {
                 println!("  Updated at  : {}", meta.updated_at);
                 println!("  TWIC issues : {:?}", meta.twic_issues);
                 println!("  Sources     : {:?}", meta.sources);
+            }
+
+            DbCommands::CbhToPgn { cbh, out } => {
+                let games = export_cbh_to_pgn(&cbh, &out)?;
+                println!("Exported {games} games: {} -> {}", cbh.display(), out.display());
             }
         },
     }

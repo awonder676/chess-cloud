@@ -1,0 +1,240 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::env;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop};
+use tao::window::{Icon, WindowBuilder};
+use wry::{WebContext, WebViewBuilder};
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("icon_64.rgba");
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn find_project_root() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+            for anc in dir.ancestors().skip(1).take(5) {
+                candidates.push(anc.to_path_buf());
+            }
+        }
+    }
+    for c in &candidates {
+        if c.join("web").join("index.html").is_file() {
+            return c.clone();
+        }
+    }
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn find_bridge_binary(root: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "chess-cloud-bridge.exe"
+    } else {
+        "chess-cloud-bridge"
+    };
+
+    // Prefer newest of debug or release build, or sibling binary next to chess-cloud.exe
+    let mut options: Vec<PathBuf> = vec![
+        root.join("target").join("debug").join(name),
+        root.join("target").join("release").join(name),
+        root.join(name),
+    ];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            options.push(dir.join(name));
+        }
+    }
+
+    let mut existing: Vec<(PathBuf, std::time::SystemTime)> = options
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let mtime = p
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (p, mtime)
+        })
+        .collect();
+    existing.sort_by(|a, b| b.1.cmp(&a.1));
+    existing.into_iter().next().map(|(p, _)| p)
+}
+
+fn port_is_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().unwrap(),
+        Duration::from_millis(80),
+    )
+    .is_ok()
+}
+
+fn detect_local_stockfish(root: &Path) -> Option<String> {
+    if let Ok(v) = env::var("STOCKFISH_BIN") {
+        if !v.is_empty() && Path::new(&v).is_file() {
+            return Some(v);
+        }
+    }
+    // 1. Prefer bundled engine next to chess-cloud.exe or in <root>/engines/
+    let bundled = [
+        root.join("engines").join("stockfish.exe"),
+        root.join("engines").join("stockfish"),
+        root.join("stockfish.exe"),
+        root.join("stockfish"),
+    ];
+    for p in bundled {
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    // 2. Fallback to common system / user Downloads locations
+    let home = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .unwrap_or_default();
+    let candidates = [
+        format!("{home}\\Downloads\\stockfish-windows-x86-64-avx2\\stockfish\\stockfish-windows-x86-64-avx2.exe"),
+        "/opt/homebrew/bin/stockfish".to_string(),
+        "/usr/local/bin/stockfish".to_string(),
+        "/usr/games/stockfish".to_string(),
+    ];
+    for c in candidates {
+        if Path::new(&c).is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn detect_local_lc0() -> Option<(String, String)> {
+    let home = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .unwrap_or_default();
+    let bin = env::var("LC0_BIN").ok().filter(|s| Path::new(s).is_file()).or_else(|| {
+        let p = format!("{home}\\Downloads\\lc0-v0.32.0-windows-onnx-dml\\lc0.exe");
+        Path::new(&p).is_file().then_some(p)
+    })?;
+    let weights = env::var("LC0_WEIGHTS")
+        .ok()
+        .filter(|s| Path::new(s).is_file())
+        .or_else(|| {
+            let p = format!("{home}\\Downloads\\lc0-v0.32.0-windows-onnx-dml\\791556.pb.gz");
+            Path::new(&p).is_file().then_some(p)
+        })
+        .unwrap_or_default();
+    Some((bin, weights))
+}
+
+fn spawn_bridge_if_needed(root: &Path) -> Option<Child> {
+    if port_is_open(8787) {
+        return None;
+    }
+    let bridge = find_bridge_binary(root)?;
+    let mut cmd = Command::new(&bridge);
+    cmd.current_dir(root)
+        .env("BRIDGE_BIND", "127.0.0.1:8787")
+        .env("WEB_DIR", root.join("web"))
+        .env("MYWORK_DIR", root.join("data").join("MyWork"))
+        .env("AUTO_SHUTDOWN_MINUTES", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if root.join("data").join("db").join("meta.json").is_file() {
+        cmd.env("CHESS_CLOUD_DB_DIR", root.join("data").join("db"));
+    }
+    if let Some(sf) = detect_local_stockfish(root) {
+        cmd.env("STOCKFISH_BIN", sf);
+        if env::var("STOCKFISH_THREADS").is_err() {
+            cmd.env("STOCKFISH_THREADS", "8");
+        }
+        if env::var("STOCKFISH_HASH_MB").is_err() {
+            cmd.env("STOCKFISH_HASH_MB", "1024");
+        }
+    } else {
+        cmd.env("STOCKFISH_BIN", "");
+    }
+    if let Some((lc0_bin, lc0_weights)) = detect_local_lc0() {
+        cmd.env("LC0_BIN", lc0_bin);
+        cmd.env("LC0_WEIGHTS", lc0_weights);
+        cmd.env("LC0_BACKEND", "onnx-dml");
+    } else {
+        cmd.env("LC0_BIN", "");
+        cmd.env("LC0_WEIGHTS", "");
+    }
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn().ok()?;
+
+    // Wait up to 8 seconds for the bridge HTTP server to listen on 127.0.0.1:8787
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        if port_is_open(8787) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(child)
+}
+
+fn webview_data_dir() -> PathBuf {
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("chess-cloud").join("webview");
+    }
+    if let Ok(home) = env::var("HOME") {
+        return PathBuf::from(home).join(".chess-cloud").join("webview");
+    }
+    env::temp_dir().join("chess-cloud-webview")
+}
+
+fn main() -> wry::Result<()> {
+    let root = find_project_root();
+    let mut bridge_child = spawn_bridge_if_needed(&root);
+
+    let event_loop = EventLoop::new();
+    let app_icon = Icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64).ok();
+    let window = WindowBuilder::new()
+        .with_title("chess-cloud")
+        .with_window_icon(app_icon)
+        .with_inner_size(LogicalSize::new(1440.0, 900.0))
+        .with_maximized(true)
+        .build(&event_loop)
+        .expect("failed to create chess-cloud window");
+
+    let data_dir = webview_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let mut web_context = WebContext::new(Some(data_dir));
+
+    let _webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_url("http://127.0.0.1:8787")
+        .with_devtools(true)
+        .build(&window)?;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            if let Some(mut child) = bridge_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            *control_flow = ControlFlow::Exit;
+        }
+    });
+}

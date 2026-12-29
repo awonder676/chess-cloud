@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<link rel="icon" href="/icon.svg">
+<link rel="icon" type="image/png" href="/logo.png">
 <title>chess-cloud · Dual Engine Analysis</title>
 <link rel="stylesheet" href="/styles.css">
 <script src="/chess.js" defer></script>
@@ -33,7 +33,7 @@
 <header>
   <div class="wrap top">
     <div class="brand">
-      <h1><span class="logo-dot"></span>chess<span>-cloud</span></h1>
+      <h1><img src="/logo.png" alt="" class="brand-logo">chess<span>-cloud</span></h1>
       <div class="view-switch" role="tablist" aria-label="Main views">
         <button type="button" class="vtab active" id="viewBoardBtn" data-view="board">Board</button>
         <button type="button" class="vtab" id="viewDbBtn" data-view="databases">Databases</button>
@@ -46,6 +46,7 @@
     </div>
 
     <nav>
+      <button id="uiThemeToggle" type="button" class="outline-btn" title="Switch between Dark and ChessBase Light theme">☀ Light</button>
       <button id="connBtn" class="conn-pill" title="Cloud / Vast.ai SSH connection &amp; timer">
         <span id="connLed" class="led"></span>
         <span id="connLabel">Cloud / SSH</span>
@@ -84,12 +85,55 @@
 <main class="workspace" id="workspace">
   <!-- LEFT COLUMN: Board (top) + Database / MyWork (bottom) -->
   <div class="ws-col" id="colLeft">
-    <!-- QUADRANT 1 (Top-Left): Board + Eval Bar -->
+    <!-- QUADRANT 1 (Top-Left): Board + Eval Bar + Vertical Icon Side-Rail + Twin Compare Board -->
     <section class="quad q-board panel" id="paneBoard" aria-label="Chess board">
-      <div class="above">
-        <div id="turn" aria-live="polite">White to move</div>
-        <div class="tools">
-          <select id="themeSelect" class="theme-select" title="Board theme" aria-label="Board theme">
+      <div class="compare-strip" id="compareStrip" hidden>
+        <span class="cmp-badge" id="cmpDeltaBadge">Δ 0.00</span>
+        <span class="cmp-status" id="cmpStatusText">Setup · Make diff on A/B, then click 🔗 Link Moves</span>
+        <div class="tools" style="margin-left:auto">
+          <button type="button" id="cmpLinkBtn" class="freeze-btn" title="Tandem mode: moves played on Board A automatically mirror onto Board B (and vice versa)">🔗 Link Moves</button>
+          <button type="button" id="cmpCopyABtn" class="eng-cfg-btn" title="Reset Board B to match Board A’s current position">📋 Copy A→B</button>
+          <button type="button" id="cmpStepBackBtn" class="eng-cfg-btn" title="Step both boards back 1 move">←</button>
+          <button type="button" id="cmpStepFwdBtn" class="eng-cfg-btn" title="Step both boards forward 1 move">→</button>
+          <button type="button" id="cmpCloseBtn" class="eng-cfg-btn" title="Uncompare &amp; restore 100% CPUs + full workspace">✕ Uncompare</button>
+        </div>
+      </div>
+
+      <div class="stage" id="boardStage">
+        <!-- Board A Column (Live Board + Twin Engine A box when Comparing) -->
+        <div class="board-a-col">
+          <div class="cmp-stage-row">
+            <div id="meter" aria-hidden="true">
+              <div id="meterFill"></div>
+              <span id="meterScore">0.0</span>
+            </div>
+            <div class="squares">
+              <div id="board" aria-label="Chess position"></div>
+              <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+              <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
+            </div>
+          </div>
+          <div class="cmp-kib" id="cmpKibA" hidden>
+            <div class="cmp-kib-head">
+              <strong>Board A (Live)</strong>
+              <span id="sfAScore" class="kib-score" style="margin-left:auto">—</span>
+              <span id="sfAMeta" class="kib-meta">d—</span>
+            </div>
+            <div id="sfALines" class="cmp-lines"></div>
+          </div>
+        </div>
+
+        <div class="board-rail" aria-label="Board tools">
+          <span id="turn" class="rail-turn" title="White to move" aria-live="polite"></span>
+          <button id="compareToggleBtn" type="button" class="rail-btn" title="Compare Mode: Twin-Board split-CPU dual Stockfish">⇄</button>
+          <button id="sandboxToggleBtn" type="button" class="rail-btn" title="Sandbox / What-If Mode: drag pieces freely to test eval without editing notation">✎</button>
+          <button id="sbTurnBtn" type="button" class="rail-btn sb-rail-ctrl" hidden title="Sandbox: flip side to move (White/Black)">⚪</button>
+          <button id="sbResetBtn" type="button" class="rail-btn sb-rail-ctrl" hidden title="Sandbox: reset pieces to original position">↺</button>
+          <button id="sbExitBtn" type="button" class="rail-btn sb-rail-ctrl sb-exit" hidden title="Exit Sandbox &amp; restore original board (Esc)">↩</button>
+          <button id="flipBtn" type="button" class="rail-btn" title="Flip board (F)"><svg><use href="#flip"/></svg></button>
+          <button id="copyFenBtn" type="button" class="rail-btn" title="Copy current FEN"><svg><use href="#copy"/></svg></button>
+          <button id="themeCycleBtn" type="button" class="rail-btn" title="Cycle board theme">🎨</button>
+          <select id="themeSelect" hidden aria-hidden="true">
             <option value="wood">Classic Wood</option>
             <option value="green">Tournament Green</option>
             <option value="slate">Slate Blue</option>
@@ -97,19 +141,34 @@
             <option value="obsidian">Obsidian</option>
             <option value="marble">Marble</option>
           </select>
-          <button id="copyFenBtn" title="Copy current FEN"><svg><use href="#copy"/></svg>FEN</button>
-          <button id="flipBtn" title="Flip board (F)"><svg><use href="#flip"/></svg>Flip</button>
         </div>
-      </div>
-      <div class="stage" id="boardStage">
-        <div id="meter" aria-hidden="true">
-          <div id="meterFill"></div>
-          <span id="meterScore">0.0</span>
-        </div>
-        <div class="squares">
-          <div id="board" aria-label="Chess position"></div>
-          <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
-          <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
+
+        <!-- Compare Board B Column (shown side-by-side when Compare is active) -->
+        <div class="compare-col" id="compareCol" hidden>
+          <div class="cmp-stage-row">
+            <div id="meterB" class="cmp-meter" aria-hidden="true">
+              <div id="meterFillB"></div>
+              <span id="meterScoreB">0.0</span>
+            </div>
+            <div class="squares cmp-squares">
+              <div id="boardB" class="cmp-board" aria-label="Compare board B"></div>
+            </div>
+          </div>
+          <div class="cmp-kib">
+            <div class="cmp-kib-head">
+              <strong>Board B</strong>
+              <div class="cmp-nav">
+                <button type="button" id="cmpBStartBtn" title="Board B: start">⏮</button>
+                <button type="button" id="cmpBBackBtn" title="Board B: back 1 move">‹</button>
+                <button type="button" id="cmpBFwdBtn" title="Board B: forward 1 move">›</button>
+                <button type="button" id="cmpBEndBtn" title="Board B: end">⏭</button>
+              </div>
+              <span id="sfBScore" class="kib-score" style="margin-left:auto">—</span>
+              <span id="sfBMeta" class="kib-meta">d—</span>
+            </div>
+            <div id="cmpMovesText" class="cmp-moves-bar"></div>
+            <div id="sfBLines" class="cmp-lines"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -124,6 +183,7 @@
           <button type="button" class="seg-tab" id="tabMyWork" data-dbtab="mywork">MyWork</button>
         </div>
         <div class="tools">
+          <button type="button" id="dbMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current notation">⊕ Merge</button>
           <button type="button" id="dbFreezeBtn" class="freeze-btn" title="Freeze DB list at current board position so you can step through games without changing the list">📌 Freeze</button>
           <button type="button" id="dbRestoreBtn" class="restore-btn" hidden title="Restore your original board before previewing DB games">↩ Restore</button>
           <button type="button" id="dbKeepTabBtn" class="keep-btn" hidden title="Keep this previewed game as its own permanent board tab">+ Tab</button>
@@ -262,7 +322,8 @@
               <span id="sfMultipvVal">3</span>
               <button id="sfLinesPlus" type="button">+</button>
             </div>
-            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish CPUs, Hash &amp; Parameters"><svg><use href="#gear"/></svg>CPUs</button>
+            <button type="button" id="sfCpuBtn" class="eng-cfg-btn cpu-pill-btn" title="Click to quickly change Stockfish CPU threads">8 CPUs</button>
+            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish Hash &amp; Advanced Parameters"><svg><use href="#gear"/></svg></button>
           </div>
           <div class="kib-stats">
             <span id="sfScore" class="kib-stat kib-score">0.00</span>
@@ -326,6 +387,7 @@
       <div class="dbm-bar">
         <strong id="dbmSectionTitle">My Databases</strong>
         <div class="tools">
+          <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
           <button type="button" id="dbmRefreshBtn">↻ Refresh</button>
           <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Open Board →</button>
         </div>
@@ -334,8 +396,11 @@
         <table class="games-table dbm-table">
           <thead>
             <tr>
-              <th>Title</th>
-              <th style="text-align:right">Games / Size</th>
+              <th class="sortable-th" data-dbm-sort="name">Title <span class="sort-ind"></span></th>
+              <th class="sortable-th" data-dbm-sort="games" style="text-align:right">Games <span class="sort-ind"></span></th>
+              <th class="sortable-th" data-dbm-sort="size" style="text-align:right">Size <span class="sort-ind"></span></th>
+              <th class="sortable-th" data-dbm-sort="modified" style="text-align:right">Last Edited <span class="sort-ind"></span></th>
+              <th class="sortable-th" data-dbm-sort="created" style="text-align:right">Created <span class="sort-ind"></span></th>
               <th>Format</th>
               <th>Path</th>
             </tr>
@@ -349,8 +414,12 @@
     <div class="dbm-bottom">
       <div class="dbm-preview-left">
         <div class="dbm-bar">
-          <strong id="dbmPreviewTitle">Database Preview: Baza (17.3M)</strong>
+          <div class="title-group">
+            <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to My Databases list">← All Databases</button>
+            <strong id="dbmPreviewTitle">Database Preview: Baza (17.3M)</strong>
+          </div>
           <div class="tools">
+            <button type="button" id="dbmMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current Board notation">⊕ Merge into Board</button>
             <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
             <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…">
             <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
@@ -362,6 +431,7 @@
           <table class="games-table">
             <thead>
               <tr>
+                <th style="width:22px"></th>
                 <th style="text-align:right">#</th>
                 <th>White</th>
                 <th style="text-align:right">Elo W</th>
@@ -393,20 +463,17 @@
 <dialog id="saveDialog" class="dialog-wide">
   <form id="saveForm">
     <h2>Save Game to MyWork</h2>
-    <div class="grid-2">
-      <label>Folder <span>e.g. 1. c4 or leave blank for root</span>
-        <input id="saveFolderInput" list="myworkFolderList" placeholder="e.g. 1. c4" autocomplete="off">
-        <datalist id="myworkFolderList"></datalist>
-      </label>
-      <label>Database / PGN File <span>Pick existing or type new name</span>
-        <input id="saveFileInput" list="myworkFileList" required placeholder="e.g. TotalRepertoire" autocomplete="off">
-        <datalist id="myworkFileList"></datalist>
-      </label>
-    </div>
+    <label>Database / PGN File
+      <select id="saveFileSelect"></select>
+    </label>
+    <label id="saveNewFileWrap" hidden>New PGN File Name
+      <input id="saveNewFileInput" type="text" placeholder="e.g. TotalRepertoire" autocomplete="off">
+    </label>
 
     <div class="save-mode-row">
-      <label class="radio-lbl"><input type="radio" name="saveMode" value="append" checked> Append as new game in this PGN database</label>
-      <label class="radio-lbl"><input type="radio" name="saveMode" value="replace"> Overwrite / save as single-game file</label>
+      <label class="radio-lbl" id="saveModeReplaceGameLbl"><input type="radio" name="saveMode" value="replace-game" checked> <span id="saveModeReplaceGameText">Replace this game in PGN</span></label>
+      <label class="radio-lbl"><input type="radio" name="saveMode" value="append"> Append as new game</label>
+      <label class="radio-lbl"><input type="radio" name="saveMode" value="replace"> Overwrite entire file</label>
     </div>
 
     <div class="grid-2">
@@ -433,7 +500,7 @@
     <div class="grid-3">
       <label>Date (YYYY.MM.DD)<input id="saveDate" type="text" placeholder="2026.12.28"></label>
       <label>Round<input id="saveRound" type="text" placeholder="?"></label>
-      <label>Annotator<input id="saveAnnotator" type="text" placeholder="awonder2"></label>
+      <label>Annotator<input id="saveAnnotator" type="text" placeholder="Your name"></label>
     </div>
 
     <p id="saveError" class="err-text" role="alert"></p>
@@ -676,6 +743,26 @@
 </div>
 
 <div id="genericCtxMenu" class="ctx-menu" hidden role="menu"></div>
+
+<dialog id="pasteChoiceDialog" class="dialog-compact">
+  <h2>Paste PGN onto Board</h2>
+  <p class="note" id="pasteChoiceInfo" style="margin-top:0">This board already has moves. Do you want to merge the pasted PGN into your current notation, or replace it?</p>
+  <footer>
+    <button type="button" id="pasteCancelBtn">Cancel</button>
+    <button type="button" id="pasteReplaceBtn" class="outline-btn">↺ Replace</button>
+    <button type="button" id="pasteMergeBtn" class="primary">⊕ Merge</button>
+  </footer>
+</dialog>
+
+<dialog id="closeBoardDialog" class="dialog-compact">
+  <h2>Save before closing?</h2>
+  <p class="note" id="closeBoardMsg" style="margin-top:0">Do you want to save this board before closing it?</p>
+  <footer>
+    <button type="button" id="closeBoardCancelBtn">Cancel</button>
+    <button type="button" id="closeBoardDiscardBtn" class="outline-btn">Don’t Save</button>
+    <button type="button" id="closeBoardSaveBtn" class="primary">💾 Save &amp; Close</button>
+  </footer>
+</dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
 </body>

@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
         UciEngine::spawn(
             EngineLaunchConfig {
                 id: EngineId::Stockfish,
-                binary: sf_bin,
+                binary: sf_bin.clone(),
                 args: vec![],
                 init_options: vec![
                     ("Threads".to_string(), sf_threads.to_string()),
@@ -223,6 +223,10 @@ async fn main() -> Result<()> {
     let state = AppState {
         started_at: Utc::now(),
         stockfish: stockfish.clone(),
+        stockfish_b: Arc::new(Mutex::new(None)),
+        sf_bin,
+        sf_total_threads: Arc::new(Mutex::new(sf_threads)),
+        sf_hash_mb,
         lc0: lc0.clone(),
         db,
         mywork_dir,

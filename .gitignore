@@ -1,4 +1,6 @@
 /target
+crates/chess-cloud-desktop/target
+*.exe
 **/*.rs.bk
 *.pdb
 .env

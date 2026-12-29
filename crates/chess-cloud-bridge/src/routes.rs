@@ -1,9 +1,9 @@
-use crate::engine::UciEngine;
+use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::mywork;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -26,6 +26,10 @@ use tracing::{info, warn};
 pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub stockfish: Arc<UciEngine>,
+    pub stockfish_b: Arc<Mutex<Option<Arc<UciEngine>>>>,
+    pub sf_bin: String,
+    pub sf_total_threads: Arc<Mutex<u64>>,
+    pub sf_hash_mb: u64,
     pub lc0: Arc<UciEngine>,
     pub db: Option<Arc<DbReader>>,
     pub mywork_dir: PathBuf,
@@ -90,8 +94,21 @@ impl AppState {
 }
 
 pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let mut allowed: Vec<HeaderValue> = vec![
+        HeaderValue::from_static("http://127.0.0.1:8787"),
+        HeaderValue::from_static("http://localhost:8787"),
+        HeaderValue::from_static("http://127.0.0.1:8788"),
+        HeaderValue::from_static("http://localhost:8788"),
+    ];
+    if let Ok(extra) = std::env::var("ALLOWED_ORIGIN") {
+        for part in extra.split(',') {
+            if let Ok(hv) = HeaderValue::from_str(part.trim()) {
+                allowed.push(hv);
+            }
+        }
+    }
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(allowed)
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -101,6 +118,9 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/profiles", get(get_profiles))
         .route("/analyze", post(post_analyze))
         .route("/stop", post(post_stop))
+        .route("/compare/start", post(post_compare_start))
+        .route("/compare/analyze", post(post_compare_analyze))
+        .route("/compare/stop", post(post_compare_stop))
         .route("/engine/options", post(post_engine_options))
         .route("/lc0/contempt", post(post_lc0_contempt))
         .route("/session/extend", post(post_session_extend))
@@ -114,6 +134,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/folder", post(post_mywork_folder))
         .route("/api/mywork/file", get(get_mywork_file).post(post_mywork_file))
         .route("/api/mywork/append", post(post_mywork_append))
+        .route("/api/mywork/replace-game", post(post_mywork_replace_game))
         .route("/api/mywork/games", get(get_mywork_games))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
@@ -245,10 +266,23 @@ async fn post_engine_options(
 
     let eng = match req.engine {
         EngineId::Stockfish => state.stockfish.clone(),
+        EngineId::StockfishB => match state.stockfish_b.lock().await.clone() {
+            Some(e) => e,
+            None => return Err((StatusCode::BAD_REQUEST, "compare engine not active".to_string())),
+        },
         EngineId::Lc0 => state.lc0.clone(),
     };
     let was_running = eng.is_running().await;
     let opts: Vec<(String, String)> = req.options.into_iter().collect();
+    if req.engine == EngineId::Stockfish {
+        for (k, v) in &opts {
+            if k.eq_ignore_ascii_case("threads") {
+                if let Ok(t) = v.parse::<u64>() {
+                    *state.sf_total_threads.lock().await = t.max(1);
+                }
+            }
+        }
+    }
     eng.set_options(&opts, req.multipv)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -258,14 +292,16 @@ async fn post_engine_options(
         match req.engine {
             EngineId::Stockfish => pos.stockfish_multipv = mpv.clamp(1, 10),
             EngineId::Lc0 => pos.lc0_multipv = mpv.clamp(1, 10),
+            EngineId::StockfishB => {}
         }
     }
 
-    if was_running {
+    if was_running && req.engine != EngineId::StockfishB {
         let pos = state.current_position.lock().await.clone();
         let mpv = match req.engine {
             EngineId::Stockfish => if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv },
             EngineId::Lc0 => if pos.lc0_multipv == 0 { 3 } else { pos.lc0_multipv },
+            EngineId::StockfishB => 3,
         };
         let _ = eng
             .start_analysis(pos.fen.as_deref(), &pos.moves, mpv, pos.depth, pos.movetime_ms)
@@ -273,6 +309,138 @@ async fn post_engine_options(
     }
 
     Ok(Json(state.status().await))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareAnalyzeRequest {
+    fen: Option<String>,
+    #[serde(default)]
+    moves: Vec<String>,
+    multipv: Option<u32>,
+    depth: Option<u32>,
+    total_threads: Option<u64>,
+}
+
+async fn ensure_stockfish_b(state: &AppState, half_threads: u64, multipv: u32) -> Arc<UciEngine> {
+    let mut guard = state.stockfish_b.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        return existing.clone();
+    }
+    let half_hash = (state.sf_hash_mb / 2).max(128);
+    let eng = Arc::new(
+        UciEngine::spawn(
+            EngineLaunchConfig {
+                id: EngineId::StockfishB,
+                binary: state.sf_bin.clone(),
+                args: vec![],
+                init_options: vec![
+                    ("Threads".to_string(), half_threads.to_string()),
+                    ("Hash".to_string(), half_hash.to_string()),
+                    ("MultiPV".to_string(), multipv.clamp(1, 10).to_string()),
+                    ("UCI_ShowWDL".to_string(), "true".to_string()),
+                ],
+            },
+            state.events.clone(),
+        )
+        .await,
+    );
+    *guard = Some(eng.clone());
+    eng
+}
+
+async fn post_compare_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CompareAnalyzeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let mut total = *state.sf_total_threads.lock().await;
+    if let Some(t) = req.total_threads {
+        if t >= 1 {
+            total = t;
+            *state.sf_total_threads.lock().await = t;
+        }
+    }
+    let half = (total / 2).max(1);
+    let mpv = req.multipv.unwrap_or(3).clamp(1, 10);
+
+    // Split primary Stockfish to half threads so both engines share CPUs 50/50
+    let sf_was_running = state.stockfish.is_running().await;
+    let _ = state
+        .stockfish
+        .set_options(&[("Threads".to_string(), half.to_string())], None)
+        .await;
+    if sf_was_running {
+        let pos = state.current_position.lock().await.clone();
+        let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
+        let _ = state
+            .stockfish
+            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+            .await;
+    }
+
+    let eng_b = ensure_stockfish_b(&state, half, mpv).await;
+    let _ = eng_b
+        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None)
+        .await;
+
+    info!(total, half, "Compare mode started with split-CPU dual Stockfish");
+    Ok(Json(serde_json::json!({ "ok": true, "threads_each": half })))
+}
+
+async fn post_compare_analyze(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CompareAnalyzeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let total = *state.sf_total_threads.lock().await;
+    let half = (total / 2).max(1);
+    let mpv = req.multipv.unwrap_or(3).clamp(1, 10);
+    let eng_b = ensure_stockfish_b(&state, half, mpv).await;
+    let _ = eng_b
+        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None)
+        .await;
+
+    Ok(Json(serde_json::json!({ "ok": true, "threads_each": half })))
+}
+
+async fn post_compare_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    if let Some(eng_b) = state.stockfish_b.lock().await.take() {
+        let _ = eng_b.stop().await;
+        // Dropping `eng_b` kills the child process via kill_on_drop(true)
+    }
+
+    let total = *state.sf_total_threads.lock().await;
+    let sf_was_running = state.stockfish.is_running().await;
+    let _ = state
+        .stockfish
+        .set_options(&[("Threads".to_string(), total.to_string())], None)
+        .await;
+    if sf_was_running {
+        let pos = state.current_position.lock().await.clone();
+        let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
+        let _ = state
+            .stockfish
+            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+            .await;
+    }
+
+    info!(total, "Compare mode stopped; restored full CPUs to primary Stockfish");
+    Ok(Json(serde_json::json!({ "ok": true, "threads_restored": total })))
 }
 
 async fn post_lc0_contempt(
@@ -540,6 +708,13 @@ struct MyWorkSaveReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct MyWorkReplaceGameReq {
+    path: String,
+    index: usize,
+    pgn: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct MyWorkSearchQuery {
     fen: String,
 }
@@ -620,11 +795,30 @@ async fn post_mywork_append(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let root = state.mywork_dir.clone();
-    let saved = tokio::task::spawn_blocking(move || mywork::append_pgn(&root, &req.path, &req.pgn))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "path": saved })))
+    let (saved, index) =
+        tokio::task::spawn_blocking(move || mywork::append_pgn(&root, &req.path, &req.pgn))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": saved, "index": index })))
+}
+
+async fn post_mywork_replace_game(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkReplaceGameReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let root = state.mywork_dir.clone();
+    let (saved, index) = tokio::task::spawn_blocking(move || {
+        mywork::replace_game_in_pgn(&root, &req.path, req.index, &req.pgn)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "path": saved, "index": index })))
 }
 
 async fn get_mywork_games(

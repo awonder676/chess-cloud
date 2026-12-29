@@ -6,6 +6,7 @@ members = [
     "crates/chess-cloud-bridge",
     "crates/chess-cloud-cli",
 ]
+exclude = ["crates/chess-cloud-desktop"]
 
 [workspace.package]
 version = "0.1.0"
