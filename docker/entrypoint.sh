@@ -16,6 +16,16 @@ if [[ -z "${STOCKFISH_BIN:-}" ]]; then
     fi
 fi
 
+# Auto-detect NVIDIA GPU for Lc0: use native cuda-auto (RTX A2000/3090/4090/5090),
+# or cleanly fall back to CPU blas on GPU-less hosts.
+if [[ -z "${LC0_BACKEND:-}" || "${LC0_BACKEND}" == "cuda-auto" ]]; then
+    if [[ -e /dev/nvidia0 ]] || command -v nvidia-smi >/dev/null 2>&1; then
+        export LC0_BACKEND="cuda-auto"
+    else
+        export LC0_BACKEND="blas"
+    fi
+fi
+
 # Auto-size Stockfish Hash to ~25% of system RAM (capped at 16384 MB, min 512 MB) if not set
 if [[ -z "${STOCKFISH_HASH_MB:-}" ]]; then
     total_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 8388608)
@@ -26,7 +36,7 @@ if [[ -z "${STOCKFISH_HASH_MB:-}" ]]; then
 fi
 
 echo "[chess-cloud] Stockfish: ${STOCKFISH_BIN} (Hash=${STOCKFISH_HASH_MB}MB)"
-echo "[chess-cloud] Lc0:       ${LC0_BIN:-disabled} (Backend=${LC0_BACKEND:-blas}, Weights=${LC0_WEIGHTS:-none})"
+echo "[chess-cloud] Lc0:       ${LC0_BIN:-disabled} (Backend=${LC0_BACKEND:-cuda-auto}, Weights=${LC0_WEIGHTS:-none})"
 echo "[chess-cloud] Timer:     auto-shutdown=${AUTO_SHUTDOWN_MINUTES:-60}m, warning=${WARNING_LEAD_MINUTES:-5}m"
 
 exec /usr/local/bin/chess-cloud-bridge

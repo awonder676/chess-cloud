@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
     let lc0_bin = env_string("LC0_BIN", "/usr/local/bin/lc0");
     let lc0_weights = env_string("LC0_WEIGHTS", "/opt/chess-cloud/weights/t1-256x10-contempt.pb.gz");
     let lc0_weights_dir = PathBuf::from(env_string("LC0_WEIGHTS_DIR", "/opt/chess-cloud/weights"));
-    let lc0_backend = env_string("LC0_BACKEND", "blas");
+    let lc0_backend = env_string("LC0_BACKEND", "cuda-auto");
     let lc0_is_cpu = matches!(
         lc0_backend.to_ascii_lowercase().as_str(),
         "blas" | "eigen" | "onednn" | "cpu" | "dnnl" | "random"

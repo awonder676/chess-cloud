@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build Stockfish (AVX2 + AVX512 + VNNI512) with 1 SHARED NNUE (~65 MB)
 # ==============================================================================
-FROM debian:bookworm-slim AS stockfish-builder
+FROM ubuntu:24.04 AS stockfish-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG STOCKFISH_REF=master
@@ -35,10 +35,11 @@ RUN make net \
     && strip stockfish && cp stockfish /out/bin/stockfish-vnni512
 
 # ==============================================================================
-# Stage 2: Build Ultra-Lean CPU Lc0 (OpenBLAS + Eigen, ~3 MB, ZERO CUDA bloat)
+# Stage 2: Build Lc0 with native CUDA-FP16 (NO cuDNN bloat!) + OpenBLAS fallback
+#          Supports RTX A2000/3090/4090/5090 + Turing/Ampere/Ada/Blackwell + CPU
 #          + Compact Nets (T1-256x10 Distilled Contempt + Maia-1900)
 # ==============================================================================
-FROM debian:bookworm-slim AS lc0-builder
+FROM nvidia/cuda:12.4.1-devel-ubuntu24.04 AS lc0-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LC0_REF=master
@@ -64,7 +65,12 @@ RUN git clone --depth 1 --recurse-submodules --branch "${LC0_REF}" \
 
 WORKDIR /src/lc0
 
-RUN meson setup build --buildtype=release -Dgtest=false -Dblas=true -Deigen=true \
+# Native cuda-fp16 + cuda (no cuDNN needed!) + CPU blas/eigen fallback
+RUN meson setup build --buildtype=release \
+    -Dgtest=false \
+    -Dcudnn=false \
+    -Dblas=true \
+    -Deigen=true \
     && ninja -C build lc0 \
     && strip build/lc0 \
     && mkdir -p /out/weights \
@@ -84,15 +90,16 @@ RUN cargo build --release -p chess-cloud-bridge \
     && strip /src/chess-cloud/target/release/chess-cloud-bridge
 
 # ==============================================================================
-# Stage 4: Ultra-Lean Multi-Engine Runtime (~100-120 MB compressed, ~15-20s boot)
+# Stage 4: Lean Multi-Engine Runtime (~320 MB compressed — 7x smaller than full CUDA)
+#          Full RTX CUDA-FP16 Lc0 + Stockfish (shared NNUE) + CPU fallback
 # ==============================================================================
-FROM debian:bookworm-slim
+FROM nvidia/cuda:12.4.1-base-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BRIDGE_BIND=0.0.0.0:8787 \
     WEB_DIR=/opt/chess-cloud/web \
     LC0_BIN=/usr/local/bin/lc0 \
-    LC0_BACKEND=blas \
+    LC0_BACKEND=cuda-auto \
     LC0_WEIGHTS=/opt/chess-cloud/weights/t1-256x10-contempt.pb.gz \
     LC0_WEIGHTS_DIR=/opt/chess-cloud/weights \
     OPENBLAS_NUM_THREADS=1 \
@@ -100,8 +107,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     AUTO_SHUTDOWN_MINUTES=60 \
     WARNING_LEAD_MINUTES=5
 
+# Only libcudart + libcublas (for native cuda-fp16/cuda) — NO cuDNN, NO cuFFT, NO nvcc!
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    cuda-cudart-12-4 \
+    libcublas-12-4 \
     libgomp1 \
     libopenblas0-pthread \
     openssh-server \
