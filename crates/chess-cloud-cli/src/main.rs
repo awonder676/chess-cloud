@@ -7,8 +7,9 @@ use chess_cloud_core::{
     AnalyzeRequest, ContemptMode, ContemptProfileId, EngineId, UpdateContemptRequest,
 };
 use chess_cloud_db::{
-    build_from_cbh, export_cbh_to_pgn, import_pgn_file, retag_categories, update_twic_range,
-    BuildOptions, CategoryFilter, CategoryFlags, DbMeta, DbReader,
+    build_from_cbh, discover_chess_databases, export_cbh_to_pgn_safe, import_pgn_file,
+    retag_categories, update_twic_range, BuildOptions, CategoryFilter, CategoryFlags,
+    ConflictPolicy, DbMeta, DbReader,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -104,7 +105,7 @@ enum Commands {
         action: BridgeCommands,
     },
 
-    /// Manage the local 17M-game Zobrist database index (CBH build, PGN/TWIC updates, fast lookups)
+    /// Manage the local Zobrist reference database index (CBH build, PGN/TWIC updates, fast lookups)
     Db {
         #[command(subcommand)]
         action: DbCommands,
@@ -167,12 +168,30 @@ enum DbCommands {
         out: PathBuf,
     },
 
-    /// Export a ChessBase .cbh/.2cbh database (read-only) to full annotated .pgn
+    /// Export a ChessBase .cbh/.2cbh database (read-only) to full annotated .pgn (atomic staged write)
     CbhToPgn {
         /// Path to .cbh or .2cbh file (read-only)
         cbh: PathBuf,
         /// Destination .pgn file path
         out: PathBuf,
+        /// Overwrite destination if it already exists (default: rename safely)
+        #[arg(long)]
+        overwrite: bool,
+        /// Skip if destination already exists
+        #[arg(long)]
+        skip: bool,
+        /// Print machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Scan a folder or file for ChessBase (.cbh/.2cbh) and PGN databases and validate companion files
+    Scan {
+        /// Path to directory or database file
+        path: PathBuf,
+        /// Print machine-readable JSON report
+        #[arg(long)]
+        json: bool,
     },
 
     /// Query the opening tree and top matching games for a FEN position
@@ -580,6 +599,7 @@ async fn main() -> Result<()> {
                             depth,
                             movetime_ms,
                             engines: Some(engines),
+                            search_id: None,
                         })
                         .await?;
                     if !no_stream {
@@ -774,9 +794,76 @@ async fn main() -> Result<()> {
                 println!("  Sources     : {:?}", meta.sources);
             }
 
-            DbCommands::CbhToPgn { cbh, out } => {
-                let games = export_cbh_to_pgn(&cbh, &out)?;
-                println!("Exported {games} games: {} -> {}", cbh.display(), out.display());
+            DbCommands::CbhToPgn {
+                cbh,
+                out,
+                overwrite,
+                skip,
+                json,
+            } => {
+                let policy = if overwrite {
+                    ConflictPolicy::Overwrite
+                } else if skip {
+                    ConflictPolicy::Skip
+                } else {
+                    ConflictPolicy::Rename
+                };
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let report = export_cbh_to_pgn_safe(&cbh, &out, policy, &cancel);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else if report.status == "ok" {
+                    println!(
+                        "Exported {} games (skipped {}) in {:.2}s: {} -> {}",
+                        report.games_imported,
+                        report.games_skipped,
+                        report.elapsed_secs,
+                        cbh.display(),
+                        report.output_path.as_deref().unwrap_or("")
+                    );
+                    for w in &report.warnings {
+                        eprintln!("  Warning: {w}");
+                    }
+                } else if report.status == "skipped" {
+                    println!("Skipped {}: destination already exists", cbh.display());
+                } else {
+                    anyhow::bail!(
+                        "{}",
+                        report.error.unwrap_or_else(|| "export failed".to_string())
+                    );
+                }
+                if report.status == "error" {
+                    anyhow::bail!(
+                        "{}",
+                        report.error.unwrap_or_else(|| "export failed".to_string())
+                    );
+                }
+            }
+
+            DbCommands::Scan { path, json } => {
+                let found = discover_chess_databases(&path)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&found)?);
+                } else {
+                    println!("Found {} database(s) in {}:", found.len(), path.display());
+                    for d in &found {
+                        let gc = d
+                            .game_count
+                            .map(|n| format!("{n} games"))
+                            .unwrap_or_else(|| "? games".to_string());
+                        println!(
+                            "  [{}] {:<5} {:<12} {:>8.1} MB  {}",
+                            d.status,
+                            d.format,
+                            gc,
+                            d.size_bytes as f64 / (1024.0 * 1024.0),
+                            d.relative_path
+                        );
+                        if let Some(detail) = &d.status_detail {
+                            println!("      -> {detail}");
+                        }
+                    }
+                }
             }
         },
     }

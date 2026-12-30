@@ -81,6 +81,9 @@ pub struct AnalyzeRequest {
     pub movetime_ms: Option<u64>,
     /// Which engines to run (defaults to both Stockfish and Lc0).
     pub engines: Option<Vec<EngineId>>,
+    /// Optional client-assigned monotonic search generation ID for filtering stale UCI output.
+    #[serde(default)]
+    pub search_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,11 +133,15 @@ pub enum BridgeEvent {
     EngineInfo {
         engine: EngineId,
         info: EngineInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_id: Option<u64>,
     },
     BestMove {
         engine: EngineId,
         bestmove: String,
         ponder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_id: Option<u64>,
     },
     ContemptUpdated {
         profile: ContemptProfile,

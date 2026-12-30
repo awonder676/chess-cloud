@@ -58,7 +58,7 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
 
 2. **Convert a Single `.cbh` / `.2cbh` Database → Full Annotated `.pgn`:**
    ```powershell
-   .\chess-cloud-cli.exe db cbh-to-pgn "C:\path\to\TotalRepertoire.2cbh" "data\MyWork\TotalRepertoire.pgn"
+   .\chess-cloud-cli.exe db cbh-to-pgn "C:\path\to\MyRepertoire.2cbh" "data\MyWork\MyRepertoire.pgn"
    ```
 
 3. **Batch-Convert an Entire `MyWork` Folder of `.cbh`/`.2cbh` Files:**
@@ -208,21 +208,72 @@ Talon isn't locked to Vast.ai — it works with **any** server that can run Dock
 
 ---
 
-## 5. Packaging & Publishing a GitHub Release
+## 5. Data Storage, Updating, Backups & Troubleshooting
 
-### Minimum Portable Bundle Layout (per OS)
+### Required vs. Optional Components
 
-Zip up these files together so anyone can unzip and double-click `Talon`:
+| Component | Required? | Notes |
+| --- | --- | --- |
+| `Talon.exe`, `chess-cloud-bridge.exe`, `web/` | **Required** | Must stay together in the extracted Talon folder. |
+| Microsoft Edge WebView2 Runtime (Windows) | **Required** | Pre-installed on Windows 10/11; Talon displays a download link if missing. |
+| Personal `.pgn` files (`MyWork/`) | Optional | Create new databases inside Talon or import existing `.pgn`/`.cbh`/`.2cbh` files. |
+| Local Reference DB (`db/`) | Optional | Built-in starter opening book works offline with zero reference DB attached. |
+| Local Engines (`engines/stockfish.exe`, `lc0.exe`) | Optional | Drop into `engines/` or configure in `desktop_settings.json`. Zero RAM when absent/off. |
+| Vast.ai / Cloud SSH | Optional | Only needed if you want remote high-core cloud engine analysis. |
 
-```text
-Talon-v0.1.0-windows-x64/
-├── Talon.exe                   # from crates/chess-cloud-desktop/target/release/chess-cloud.exe
-├── chess-cloud-bridge.exe      # from target/release/chess-cloud-bridge.exe
-├── web/                        # copy of the web/ directory
-└── engines/                    # (optional) stockfish.exe
+### Where Talon Stores Your Data (Portable vs. Per-User Mode)
+
+Talon resolves its writable data directory in this order:
+1. **`TALON_DATA_DIR` environment variable** (if explicitly set).
+2. **Portable / Local `data/` mode:** If `portable.txt` exists next to `Talon.exe`, OR a writable `data/` folder already exists next to `Talon.exe` (default for extracted portable zips), Talon stores `MyWork/`, `db/`, `desktop_settings.json`, and optional `.vast_api_key` inside `./data/`.
+3. **Standard Per-User mode:** If `Talon.exe` is installed in a read-only folder (e.g., `C:\Program Files\Talon`) or has no local `data/` folder, Talon stores user data in `%LOCALAPPDATA%\Talon\data` (Windows) or `~/.local/share/talon` (macOS/Linux).
+
+You can also point Talon at custom workspace or reference DB folders (such as a second drive) via `desktop_settings.json`:
+```json
+{
+  "disable_gpu": false,
+  "stockfish_hash_mb": 128,
+  "stockfish_threads": 0,
+  "mywork_dir": "D:\\Chess\\MyWork",
+  "db_dir": "D:\\Chess\\RefDB"
+}
 ```
+*(Setting `"stockfish_threads": 0` or omitting it auto-detects CPU cores. If a custom `mywork_dir` on a removable drive is temporarily disconnected, Talon will warn in logs and will NOT silently create a new empty workspace elsewhere.)*
 
-*(Never include your personal `data/` folder or `data/.vast_api_key` in a release zip!)*
+### Updating Talon Without Losing Data
+
+- **Portable zip installs:** Extract the new release zip into a new folder, then copy your existing `data/` folder (and `engines/` folder, if used) into the new folder — or overwrite only `Talon.exe`, `chess-cloud-bridge.exe`, `chess-cloud-cli.exe`, and `web/`, leaving `data/` and `engines/` untouched.
+- **Per-user installs:** Replace the application binaries/files in your install folder; your user data in `%LOCALAPPDATA%\Talon\data` and browser state in `%LOCALAPPDATA%\Talon\webview` remain intact.
+
+### Backing Up & Restoring User Data
+
+- **To back up:** Copy your `data/MyWork/` folder (standard `.pgn` files) and `data/desktop_settings.json`. *(You do not need to back up `data/db/` if you still have the original `.cbh`/`.pgn` source, since the index can be rebuilt, and never share `data/.vast_api_key`.)*
+- **To restore:** Copy `MyWork/` and `desktop_settings.json` back into your Talon data directory and launch Talon.
+
+### Troubleshooting Startup Issues
+
+- **"Missing Application Component" / "Missing Interface Assets":** Re-extract the full release zip so `Talon.exe`, `chess-cloud-bridge.exe`, and the `web/` folder sit together in the same directory.
+- **"WebView2 Runtime Required" (Windows):** Download and install the Microsoft Edge WebView2 Evergreen Standalone Installer from `https://developer.microsoft.com/en-us/microsoft-edge/webview2/`.
+- **Port 8787 already in use:** Talon automatically checks whether the listener on `127.0.0.1:8787` is a compatible Talon bridge for the same workspace. If another application is using port 8787 (or another Talon workspace is running), Talon automatically picks a free localhost port and runs cleanly without interfering with the other process.
+- **Local engine not detected:** Place `stockfish.exe` (and/or `lc0.exe` + `.pb.gz` weights) inside `engines/` next to `Talon.exe` (or inside `<data_dir>/engines/`), or set `stockfish_bin` / `lc0_bin` in `desktop_settings.json`.
+
+### For AI Coding Agents
+
+Read [AGENTS.md](AGENTS.md) at the repository root before making changes or configuring Talon. It documents Talon's product vision, clean-machine requirements, data boundaries, and performance budgets.
+
+---
+
+## 6. Packaging & Publishing a GitHub Release
+
+### Automated Allowlist Release Packaging (Windows)
+
+Run the automated packaging script from the repository root:
+```powershell
+.\scripts\package-release.ps1
+```
+*(Pass `-SkipBuild` to package already-compiled release binaries, or `-Portable` to include `portable.txt`.)*
+
+The script stages only allowlisted executables, `web/` assets, docs, and import scripts into `dist/Talon-v<version>-windows-x64/`, automatically fails if any personal `.pgn`/`.cbh`/index/credential/settings/build files are detected, and creates `dist/Talon-v<version>-windows-x64.zip`.
 
 ### Creating the Release on GitHub
 

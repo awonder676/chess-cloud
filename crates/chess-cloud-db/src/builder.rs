@@ -248,7 +248,7 @@ impl GameSink for CbhIndexSink {
             info!(
                 games = self.stats.games_indexed,
                 postings = self.stats.postings_written,
-                "Indexing Baza.cbh..."
+                "Indexing ChessBase database..."
             );
             self.last_log = std::time::Instant::now();
         }

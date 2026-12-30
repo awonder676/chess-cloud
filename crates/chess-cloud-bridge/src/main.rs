@@ -1,4 +1,5 @@
 mod engine;
+mod import_jobs;
 mod mywork;
 mod routes;
 mod vast;
@@ -76,25 +77,16 @@ fn detect_cpu_threads() -> usize {
 }
 
 async fn destroy_vast_instance_if_configured(api_key: &str, instance_id: u64) {
-    let url = format!("https://console.vast.ai/api/v0/instances/{instance_id}/");
-    info!(instance_id, "Calling Vast.ai API to destroy instance");
-    let client = reqwest::Client::new();
-    match client
-        .delete(&url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            info!(instance_id, "Vast.ai instance destroy request accepted");
+    info!(instance_id, "Calling Vast.ai API to destroy instance (with bounded retries)");
+    match vast::destroy_instance(api_key, instance_id).await {
+        Ok(vast::DestroyOutcome::Destroyed(_)) => {
+            info!(instance_id, "Vast.ai instance destroy confirmed");
         }
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            error!(instance_id, %status, %body, "Vast.ai instance destroy failed");
+        Ok(vast::DestroyOutcome::AlreadyAbsent) => {
+            info!(instance_id, "Vast.ai instance confirmed already absent");
         }
         Err(err) => {
-            error!(instance_id, error = %err, "Vast.ai instance destroy HTTP error");
+            error!(instance_id, error = %err, "Vast.ai instance destroy failed after retries");
         }
     }
 }
@@ -119,7 +111,8 @@ async fn main() -> Result<()> {
 
     let sf_bin = env_string("STOCKFISH_BIN", "/usr/local/bin/stockfish");
     let sf_threads = env_u64("STOCKFISH_THREADS", detect_cpu_threads() as u64);
-    let sf_hash_mb = env_u64("STOCKFISH_HASH_MB", 2048);
+    let default_hash_mb = if auto_shutdown_minutes > 0 { 2048 } else { 128 };
+    let sf_hash_mb = env_u64("STOCKFISH_HASH_MB", default_hash_mb);
 
     let lc0_bin = env_string("LC0_BIN", "/usr/local/bin/lc0");
     let lc0_weights = env_string("LC0_WEIGHTS", "/opt/chess-cloud/weights/t1-256x10-contempt.pb.gz");
@@ -166,7 +159,6 @@ async fn main() -> Result<()> {
 
     let default_contempt = ContemptProfile::preset(ContemptProfileId::Objective);
     let mut lc0_options = vec![
-        ("Backend".to_string(), lc0_backend),
         ("Threads".to_string(), lc0_threads.to_string()),
         ("MultiPV".to_string(), "3".to_string()),
         ("UCI_ShowWDL".to_string(), "true".to_string()),
@@ -176,6 +168,9 @@ async fn main() -> Result<()> {
         ("WDLEvalObjectivity".to_string(), format!("{:.2}", default_contempt.wdl_eval_objectivity)),
         ("DrawScore".to_string(), format!("{:.2}", default_contempt.draw_score)),
     ];
+    if !lc0_backend.trim().is_empty() {
+        lc0_options.insert(0, ("Backend".to_string(), lc0_backend));
+    }
     if !lc0_weights.is_empty() {
         lc0_options.insert(0, ("WeightsFile".to_string(), lc0_weights));
     }
@@ -222,7 +217,26 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data/MyWork"));
-    if let Err(err) = mywork::ensure_root(&mywork_dir) {
+    let data_dir = env::var("TALON_DATA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            mywork_dir
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("data"))
+        });
+    let mywork_custom = env::var("MYWORK_DIR_CUSTOM").ok().as_deref() == Some("1");
+    let custom_unavailable = mywork_custom
+        && !mywork_dir.exists()
+        && !mywork_dir.parent().map(|p| p.exists()).unwrap_or(false);
+    if custom_unavailable {
+        warn!(
+            path = %mywork_dir.display(),
+            "Configured custom MyWork directory is unavailable (drive or parent folder missing); not creating an empty workspace"
+        );
+    } else if let Err(err) = mywork::ensure_root(&mywork_dir) {
         warn!(path = %mywork_dir.display(), error = %err, "Failed to create MyWork directory");
     } else {
         info!(path = %mywork_dir.display(), "MyWork local PGN workspace ready");
@@ -256,6 +270,10 @@ async fn main() -> Result<()> {
         });
     }
 
+    let instance_token = env::var("TALON_INSTANCE_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+
     let state = AppState {
         started_at: Utc::now(),
         stockfish: stockfish.clone(),
@@ -268,9 +286,13 @@ async fn main() -> Result<()> {
         lc0_weights_dir,
         sf_hash_mb,
         lc0: lc0.clone(),
-        db,
+        db: Arc::new(std::sync::RwLock::new(db)),
+        data_dir,
         mywork_dir,
         mywork_index,
+        import_jobs: Arc::new(import_jobs::ImportJobManager::new()),
+        bind_port: bind_addr.port(),
+        instance_token,
         current_position: Arc::new(Mutex::new(CurrentPosition::default())),
         lc0_contempt: Arc::new(Mutex::new(default_contempt)),
         watchdog: watchdog.clone(),
@@ -300,6 +322,68 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(%bind_addr, "chess-cloud-bridge listening");
 
+    // Reconcile any persisted pending cloud cleanups from a prior crash/failed shutdown
+    // after a brief 800ms delay so startup latency remains 0ms.
+    {
+        let st_rec = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let ledger = vast::load_lifecycle_ledger(&st_rec.data_dir);
+            if ledger.instances.is_empty() {
+                return;
+            }
+            let now = Utc::now();
+            let mut to_reconcile: Vec<u64> = Vec::new();
+            {
+                let mut t = st_rec.vast_tunnel.lock().await;
+                for rec in ledger.instances {
+                    let should_clean = rec.pending_destroy
+                        || (rec.mode == vast::ManagedMode::Auto
+                            && rec.deadline.map(|d| now >= d).unwrap_or(true));
+                    if should_clean {
+                        to_reconcile.push(rec.id);
+                    }
+                    t.managed.entry(rec.id).or_insert(rec);
+                }
+            }
+            if to_reconcile.is_empty() {
+                return;
+            }
+            let Some(k) = vast::load_api_key(st_rec.vast_api_key.as_deref(), &st_rec.mywork_dir) else {
+                warn!(?to_reconcile, "Pending Vast.ai cleanups found in ledger, but no API key is configured");
+                return;
+            };
+            for cid in to_reconcile {
+                {
+                    let mut t = st_rec.vast_tunnel.lock().await;
+                    if !t.in_flight_ops.insert(cid) {
+                        continue;
+                    }
+                }
+                warn!(instance_id = cid, "Reconciling pending Vast.ai cleanup from previous session");
+                match vast::destroy_instance(&k, cid).await {
+                    Ok(_) => {
+                        let mut t = st_rec.vast_tunnel.lock().await;
+                        t.in_flight_ops.remove(&cid);
+                        t.confirm_destroyed(cid, &st_rec.data_dir);
+                        info!(instance_id = cid, "Reconciled pending Vast.ai cleanup successfully");
+                    }
+                    Err(err) => {
+                        let mut t = st_rec.vast_tunnel.lock().await;
+                        t.in_flight_ops.remove(&cid);
+                        t.mark_destroy_failed(cid, err.to_string(), &st_rec.data_dir);
+                        let _ = st_rec.events.send(BridgeEvent::Error {
+                            engine: None,
+                            message: format!(
+                                "Pending cleanup for Vast.ai #{cid} failed — open Cloud / SSH to retry Destroy: {err}"
+                            ),
+                        });
+                    }
+                }
+            }
+        });
+    }
+
     let wd_for_signal = watchdog.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -314,23 +398,41 @@ async fn main() -> Result<()> {
         })
         .await?;
 
-    // Cleanly terminate engine processes and any active SSH tunnel.
+    // Cleanly terminate engine processes (including Compare mode Stockfish B) and any active SSH tunnel.
     stockfish.quit().await;
     lc0.quit().await;
+    if let Some(eng_b) = state.stockfish_b.lock().await.take() {
+        eng_b.quit().await;
+    }
     let managed_to_destroy: Vec<u64> = {
         let mut t = state.vast_tunnel.lock().await;
         t.disconnect().await;
-        if t.auto_destroy_on_exit {
-            std::mem::take(&mut t.managed_instances)
-        } else {
-            Vec::new()
-        }
+        t.exit_destroy_candidates()
     };
     if !managed_to_destroy.is_empty() {
         if let Some(k) = vast::load_api_key(vast_api_key.as_deref(), &state.mywork_dir) {
             for cid in managed_to_destroy {
                 warn!(instance_id = cid, "Auto-destroying Vast.ai instance on app exit");
-                let _ = vast::destroy_instance(&k, cid).await;
+                match vast::destroy_instance(&k, cid).await {
+                    Ok(_) => {
+                        let mut t = state.vast_tunnel.lock().await;
+                        t.confirm_destroyed(cid, &state.data_dir);
+                    }
+                    Err(err) => {
+                        error!(instance_id = cid, error = %err, "Failed to destroy Vast.ai instance on exit; persisted for next startup reconciliation");
+                        let mut t = state.vast_tunnel.lock().await;
+                        t.mark_destroy_failed(cid, err.to_string(), &state.data_dir);
+                    }
+                }
+            }
+        } else {
+            let mut t = state.vast_tunnel.lock().await;
+            for cid in managed_to_destroy {
+                t.mark_destroy_failed(
+                    cid,
+                    "API key unavailable during app exit".to_string(),
+                    &state.data_dir,
+                );
             }
         }
     }

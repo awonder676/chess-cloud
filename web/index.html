@@ -72,6 +72,33 @@
 <div id="boardsBar" class="boards-bar" role="tablist" aria-label="Open boards">
   <div id="boardsList" class="boards-list"></div>
   <button type="button" id="addBoardTabBtn" class="board-add-btn" title="Open a new board tab">+ Board</button>
+  <div id="boardTopTools" class="board-top-tools">
+    <span id="notEcoTag" class="not-eco-tag" hidden></span>
+    <span id="activeFileBadge" class="file-badge" hidden></span>
+    <div class="transp-wrap" id="transpWrap" hidden>
+      <button type="button" id="transpBadge" class="transp-badge" title="This position also appears in other MyWork files/games"></button>
+      <div id="transpMenu" class="transp-menu" hidden></div>
+    </div>
+    <span id="dbGameNavWrap" class="db-game-nav" hidden>
+      <button type="button" id="prevDbGameBtn" title="Load Previous Game in Database (wraps around · Ctrl+PageUp)">◀ Prev</button>
+      <button type="button" id="nextDbGameBtn" title="Load Next Game in Database (wraps around · Ctrl+PageDown)">Next ▶</button>
+    </span>
+    <button type="button" id="boardEditInfoBtn" title="Edit Game Info (Players, Elo, Event, Date, ECO)">✎ Info</button>
+    <button type="button" id="smallerBtn" title="Smaller notation">A−</button>
+    <button type="button" id="biggerBtn" title="Bigger notation">A+</button>
+    <button type="button" id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
+    <div class="not-settings-wrap" id="notSettingsWrap">
+      <button type="button" id="notSettingsBtn" title="Notation display settings"><svg><use href="#gear"/></svg></button>
+      <div id="notSettingsMenu" class="not-settings-menu" hidden>
+        <div class="not-settings-head">Notation Settings</div>
+        <label class="not-set-row"><input type="checkbox" id="notOptPathHl" checked><span>Highlight active path</span></label>
+        <label class="not-set-row"><input type="checkbox" id="notOptActiveHl" checked><span>Highlight selected move</span></label>
+        <label class="not-set-row"><input type="checkbox" id="notOptCompact"><span>Compact spacing</span></label>
+        <label class="not-set-row"><input type="checkbox" id="notOptComments" checked><span>Show comments</span></label>
+        <label class="not-set-row"><input type="checkbox" id="notOptRadar" checked><span>Transposition radar</span></label>
+      </div>
+    </div>
+  </div>
   <button type="button" id="tabsOrientBtn" class="tabs-orient-btn" title="Toggle Top Tabs ↔ Left Sidebar Tabs">◧</button>
   <div id="boardsBarResizer" class="sidebar-resizer" title="Drag to resize sidebar · double-click to reset"></div>
 </div>
@@ -176,11 +203,12 @@
 
     <div class="splitter splitter-h" id="splitHL" title="Drag to resize · Double-click to reset"></div>
 
-    <!-- QUADRANT 3 (Bottom-Left): 17M Opening Tree + MyWork Local Folder DB -->
+    <!-- QUADRANT 3 (Bottom-Left): Reference Opening Tree + MyWork Local Folder DB -->
     <section class="quad q-database panel" id="paneDb" data-mobile-pane="database" aria-label="Database and MyWork">
       <div class="heading">
         <div class="seg-tabs" role="tablist">
-          <button type="button" class="seg-tab active" id="tabRefDb" data-dbtab="ref">17M DB</button>
+          <button type="button" class="seg-tab active" id="tabRefDb" data-dbtab="ref">Ref DB</button>
+          <button type="button" class="seg-tab" id="tabPrep" data-dbtab="prep" title="Prepare against a specific opponent (White or Black)">🎯 Prep</button>
           <button type="button" class="seg-tab" id="tabMyWork" data-dbtab="mywork">MyWork</button>
           <button type="button" class="seg-tab" id="tabTempRef" data-dbtab="tempref" hidden title="Temporary Opening Reference Tree for this board (disappears when closed)">🌲 Ref</button>
         </div>
@@ -194,7 +222,7 @@
         </div>
       </div>
 
-      <!-- Tab A: 17M Reference Database -->
+      <!-- Tab A: Reference Database -->
       <div id="refDbView" class="tab-view">
         <div class="db-filters" id="dbFilters">
           <button type="button" class="chip elite-chip active" id="eliteToggle" title="Filter games with average rating ≥ 2400">★ Elite ≥2400</button>
@@ -212,6 +240,31 @@
           <div id="openingTree" class="db-tree"></div>
           <div class="splitter splitter-v" id="splitDb" title="Drag to resize · Double-click to reset"></div>
           <div id="matchingGames" class="db-games"></div>
+        </div>
+      </div>
+
+      <!-- Tab P: Prepare Against Opponent -->
+      <div id="prepDbView" class="tab-view" hidden>
+        <div class="prep-bar" id="prepBar">
+          <select id="prepDbSelect" class="prep-select" title="Database to prepare against (defaults to your Default Reference DB)"></select>
+          <div class="prep-input-wrap">
+            <input id="prepPlayerInput" class="prep-input" type="search" placeholder="Type opponent name (e.g. Carlsen)…" autocomplete="off">
+            <div id="prepPlayerSuggest" class="prep-suggest" hidden></div>
+          </div>
+          <div class="seg-tabs prep-color-seg" role="group" aria-label="Opponent color">
+            <button type="button" class="seg-tab active" data-prep-color="white" title="Prepare against this player as White">vs White</button>
+            <button type="button" class="seg-tab" data-prep-color="black" title="Prepare against this player as Black">vs Black</button>
+            <button type="button" class="seg-tab" data-prep-color="both" title="Show games as both colors">Both</button>
+          </div>
+          <button type="button" id="prepRunBtn" class="primary-sm" title="Load opponent opening tree">Go</button>
+          <button type="button" id="prepFlipBtn" class="eng-cfg-btn" title="Flip board to face opponent">⇅</button>
+          <span id="prepStatusBadge" class="db-badge">Pick a player</span>
+        </div>
+        <div id="prepChipsBar" class="prep-chips-bar" hidden></div>
+        <div class="db-body" id="prepDbBody">
+          <div id="prepOpeningTree" class="db-tree"></div>
+          <div class="splitter splitter-v" id="splitPrepDb" title="Drag to resize · Double-click to reset"></div>
+          <div id="prepMatchingGames" class="db-games"></div>
         </div>
       </div>
 
@@ -235,38 +288,6 @@
   <div class="ws-col" id="colRight">
     <!-- QUADRANT 2 (Top-Right): Eval Graph + Nested Notation + Annotations -->
     <section class="quad q-notation panel" id="paneNotation" data-mobile-pane="notation" aria-label="Notation and eval graph">
-      <div class="heading">
-        <div class="title-group">
-          <span id="notEcoTag" class="not-eco-tag" hidden></span>
-          <span id="activeFileBadge" class="file-badge" hidden></span>
-          <span id="dbGameNavWrap" class="db-game-nav" hidden>
-            <button type="button" id="prevDbGameBtn" title="Load Previous Game in Database (wraps around · Ctrl+PageUp)">◀</button>
-            <button type="button" id="nextDbGameBtn" title="Load Next Game in Database (wraps around · Ctrl+PageDown)">▶</button>
-          </span>
-          <div class="transp-wrap" id="transpWrap" hidden>
-            <button type="button" id="transpBadge" class="transp-badge" title="This position also appears in other MyWork files/games"></button>
-            <div id="transpMenu" class="transp-menu" hidden></div>
-          </div>
-        </div>
-        <div class="tools" style="flex-wrap:nowrap;flex-shrink:0">
-          <button id="smallerBtn" title="Smaller notation">A−</button>
-          <button id="biggerBtn" title="Bigger notation">A+</button>
-          <button id="copyPgnBtn" title="Copy PGN"><svg><use href="#copy"/></svg>PGN</button>
-          <div class="not-settings-wrap" id="notSettingsWrap">
-            <button type="button" id="notSettingsBtn" title="Notation display settings"><svg><use href="#gear"/></svg></button>
-            <div id="notSettingsMenu" class="not-settings-menu" hidden>
-              <div class="not-settings-head">Notation Settings</div>
-              <label class="not-set-row"><input type="checkbox" id="notOptPathHl" checked><span>Highlight active path</span></label>
-              <label class="not-set-row"><input type="checkbox" id="notOptActiveHl" checked><span>Highlight selected move</span></label>
-              <label class="not-set-row"><input type="checkbox" id="notOptCompact"><span>Compact spacing</span></label>
-              <label class="not-set-row"><input type="checkbox" id="notOptComments" checked><span>Show comments</span></label>
-              <label class="not-set-row"><input type="checkbox" id="notOptRadar" checked><span>Transposition radar</span></label>
-            </div>
-          </div>
-          <button type="button" class="pane-close" data-pane-hide="notation" title="Hide Notation pane">✕</button>
-        </div>
-      </div>
-
       <div id="gameHeaderBanner" class="game-header-banner" hidden title="Click to edit game info">
         <div class="gh-players" id="ghPlayers"></div>
         <div class="gh-meta" id="ghMeta"></div>
@@ -316,7 +337,7 @@
       <div class="kib-toolbar">
         <div class="title-group">
           <span class="quad-title">Engines</span>
-          <div class="eng-vis-toggles" title="Switch between Local PC engines (8787) and Vast.ai Cloud engines (8788)">
+          <div class="eng-vis-toggles" title="Switch between Local PC engines and Cloud engines">
             <button type="button" id="engSrcLocal" class="ptog active">Local</button>
             <button type="button" id="engSrcCloud" class="ptog">☁ Cloud</button>
           </div>
@@ -410,7 +431,7 @@
 </main>
 
 <!-- SECOND WINDOW / VIEW: ChessBase-Style Databases Manager -->
-<section id="databasesView" class="db-manager" hidden aria-label="Databases Manager">
+<section id="databasesView" class="db-manager" data-home-layout="A" hidden aria-label="Databases Manager">
   <aside class="dbm-sidebar">
     <div class="dbm-side-head">
       <span>Library</span>
@@ -420,11 +441,18 @@
   </aside>
 
   <div class="dbm-main">
-    <!-- Top: My Databases list -->
+    <!-- Top: My Databases Home (supports Layouts A, B, C) -->
     <div class="dbm-top">
       <div class="dbm-bar">
         <strong id="dbmSectionTitle">My Databases</strong>
         <div class="tools">
+          <div class="seg-tabs dbm-layout-switch" id="dbmLayoutSwitch" title="Switch Home Page Layout (also in Settings)">
+            <button type="button" class="seg-tab active" data-home-opt="A" title="Option A: Dashboard Home (Cards + Quick Prep)">A</button>
+            <button type="button" class="seg-tab" data-home-opt="B" title="Option B: Modern Tiles + Activity Rail">B</button>
+            <button type="button" class="seg-tab" data-home-opt="C" title="Option C: Compact List + Collapsible Preview">C</button>
+          </div>
+          <button type="button" id="dbmTogglePreviewBtn" class="outline-btn" hidden title="Toggle bottom game preview pane">▾ Preview</button>
+          <button type="button" id="dbmImportCenterBtn" class="keep-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database">📥 Import</button>
           <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync Online Games</button>
           <button type="button" id="dbmAllFilterBtn" title="Search &amp; Filter across All or Selected Databases (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
           <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
@@ -432,7 +460,11 @@
           <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Open Board →</button>
         </div>
       </div>
-      <div class="dbm-list-wrap">
+
+      <!-- Smart Home Dashboard (rendered for Layouts A, B, and compact strip for C) -->
+      <div id="dbmHomeDashboard" class="dbm-home-dash"></div>
+
+      <div class="dbm-list-wrap" id="dbmListWrap">
         <table class="games-table dbm-table">
           <thead>
             <tr>
@@ -452,15 +484,20 @@
     </div>
 
     <!-- Bottom: Database Preview + Mini Board -->
-    <div class="dbm-bottom">
+    <div class="dbm-bottom" id="dbmBottom">
       <div class="dbm-preview-left">
         <div class="dbm-bar">
-          <div class="title-group">
+          <div class="title-group" style="flex-wrap:nowrap">
             <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to My Databases list">← All Databases</button>
+            <div class="seg-tabs" id="dbmSubTabs" role="tablist" style="margin-right:4px">
+              <button type="button" class="seg-tab active" id="dbmSubTabGames" data-dbmsub="games">Games</button>
+              <button type="button" class="seg-tab" id="dbmSubTabPlayers" data-dbmsub="players">Players</button>
+            </div>
             <button type="button" id="dbmNewBoardBtn" class="keep-btn" title="Open a new Board pre-bound to this database (Ctrl+S saves straight here)">+ New Board</button>
-            <strong id="dbmPreviewTitle">Database Preview: Baza (17.3M)</strong>
+            <button type="button" id="dbmEditGameBtn" class="keep-btn" hidden title="Edit Game Info of highlighted game">✎ Edit Info</button>
+            <strong id="dbmPreviewTitle">Database Preview</strong>
           </div>
-          <div class="tools">
+          <div class="tools" id="dbmGamesTools">
             <button type="button" id="dbmMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current Board notation">⊕ Merge into Board</button>
             <button type="button" id="dbmDeleteSelBtn" class="danger-btn" hidden title="Delete checked games from this MyWork PGN database">🗑 Delete</button>
             <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
@@ -468,29 +505,59 @@
             <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
             <button type="button" id="dbmTtBtn" class="chip" title="Filter for Titled Tuesday games">🏆 Titled Tuesday</button>
             <button type="button" id="dbmFilterModalBtn" title="Advanced Filter &amp; Position Search (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
+            <button type="button" id="dbmColsBtn" class="outline-btn" title="Show or hide table columns (right-click any header too)">⚙ Cols</button>
             <button type="button" id="dbmSearchGo">Apply</button>
           </div>
+          <div class="tools" id="dbmPlayersTools" hidden>
+            <input id="dbmPlayerFilterInput" class="dbm-input" type="search" placeholder="Search players…" style="width:170px">
+            <select id="dbmPlayerSortSelect" class="prep-select" title="Sort players">
+              <option value="games">Sort: Games</option>
+              <option value="elo">Sort: Peak Elo</option>
+              <option value="name">Sort: Name</option>
+              <option value="year">Sort: Last Played</option>
+            </select>
+            <button type="button" id="dbmPrepWhiteBtn" class="primary-sm" disabled title="Prepare against selected player(s) playing White">🎯 Prepare vs White</button>
+            <button type="button" id="dbmPrepBlackBtn" class="primary-sm" disabled title="Prepare against selected player(s) playing Black">🎯 Prepare vs Black</button>
+          </div>
         </div>
-        <div class="dbm-preview-table-wrap">
+        <div class="dbm-preview-table-wrap" id="dbmGamesWrap">
           <table class="games-table resizable-table" id="dbmPreviewTable">
             <thead>
               <tr>
-                <th style="width:24px"></th>
-                <th class="sortable-th" data-g-sort="index" style="width:46px;text-align:right">#<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="white" style="width:155px">White<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="white_elo" style="width:54px;text-align:right">Elo W<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="black" style="width:155px">Black<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="black_elo" style="width:54px;text-align:right">Elo B<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="result" style="width:54px;text-align:center">Result<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="moves" style="width:56px;text-align:right">Moves<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="vcs" style="width:86px" title="Variations, Comments, and Symbols (ChessBase VCS)">Vars / VCS<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="eco" style="width:48px">ECO<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="event" style="width:155px">Tournament<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="date" style="width:88px;text-align:right">Date<span class="sort-ind"></span></th>
-                <th class="sortable-th" data-g-sort="annotator" style="width:94px">Annotator<span class="sort-ind"></span></th>
+                <th style="width:24px" data-col="check"></th>
+                <th class="sortable-th" data-g-sort="index" data-col="index" style="width:46px;text-align:right">#<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="white" data-col="white" style="width:155px">White<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="white_elo" data-col="white_elo" style="width:54px;text-align:right">Elo W<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="black" data-col="black" style="width:155px">Black<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="black_elo" data-col="black_elo" style="width:54px;text-align:right">Elo B<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="result" data-col="result" style="width:54px;text-align:center">Result<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="moves" data-col="moves" style="width:56px;text-align:right">Moves<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="vcs" data-col="vcs" style="width:86px" title="Variations, Comments, and Symbols (ChessBase VCS)">Vars / VCS<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="eco" data-col="eco" style="width:48px">ECO<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="event" data-col="event" style="width:155px">Tournament<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="date" data-col="date" style="width:88px;text-align:right">Date<span class="sort-ind"></span></th>
+                <th class="sortable-th" data-g-sort="annotator" data-col="annotator" style="width:94px">Annotator<span class="sort-ind"></span></th>
+                <th data-col="notation" style="width:240px">Notation</th>
               </tr>
             </thead>
             <tbody id="dbmPreviewGames"></tbody>
+          </table>
+        </div>
+        <div class="dbm-players-wrap" id="dbmPlayersWrap" hidden>
+          <table class="games-table" id="dbmPlayersTable">
+            <thead>
+              <tr>
+                <th style="width:24px;text-align:center" title="Check multiple rows to merge spellings"></th>
+                <th>Player</th>
+                <th style="width:68px;text-align:right">Total</th>
+                <th style="width:64px;text-align:right">White</th>
+                <th style="width:64px;text-align:right">Black</th>
+                <th style="width:74px;text-align:right">Peak Elo</th>
+                <th style="width:64px;text-align:right">Last Yr</th>
+                <th style="width:156px;text-align:right">Quick Prep</th>
+              </tr>
+            </thead>
+            <tbody id="dbmPlayersBody"></tbody>
           </table>
         </div>
       </div>
@@ -515,7 +582,7 @@
       <select id="saveFileSelect"></select>
     </label>
     <label id="saveNewFileWrap" hidden>New PGN File Name
-      <input id="saveNewFileInput" type="text" placeholder="e.g. TotalRepertoire" autocomplete="off">
+      <input id="saveNewFileInput" type="text" placeholder="e.g. MyRepertoire" autocomplete="off">
     </label>
 
     <div class="save-mode-row">
@@ -942,7 +1009,7 @@
     <h2>⚙ Database Properties</h2>
     <p class="note" id="dbPropsMeta" style="margin-top:0"></p>
     <label>Database Name
-      <input id="dbPropsName" type="text" autocomplete="off" placeholder="e.g. TotalRepertoire.pgn">
+      <input id="dbPropsName" type="text" autocomplete="off" placeholder="e.g. MyRepertoire.pgn">
     </label>
     <label>Database Icon
       <select id="dbPropsIcon">
@@ -973,10 +1040,6 @@
         <input id="gsDisableGpu" type="checkbox" style="width:auto;margin-top:2px">
         <span><b>Low-RAM Mode (Disable WebView2 GPU Process)</b><br><span class="note" style="margin:0">Saves ~90–100 MB RAM using software rendering. Restart Talon after changing to test.</span></span>
       </label>
-      <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:0;cursor:pointer">
-        <input id="gsAutoUnload" type="checkbox" style="width:auto;margin-top:2px">
-        <span><b>Auto-unload Stockfish / Lc0 when off or closing board</b><br><span class="note" style="margin:0">Frees ~355 MB RAM immediately; re-spawns in ~100 ms when turned back on.</span></span>
-      </label>
       <label style="margin:2px 0 0">Default Local Stockfish Hash (MB) <span class="note" style="margin:0">(applies on next engine start)</span>
         <select id="gsSfHash">
           <option value="64">64 MB (Ultra-Low RAM)</option>
@@ -985,6 +1048,18 @@
           <option value="512">512 MB (Deep Local Analysis)</option>
           <option value="1024">1024 MB</option>
         </select>
+      </label>
+
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Databases &amp; Prepare Against</div>
+      <label style="margin:2px 0 0">Databases Home Layout
+        <select id="gsHomeLayout">
+          <option value="A">Option A — Dashboard Home (Cards + Quick Prep)</option>
+          <option value="B">Option B — Modern Tiles + Right Activity Rail</option>
+          <option value="C">Option C — Compact List + Collapsible Preview</option>
+        </select>
+      </label>
+      <label style="margin:2px 0 0">Default Reference Database <span class="note" style="margin:0">(used by Quick Prep &amp; Prep tab)</span>
+        <select id="gsDefaultRefDb"></select>
       </label>
 
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Workspace &amp; Notation</div>
@@ -1054,6 +1129,157 @@
       <button type="submit" id="oiSubmitBtn" class="primary">Sync Games</button>
     </footer>
   </form>
+</dialog>
+
+<!-- Edit Game Info Modal (Database row or Active Board) -->
+<dialog id="editGameInfoDialog">
+  <form id="editGameInfoForm" method="dialog" style="width:460px;max-width:94vw">
+    <h2 id="egiTitle">Edit Game Info</h2>
+    <p class="note" id="egiSubtitle" style="margin:-4px 0 8px"></p>
+    <div class="row2">
+      <label>White<input id="egiWhite" placeholder="White player / Repertoire title"></label>
+      <label>White Elo<input id="egiWhiteElo" placeholder="e.g. 2700"></label>
+      <label>Black<input id="egiBlack" placeholder="Black player / Line name"></label>
+      <label>Black Elo<input id="egiBlackElo" placeholder="e.g. 2700"></label>
+      <label>Result
+        <select id="egiResult">
+          <option value="*">* (Ongoing / Prep)</option>
+          <option value="1-0">1-0</option>
+          <option value="1/2-1/2">1/2-1/2</option>
+          <option value="0-1">0-1</option>
+        </select>
+      </label>
+      <label>ECO<input id="egiEco" placeholder="e.g. B90"></label>
+      <label>Event / Tournament<input id="egiEvent" placeholder="Tournament or Repertoire"></label>
+      <label>Site<input id="egiSite" placeholder="City / Online"></label>
+      <label>Date<input id="egiDate" placeholder="YYYY.MM.DD"></label>
+      <label>Round<input id="egiRound" placeholder="e.g. 1"></label>
+    </div>
+    <label style="margin-top:6px">Annotator<input id="egiAnnotator" placeholder="Annotator name"></label>
+    <footer>
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary">Save Game Info</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Integrated ChessBase & PGN Import Center Modal -->
+<dialog id="importCenterDialog">
+  <div class="imp-modal">
+    <div class="imp-head">
+      <h2>📥 Import &amp; Migrate Databases</h2>
+      <button type="button" class="pane-close" data-close title="Close">✕</button>
+    </div>
+    <p class="note" style="margin:0 0 8px">Source ChessBase files are opened strictly <b>read-only</b> and are never modified. Existing Talon databases are protected from accidental overwrite.</p>
+
+    <div class="seg-tabs imp-tabs" role="tablist">
+      <button type="button" class="seg-tab active" data-imptab="cbh">ChessBase (.cbh / .2cbh)</button>
+      <button type="button" class="seg-tab" data-imptab="pgn">PGN Files / Folder</button>
+      <button type="button" class="seg-tab" data-imptab="existing">Existing Talon DB / Workspace</button>
+    </div>
+
+    <!-- Tab 1: ChessBase / PGN Scan & Import -->
+    <div id="impScanPanel">
+      <div class="imp-path-row">
+        <input id="impSourceInput" type="text" placeholder="Choose a ChessBase/PGN file or folder, or paste a path…" autocomplete="off">
+        <button type="button" id="impPickFileBtn">📄 File…</button>
+        <button type="button" id="impPickFolderBtn">📁 Folder…</button>
+        <button type="button" id="impScanBtn" class="primary-sm">Scan</button>
+      </div>
+      <div id="impSuggestions" class="imp-suggestions"></div>
+
+      <div id="impDiscoveredWrap" class="imp-table-wrap" hidden>
+        <table class="games-table imp-table">
+          <thead>
+            <tr>
+              <th style="width:26px;text-align:center"><input type="checkbox" id="impSelectAll" checked title="Select / deselect all valid databases"></th>
+              <th>Database</th>
+              <th>Fmt</th>
+              <th style="text-align:right">Games</th>
+              <th style="text-align:right">Size</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="impDiscoveredBody"></tbody>
+        </table>
+      </div>
+
+      <div id="impWorkflowBox" class="imp-workflow-box" hidden>
+        <div class="imp-wf-title">Choose Import Workflow (confirm intended destination):</div>
+        <label class="imp-radio">
+          <input type="radio" name="impWorkflow" value="mywork" checked>
+          <span><b>Personal Repertoires &amp; Games → MyWork (Editable Annotated PGN)</b> — preserves nested folders, variations, comments, NAGs &amp; headers.</span>
+        </label>
+        <label class="imp-radio" id="impRefRadioWrap">
+          <input type="radio" name="impWorkflow" value="refdb">
+          <span><b>Large Reference Database → Fast Binary Zobrist Index</b> — streams directly without huge intermediate PGNs. <span id="impEstSpace" class="note"></span></span>
+        </label>
+
+        <div id="impMyWorkOpts" class="imp-opts-row">
+          <label>Collision Handling
+            <select id="impConflictPolicy">
+              <option value="rename" selected>Safe Rename (never overwrite existing)</option>
+              <option value="skip">Skip Existing</option>
+              <option value="overwrite">Overwrite Existing</option>
+            </select>
+          </label>
+          <label>Subfolder inside MyWork (optional)
+            <input id="impMyWorkSubdir" type="text" placeholder="e.g. ChessBaseImport" autocomplete="off">
+          </label>
+          <label style="flex-direction:row;align-items:center;gap:6px;margin-top:16px">
+            <input id="impPreserveFolders" type="checkbox" checked style="width:auto;margin:0">
+            <span>Preserve folder structure</span>
+          </label>
+        </div>
+
+        <div id="impRefOpts" class="imp-opts-row" hidden>
+          <label style="flex:1">Reference Index Storage Folder
+            <input id="impRefDestDir" type="text" autocomplete="off">
+          </label>
+          <button type="button" id="impPickRefDestBtn" style="margin-top:16px">📁 Browse…</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Attach Existing Talon Reference DB or Workspace -->
+    <div id="impExistingPanel" hidden>
+      <div class="imp-existing-card">
+        <strong>Attach Existing Talon Reference Database</strong>
+        <p class="note" style="margin:2px 0 8px">Select a folder containing Talon's <code>meta.json</code> index. It attaches immediately with no restart required.</p>
+        <div class="imp-path-row">
+          <input id="impAttachRefInput" type="text" placeholder="Path to Talon reference DB folder (contains meta.json)…" autocomplete="off">
+          <button type="button" id="impPickAttachRefBtn">📁 Browse…</button>
+          <button type="button" id="impAttachRefBtn" class="primary-sm">Attach DB</button>
+        </div>
+      </div>
+      <div class="imp-existing-card">
+        <strong>Open Existing Talon Workspace (MyWork)</strong>
+        <p class="note" style="margin:2px 0 8px">Point Talon at an existing <code>MyWork</code> PGN folder (e.g. on another drive). Saved to <code>desktop_settings.json</code>.</p>
+        <div class="imp-path-row">
+          <input id="impOpenWsInput" type="text" placeholder="Path to existing MyWork or Talon data folder…" autocomplete="off">
+          <button type="button" id="impPickOpenWsBtn">📁 Browse…</button>
+          <button type="button" id="impOpenWsBtn" class="primary-sm">Set Workspace</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Progress & Summary -->
+    <div id="impProgressBox" class="imp-progress-box" hidden>
+      <div class="imp-prog-head">
+        <strong id="impProgTitle">Importing…</strong>
+        <span id="impProgMeta" class="note"></span>
+      </div>
+      <div id="impProgCurrent" class="note" style="margin:4px 0;word-break:break-all"></div>
+      <div id="impProgSummary" class="imp-summary-list"></div>
+    </div>
+
+    <p class="error" id="impError" style="margin:6px 0 0"></p>
+    <footer style="margin-top:10px">
+      <button type="button" id="impCancelJobBtn" hidden>⏹ Cancel Import</button>
+      <button type="button" data-close>Close</button>
+      <button type="button" id="impStartBtn" class="primary" disabled>Start Import</button>
+    </footer>
+  </div>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>

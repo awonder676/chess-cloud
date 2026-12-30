@@ -1,0 +1,175 @@
+<#
+.SYNOPSIS
+  Build and package a clean, portable Windows x64 release of Talon from an explicit allowlist.
+
+.DESCRIPTION
+  Stages only required application executables, web UI assets, documentation, and import scripts
+  into dist/Talon-v<Version>-windows-x64/, verifies that no personal chess data, databases,
+  credentials, settings, or development artifacts are present, and produces a release .zip archive.
+
+.EXAMPLE
+  .\scripts\package-release.ps1
+  .\scripts\package-release.ps1 -Version 0.1.0 -SkipBuild
+#>
+param(
+  [string]$Version = "",
+  [switch]$SkipBuild,
+  [switch]$Portable
+)
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+if (-not $Version) {
+  $cargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+  if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+    $Version = $Matches[1]
+  } else {
+    $Version = "0.1.0"
+  }
+}
+
+if (-not $SkipBuild) {
+  Write-Host "Building release binaries..." -ForegroundColor Cyan
+  Push-Location $RepoRoot
+  try {
+    cargo build --release -p chess-cloud-bridge -p chess-cloud-cli
+    if ($LASTEXITCODE -ne 0) { throw "Workspace release build failed." }
+
+    Push-Location (Join-Path $RepoRoot "crates\chess-cloud-desktop")
+    try {
+      cargo build --release
+      if ($LASTEXITCODE -ne 0) { throw "Desktop launcher release build failed." }
+    } finally {
+      Pop-Location
+    }
+  } finally {
+    Pop-Location
+  }
+}
+
+$desktopExe = Join-Path $RepoRoot "crates\chess-cloud-desktop\target\release\chess-cloud.exe"
+$bridgeExe  = Join-Path $RepoRoot "target\release\chess-cloud-bridge.exe"
+$cliExe     = Join-Path $RepoRoot "target\release\chess-cloud.exe"
+
+foreach ($reqBin in @($desktopExe, $bridgeExe, $cliExe)) {
+  if (-not (Test-Path $reqBin)) {
+    throw "Required release binary not found: $reqBin (run without -SkipBuild to compile)."
+  }
+}
+
+$pkgName = "Talon-v$Version-windows-x64"
+$distDir = Join-Path $RepoRoot "dist"
+$stageDir = Join-Path $distDir $pkgName
+$zipPath = Join-Path $distDir "$pkgName.zip"
+
+if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+if (Test-Path $zipPath)  { Remove-Item $zipPath -Force }
+
+New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stageDir "web\pieces") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stageDir "scripts") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stageDir "data\MyWork") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stageDir "engines") -Force | Out-Null
+
+# 1. Explicit Allowlist: Executables
+Copy-Item $desktopExe (Join-Path $stageDir "Talon.exe")
+Copy-Item $bridgeExe  (Join-Path $stageDir "chess-cloud-bridge.exe")
+Copy-Item $cliExe     (Join-Path $stageDir "chess-cloud-cli.exe")
+
+# 2. Explicit Allowlist: Web UI Static Assets
+$webAllowlist = @(
+  "index.html",
+  "app.js",
+  "styles.css",
+  "chess.js",
+  "study.js",
+  "icon.svg",
+  "logo.png",
+  "pieces.svg",
+  "talon.ico"
+)
+foreach ($f in $webAllowlist) {
+  $src = Join-Path $RepoRoot "web\$f"
+  if (-not (Test-Path $src)) { throw "Required web asset missing: $src" }
+  Copy-Item $src (Join-Path $stageDir "web\$f")
+}
+$pieceFiles = Get-ChildItem (Join-Path $RepoRoot "web\pieces") -Filter "*.svg" -File
+if ($pieceFiles.Count -lt 12) {
+  throw "Expected 12 piece SVGs in web/pieces, found $($pieceFiles.Count)."
+}
+foreach ($pf in $pieceFiles) {
+  Copy-Item $pf.FullName (Join-Path $stageDir "web\pieces\$($pf.Name)")
+}
+
+# 3. Explicit Allowlist: Documentation & Import Utilities
+foreach ($doc in @("README.md", "GUIDE.md", "LICENSE")) {
+  $src = Join-Path $RepoRoot $doc
+  if (Test-Path $src) {
+    Copy-Item $src (Join-Path $stageDir $doc)
+  }
+}
+Copy-Item (Join-Path $RepoRoot "scripts\convert-cbh-folder.ps1") (Join-Path $stageDir "scripts\convert-cbh-folder.ps1")
+
+# 4. Sanitized Starter Placeholders
+Set-Content -Path (Join-Path $stageDir "data\MyWork\PUT_YOUR_PGNS_HERE.txt") -Encoding UTF8 -Value @(
+  "Place your personal .pgn repertoire or game files in this folder (or create new ones inside Talon)."
+  "To convert existing ChessBase .cbh/.2cbh databases, see GUIDE.md."
+)
+Set-Content -Path (Join-Path $stageDir "engines\PUT_STOCKFISH_HERE.txt") -Encoding UTF8 -Value @(
+  "Optional: Place stockfish.exe (and/or lc0.exe + .pb.gz weights) in this folder for local engine analysis."
+  "Talon detects engines here automatically on launch."
+)
+if ($Portable) {
+  Set-Content -Path (Join-Path $stageDir "portable.txt") -Encoding UTF8 -Value "Portable mode enabled: Talon stores data and WebView cache inside ./data."
+}
+
+# 5. Automated Hygiene Verification
+Write-Host "Verifying staged release hygiene..." -ForegroundColor Cyan
+$forbiddenExtensions = @(
+  ".pgn", ".cbh", ".2cbh", ".cbg", ".cbp", ".cbt", ".cba", ".cbv",
+  ".cbj", ".cbc", ".cbs", ".cbl", ".cbo", ".cbm", ".cbf",
+  ".bin", ".idx", ".dir", ".post", ".raw",
+  ".pdb", ".log", ".tmp", ".pem", ".key", ".pb.gz", ".nnue"
+)
+$forbiddenNames = @(
+  ".vast_api_key", "vast_lifecycle.json", ".env", ".env.local", "desktop_settings.json",
+  "meta.json", "id_rsa", "id_ed25519"
+)
+$forbiddenDirs = @(".git", "target", "node_modules")
+
+$violations = @()
+Get-ChildItem -Path $stageDir -Recurse -Force | ForEach-Object {
+  $rel = $_.FullName.Substring($stageDir.Length).TrimStart('\')
+  if ($_.PSIsContainer) {
+    if ($forbiddenDirs -contains $_.Name.ToLowerInvariant()) {
+      $violations += "Forbidden directory: $rel"
+    }
+  } else {
+    $lowerName = $_.Name.ToLowerInvariant()
+    $lowerExt  = $_.Extension.ToLowerInvariant()
+    if ($forbiddenNames -contains $lowerName) {
+      $violations += "Forbidden file: $rel"
+    }
+    foreach ($ext in $forbiddenExtensions) {
+      if ($lowerName.EndsWith($ext)) {
+        $violations += "Forbidden extension ($ext): $rel"
+        break
+      }
+    }
+  }
+}
+
+if ($violations.Count -gt 0) {
+  Remove-Item $stageDir -Recurse -Force
+  throw "Release hygiene check FAILED:`n - " + ($violations -join "`n - ")
+}
+
+# 6. Create Release Zip Archive
+Write-Host "Creating $zipPath ..." -ForegroundColor Cyan
+Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+$zipSizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+Write-Host "Release package created and verified: $zipPath ($zipSizeMb MB)" -ForegroundColor Green

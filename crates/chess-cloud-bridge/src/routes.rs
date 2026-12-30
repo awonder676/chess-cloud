@@ -1,4 +1,5 @@
 use crate::engine::{EngineLaunchConfig, UciEngine};
+use crate::import_jobs;
 use crate::mywork;
 use crate::vast;
 use crate::watchdog::SessionWatchdog;
@@ -36,9 +37,13 @@ pub struct AppState {
     pub lc0_weights_dir: PathBuf,
     pub sf_hash_mb: u64,
     pub lc0: Arc<UciEngine>,
-    pub db: Option<Arc<DbReader>>,
+    pub db: Arc<std::sync::RwLock<Option<Arc<DbReader>>>>,
+    pub data_dir: PathBuf,
     pub mywork_dir: PathBuf,
     pub mywork_index: Arc<mywork::MyWorkIndex>,
+    pub import_jobs: Arc<import_jobs::ImportJobManager>,
+    pub bind_port: u16,
+    pub instance_token: Option<String>,
     pub current_position: Arc<Mutex<CurrentPosition>>,
     pub lc0_contempt: Arc<Mutex<ContemptProfile>>,
     pub watchdog: SessionWatchdog,
@@ -59,9 +64,14 @@ pub struct CurrentPosition {
     pub lc0_multipv: u32,
     pub depth: Option<u32>,
     pub movetime_ms: Option<u64>,
+    pub search_id: Option<u64>,
 }
 
 impl AppState {
+    pub fn current_db(&self) -> Option<Arc<DbReader>> {
+        self.db.read().ok().and_then(|g| g.clone())
+    }
+
     pub async fn status(&self) -> BridgeStatus {
         let pos = self.current_position.lock().await.clone();
         BridgeStatus {
@@ -173,6 +183,14 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         HeaderValue::from_static("http://127.0.0.1:8788"),
         HeaderValue::from_static("http://localhost:8788"),
     ];
+    if state.bind_port != 8787 && state.bind_port != 8788 && state.bind_port != 0 {
+        if let Ok(hv) = HeaderValue::from_str(&format!("http://127.0.0.1:{}", state.bind_port)) {
+            allowed.push(hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&format!("http://localhost:{}", state.bind_port)) {
+            allowed.push(hv);
+        }
+    }
     if let Ok(extra) = std::env::var("ALLOWED_ORIGIN") {
         for part in extra.split(',') {
             if let Ok(hv) = HeaderValue::from_str(part.trim()) {
@@ -187,6 +205,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
 
     let mut app = Router::new()
         .route("/health", get(health))
+        .route("/api/talon/identity", get(get_talon_identity))
         .route("/status", get(get_status))
         .route("/profiles", get(get_profiles))
         .route("/analyze", post(post_analyze))
@@ -204,6 +223,9 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/db/status", get(get_db_status))
         .route("/api/db/lookup", get(get_db_lookup))
         .route("/api/db/browse", get(get_db_browse))
+        .route("/api/db/players", get(get_db_players))
+        .route("/api/db/prepare", get(get_db_prepare))
+        .route("/api/db/snippets", post(post_db_snippets))
         .route("/api/db/game/{id}", get(get_db_game))
         .route("/api/mywork/tree", get(get_mywork_tree))
         .route("/api/mywork/folder", post(post_mywork_folder))
@@ -213,12 +235,23 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/mywork/delete-games", post(post_mywork_delete_games))
         .route("/api/mywork/games", get(get_mywork_games))
         .route("/api/mywork/game", get(get_mywork_game))
+        .route("/api/mywork/players", get(get_mywork_players))
+        .route("/api/mywork/prepare", get(get_mywork_prepare))
+        .route("/api/mywork/snippets", post(post_mywork_snippets))
         .route("/api/mywork/item", delete(delete_mywork_item))
         .route("/api/mywork/search", get(get_mywork_search))
         .route("/api/mywork/rename", post(post_mywork_rename))
         .route("/api/mywork/trash", get(get_mywork_trash).post(post_mywork_trash).delete(delete_mywork_trash))
         .route("/api/mywork/trash/restore", post(post_mywork_trash_restore))
         .route("/api/mywork/import-online", post(post_mywork_import_online))
+        .route("/api/import/suggestions", get(get_import_suggestions))
+        .route("/api/import/pick", post(post_import_pick))
+        .route("/api/import/scan", post(post_import_scan))
+        .route("/api/import/start", post(post_import_start))
+        .route("/api/import/job/{id}", get(get_import_job))
+        .route("/api/import/job/{id}/cancel", post(post_import_job_cancel))
+        .route("/api/import/attach-ref-db", post(post_import_attach_ref_db))
+        .route("/api/import/open-workspace", post(post_import_open_workspace))
         .route("/api/desktop-settings", get(get_desktop_settings).post(post_desktop_settings))
         .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
         .route("/api/vast/offers", post(post_vast_offers))
@@ -247,6 +280,20 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn get_talon_identity(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let canonical_data = std::fs::canonicalize(&state.data_dir)
+        .unwrap_or_else(|_| state.data_dir.clone());
+    Json(serde_json::json!({
+        "app": "talon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "port": state.bind_port,
+        "data_dir": canonical_data.to_string_lossy(),
+        "mywork_dir": state.mywork_dir.to_string_lossy(),
+        "db_attached": state.current_db().is_some(),
+    }))
 }
 
 async fn get_status(
@@ -290,6 +337,7 @@ async fn post_analyze(
         pos.lc0_multipv = lc0_multipv;
         pos.depth = req.depth;
         pos.movetime_ms = req.movetime_ms;
+        pos.search_id = req.search_id;
     }
 
     let want_sf = engines.contains(&EngineId::Stockfish);
@@ -306,6 +354,7 @@ async fn post_analyze(
                 sf_multipv,
                 req.depth,
                 req.movetime_ms,
+                req.search_id,
             )
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -322,6 +371,7 @@ async fn post_analyze(
                 lc0_multipv,
                 req.depth,
                 req.movetime_ms,
+                req.search_id,
             )
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -365,7 +415,7 @@ async fn post_engine_unload(
             let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
             let _ = state
                 .stockfish
-                .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+                .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms, pos.search_id)
                 .await;
         }
     }
@@ -397,6 +447,10 @@ async fn post_stop(
 
     let _ = state.stockfish.stop().await;
     let _ = state.lc0.stop().await;
+    let eng_b = state.stockfish_b.lock().await.clone();
+    if let Some(b) = eng_b {
+        let _ = b.stop().await;
+    }
     Ok(Json(state.status().await))
 }
 
@@ -467,7 +521,7 @@ async fn post_engine_options(
             EngineId::StockfishB => 3,
         };
         let _ = eng
-            .start_analysis(pos.fen.as_deref(), &pos.moves, mpv, pos.depth, pos.movetime_ms)
+            .start_analysis(pos.fen.as_deref(), &pos.moves, mpv, pos.depth, pos.movetime_ms, pos.search_id)
             .await;
     }
 
@@ -482,6 +536,8 @@ struct CompareAnalyzeRequest {
     multipv: Option<u32>,
     depth: Option<u32>,
     total_threads: Option<u64>,
+    #[serde(default)]
+    search_id: Option<u64>,
 }
 
 async fn ensure_stockfish_b(state: &AppState, half_threads: u64, multipv: u32) -> Arc<UciEngine> {
@@ -489,24 +545,22 @@ async fn ensure_stockfish_b(state: &AppState, half_threads: u64, multipv: u32) -
     if let Some(existing) = guard.as_ref() {
         return existing.clone();
     }
-    let half_hash = (state.sf_hash_mb / 2).max(128);
-    let eng = Arc::new(
-        UciEngine::spawn(
-            EngineLaunchConfig {
-                id: EngineId::StockfishB,
-                binary: state.sf_bin.clone(),
-                args: vec![],
-                init_options: vec![
-                    ("Threads".to_string(), half_threads.to_string()),
-                    ("Hash".to_string(), half_hash.to_string()),
-                    ("MultiPV".to_string(), multipv.clamp(1, 10).to_string()),
-                    ("UCI_ShowWDL".to_string(), "true".to_string()),
-                ],
-            },
-            state.events.clone(),
-        )
-        .await,
-    );
+    let half_hash = (state.sf_hash_mb / 2).max(32);
+    // Use new_lazy so we NEVER hold `state.stockfish_b` lock across process spawn or UCI handshake!
+    let eng = Arc::new(UciEngine::new_lazy(
+        EngineLaunchConfig {
+            id: EngineId::StockfishB,
+            binary: state.sf_bin.clone(),
+            args: vec![],
+            init_options: vec![
+                ("Threads".to_string(), half_threads.to_string()),
+                ("Hash".to_string(), half_hash.to_string()),
+                ("MultiPV".to_string(), multipv.clamp(1, 10).to_string()),
+                ("UCI_ShowWDL".to_string(), "true".to_string()),
+            ],
+        },
+        state.events.clone(),
+    ));
     *guard = Some(eng.clone());
     eng
 }
@@ -536,7 +590,7 @@ async fn post_compare_start(
         let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
         let _ = state
             .stockfish
-            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms, pos.search_id)
             .await;
     }
 
@@ -545,7 +599,7 @@ async fn post_compare_start(
         .set_options(&[("Threads".to_string(), sf_b.to_string())], None)
         .await;
     let _ = eng_b
-        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None)
+        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None, req.search_id)
         .await;
 
     info!(sf_a, sf_b, lc0_t, "Compare mode started with balanced multi-engine CPU budget");
@@ -566,7 +620,7 @@ async fn post_compare_analyze(
     let mpv = req.multipv.unwrap_or(3).clamp(1, 10);
     let eng_b = ensure_stockfish_b(&state, half, mpv).await;
     let _ = eng_b
-        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None)
+        .start_analysis(req.fen.as_deref(), &req.moves, mpv, req.depth, None, req.search_id)
         .await;
 
     Ok(Json(serde_json::json!({ "ok": true, "threads_each": half })))
@@ -581,8 +635,7 @@ async fn post_compare_stop(
         .map_err(|s| (s, "unauthorized".to_string()))?;
 
     if let Some(eng_b) = state.stockfish_b.lock().await.take() {
-        let _ = eng_b.stop().await;
-        // Dropping `eng_b` kills the child process via kill_on_drop(true)
+        eng_b.unload().await;
     }
 
     let sf_was_running = state.stockfish.is_running().await;
@@ -593,7 +646,7 @@ async fn post_compare_stop(
         let a_mpv = if pos.stockfish_multipv == 0 { 3 } else { pos.stockfish_multipv };
         let _ = state
             .stockfish
-            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms)
+            .start_analysis(pos.fen.as_deref(), &pos.moves, a_mpv, pos.depth, pos.movetime_ms, pos.search_id)
             .await;
     }
 
@@ -693,6 +746,7 @@ async fn post_lc0_contempt(
                 multipv,
                 pos.depth,
                 pos.movetime_ms,
+                pos.search_id,
             )
             .await
         {
@@ -729,6 +783,16 @@ async fn post_shutdown(
     body: Option<Json<ShutdownRequest>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.check_auth(&headers, None)?;
+    if let Some(expected) = state.instance_token.as_deref() {
+        if let Some(provided) = headers
+            .get("x-talon-instance-token")
+            .and_then(|v| v.to_str().ok())
+        {
+            if provided != expected {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
     let destroy_vast = body.map(|b| b.destroy_vast_instance).unwrap_or(true);
     *state.destroy_vast_on_shutdown.lock().await = destroy_vast;
     state
@@ -758,7 +822,7 @@ async fn get_db_status(
     headers: HeaderMap,
 ) -> Result<Json<chess_cloud_db::DbMeta>, StatusCode> {
     state.check_auth(&headers, None)?;
-    let Some(db) = state.db.as_ref() else {
+    let Some(db) = state.current_db() else {
         return Err(StatusCode::NOT_FOUND);
     };
     Ok(Json(db.meta.clone()))
@@ -772,7 +836,7 @@ async fn get_db_lookup(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.db.clone() else {
+    let Some(db) = state.current_db() else {
         return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
     };
     let filter = CategoryFilter {
@@ -830,7 +894,7 @@ async fn get_db_browse(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.db.clone() else {
+    let Some(db) = state.current_db() else {
         return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
     };
     let filter = CategoryFilter {
@@ -870,7 +934,7 @@ async fn get_db_game(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.db.clone() else {
+    let Some(db) = state.current_db() else {
         return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
     };
     let pgn = tokio::task::spawn_blocking(move || db.game_pgn(id))
@@ -878,6 +942,217 @@ async fn get_db_game(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(serde_json::json!({ "id": id, "pgn": pgn })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DbPlayersQuery {
+    q: Option<String>,
+    min_games: Option<u32>,
+    sort: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn get_db_players(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DbPlayersQuery>,
+) -> Result<Json<chess_cloud_db::PlayersResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.current_db() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let min_games = q.min_games.unwrap_or(1);
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let resp = tokio::task::spawn_blocking(move || {
+        db.search_players(q.q.as_deref(), min_games, q.sort.as_deref(), offset, limit)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct DbPrepareQuery {
+    fen: String,
+    player_ids: Option<String>,
+    players: Option<String>,
+    color: Option<String>,
+    include: Option<String>,
+    exclude: Option<String>,
+    min_elo: Option<u16>,
+    min_year: Option<u16>,
+    max_year: Option<u16>,
+    limit: Option<usize>,
+}
+
+async fn get_db_prepare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DbPrepareQuery>,
+) -> Result<Json<chess_cloud_db::PrepareResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.current_db() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let player_ids: Vec<u32> = q
+        .player_ids
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .collect();
+    let player_names: Vec<String> = q
+        .players
+        .as_deref()
+        .unwrap_or("")
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let color = q.color.unwrap_or_else(|| "white".to_string());
+    let filter = CategoryFilter {
+        include: q.include.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0),
+        exclude: q.exclude.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0)
+            | CategoryFlags::FICS,
+        min_elo: q.min_elo.unwrap_or(0),
+        min_year: q.min_year.unwrap_or(0),
+        max_year: q.max_year.unwrap_or(0),
+    };
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let fen = q.fen;
+    let resp = tokio::task::spawn_blocking(move || {
+        db.prepare_lookup(&fen, &player_ids, &player_names, &color, &filter, limit)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct DbSnippetsReq {
+    game_ids: Vec<u32>,
+    from_fen: Option<String>,
+    plies: Option<usize>,
+}
+
+async fn post_db_snippets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DbSnippetsReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(db) = state.current_db() else {
+        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
+    };
+    let plies = req.plies.unwrap_or(14);
+    let snippets = tokio::task::spawn_blocking(move || {
+        db.game_snippets(&req.game_ids, req.from_fen.as_deref(), plies)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "snippets": snippets })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkPlayersQuery {
+    path: String,
+    q: Option<String>,
+    sort: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn get_mywork_players(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkPlayersQuery>,
+) -> Result<Json<chess_cloud_db::PlayersResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = state.mywork_dir.clone();
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(150).clamp(1, 500);
+    let resp = tokio::task::spawn_blocking(move || {
+        mywork::list_players_in_pgn(&dir, &q.path, q.q.as_deref(), q.sort.as_deref(), offset, limit)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkPrepareQuery {
+    path: String,
+    fen: String,
+    players: Option<String>,
+    color: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_mywork_prepare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MyWorkPrepareQuery>,
+) -> Result<Json<chess_cloud_db::PrepareResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = state.mywork_dir.clone();
+    let player_names: Vec<String> = q
+        .players
+        .as_deref()
+        .unwrap_or("")
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let color = q.color.unwrap_or_else(|| "white".to_string());
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let resp = tokio::task::spawn_blocking(move || {
+        mywork::prepare_in_pgn(&dir, &q.path, &q.fen, &player_names, &color, limit)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct MyWorkSnippetsReq {
+    path: String,
+    game_indices: Vec<usize>,
+    from_fen: Option<String>,
+    plies: Option<usize>,
+}
+
+async fn post_mywork_snippets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MyWorkSnippetsReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = state.mywork_dir.clone();
+    let plies = req.plies.unwrap_or(14);
+    let snippets = tokio::task::spawn_blocking(move || {
+        mywork::snippets_in_pgn(&dir, &req.path, &req.game_indices, req.from_fen.as_deref(), plies)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "snippets": snippets })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -907,6 +1182,8 @@ struct MyWorkReplaceGameReq {
     path: String,
     index: usize,
     pgn: String,
+    #[serde(default)]
+    expected_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -919,6 +1196,8 @@ struct MyWorkDeleteGamesReq {
 struct MyWorkSearchQuery {
     fen: String,
     path: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn get_mywork_tree(
@@ -981,15 +1260,16 @@ async fn post_mywork_file(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let root = state.mywork_dir.clone();
-    let saved = tokio::task::spawn_blocking(move || mywork::save_pgn(&root, &req.path, &req.pgn))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (saved, fingerprint) =
+        tokio::task::spawn_blocking(move || mywork::save_pgn(&root, &req.path, &req.pgn))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let idx_ref = Arc::clone(&state.mywork_index);
     let root_bg = state.mywork_dir.clone();
     let saved_bg = saved.clone();
     tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
-    Ok(Json(serde_json::json!({ "path": saved, "index": 0 })))
+    Ok(Json(serde_json::json!({ "path": saved, "index": 0, "fingerprint": fingerprint })))
 }
 
 async fn post_mywork_append(
@@ -1001,7 +1281,7 @@ async fn post_mywork_append(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let root = state.mywork_dir.clone();
-    let (saved, index) =
+    let (saved, index, fingerprint) =
         tokio::task::spawn_blocking(move || mywork::append_pgn(&root, &req.path, &req.pgn))
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1010,7 +1290,7 @@ async fn post_mywork_append(
     let root_bg = state.mywork_dir.clone();
     let saved_bg = saved.clone();
     tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
-    Ok(Json(serde_json::json!({ "path": saved, "index": index })))
+    Ok(Json(serde_json::json!({ "path": saved, "index": index, "fingerprint": fingerprint })))
 }
 
 async fn post_mywork_replace_game(
@@ -1022,17 +1302,30 @@ async fn post_mywork_replace_game(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let root = state.mywork_dir.clone();
-    let (saved, index) = tokio::task::spawn_blocking(move || {
-        mywork::replace_game_in_pgn(&root, &req.path, req.index, &req.pgn)
+    let (saved, index, fingerprint) = tokio::task::spawn_blocking(move || {
+        mywork::replace_game_in_pgn(
+            &root,
+            &req.path,
+            req.index,
+            &req.pgn,
+            req.expected_fingerprint.as_deref(),
+        )
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        if let Some(stripped) = msg.strip_prefix("CONFLICT: ") {
+            (StatusCode::CONFLICT, stripped.to_string())
+        } else {
+            (StatusCode::BAD_REQUEST, msg)
+        }
+    })?;
     let idx_ref = Arc::clone(&state.mywork_index);
     let root_bg = state.mywork_dir.clone();
     let saved_bg = saved.clone();
     tokio::task::spawn_blocking(move || idx_ref.reindex_file(&root_bg, &saved_bg));
-    Ok(Json(serde_json::json!({ "path": saved, "index": index })))
+    Ok(Json(serde_json::json!({ "path": saved, "index": index, "fingerprint": fingerprint })))
 }
 
 async fn post_mywork_delete_games(
@@ -1093,7 +1386,13 @@ async fn get_mywork_game(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "path": q.path, "index": idx, "pgn": pgn })))
+    let fingerprint = mywork::game_fingerprint(&pgn);
+    Ok(Json(serde_json::json!({
+        "path": q.path,
+        "index": idx,
+        "pgn": pgn,
+        "fingerprint": fingerprint,
+    })))
 }
 
 async fn delete_mywork_item(
@@ -1129,17 +1428,19 @@ async fn get_mywork_search(
     let idx_ref = Arc::clone(&state.mywork_index);
     let fen = q.fen.clone();
     let filter_path = q.path.clone().filter(|s| !s.trim().is_empty());
-    let (mut hits, ready, indexed_games) = tokio::task::spawn_blocking(move || idx_ref.lookup_fen(&fen))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    if let Some(fp) = filter_path {
-        hits.retain(|h| h.path.eq_ignore_ascii_case(&fp));
-    }
+    let limit = q.limit.map(|l| l.clamp(1, 5000));
+    let res = tokio::task::spawn_blocking(move || {
+        idx_ref.lookup_fen_filtered(&fen, filter_path.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(serde_json::json!({
-        "hits": hits,
-        "ready": ready,
-        "indexed_games": indexed_games,
+        "hits": res.hits,
+        "total_hits": res.total_hits,
+        "next_moves": res.next_moves,
+        "ready": res.ready,
+        "indexed_games": res.indexed_games,
     })))
 }
 
@@ -1530,20 +1831,7 @@ async fn post_mywork_import_online(
         let idx_ref = Arc::clone(&state.mywork_index);
         let pgns_to_add: Vec<String> = collected.into_iter().map(|(_, p, _)| p).collect();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let existing = mywork::read_pgn(&root_for_write, &path_for_write).unwrap_or_default();
-            let mut combined = String::with_capacity(existing.len() + pgns_to_add.len() * 800);
-            if !existing.trim().is_empty() {
-                combined.push_str(existing.trim_end());
-                combined.push_str("\n\n");
-            }
-            for (i, p) in pgns_to_add.iter().enumerate() {
-                if i > 0 {
-                    combined.push_str("\n\n");
-                }
-                combined.push_str(p.trim());
-            }
-            combined.push('\n');
-            let _ = mywork::save_pgn(&root_for_write, &path_for_write, &combined)?;
+            let _ = mywork::append_pgns_batch(&root_for_write, &path_for_write, &pgns_to_add)?;
             idx_ref.reindex_file(&root_for_write, &path_for_write);
             Ok(())
         })
@@ -1561,12 +1849,26 @@ async fn post_mywork_import_online(
     })))
 }
 
-#[derive(Debug, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 struct DesktopSettings {
     #[serde(default)]
     disable_gpu: bool,
     #[serde(default = "default_sf_hash_mb")]
     stockfish_hash_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stockfish_threads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stockfish_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lc0_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lc0_weights: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lc0_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mywork_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    db_dir: Option<String>,
 }
 
 fn default_sf_hash_mb() -> u32 {
@@ -1578,15 +1880,19 @@ impl Default for DesktopSettings {
         Self {
             disable_gpu: false,
             stockfish_hash_mb: 128,
+            stockfish_threads: None,
+            stockfish_bin: None,
+            lc0_bin: None,
+            lc0_weights: None,
+            lc0_backend: None,
+            mywork_dir: None,
+            db_dir: None,
         }
     }
 }
 
-fn desktop_settings_path(mywork_dir: &std::path::Path) -> std::path::PathBuf {
-    mywork_dir
-        .parent()
-        .unwrap_or(mywork_dir)
-        .join("desktop_settings.json")
+fn desktop_settings_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("desktop_settings.json")
 }
 
 async fn get_desktop_settings(
@@ -1596,7 +1902,7 @@ async fn get_desktop_settings(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let p = desktop_settings_path(&state.mywork_dir);
+    let p = desktop_settings_path(&state.data_dir);
     let settings = std::fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str::<DesktopSettings>(&s).ok())
@@ -1607,21 +1913,47 @@ async fn get_desktop_settings(
 async fn post_desktop_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut req): Json<DesktopSettings>,
+    Json(req): Json<DesktopSettings>,
 ) -> Result<Json<DesktopSettings>, (StatusCode, String)> {
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    req.stockfish_hash_mb = req.stockfish_hash_mb.clamp(16, 4096);
-    let p = desktop_settings_path(&state.mywork_dir);
+    let p = desktop_settings_path(&state.data_dir);
+    let mut merged = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DesktopSettings>(&s).ok())
+        .unwrap_or_default();
+    merged.disable_gpu = req.disable_gpu;
+    merged.stockfish_hash_mb = req.stockfish_hash_mb.clamp(16, 4096);
+    if req.stockfish_threads.is_some() {
+        merged.stockfish_threads = req.stockfish_threads;
+    }
+    if req.stockfish_bin.is_some() {
+        merged.stockfish_bin = req.stockfish_bin;
+    }
+    if req.lc0_bin.is_some() {
+        merged.lc0_bin = req.lc0_bin;
+    }
+    if req.lc0_weights.is_some() {
+        merged.lc0_weights = req.lc0_weights;
+    }
+    if req.lc0_backend.is_some() {
+        merged.lc0_backend = req.lc0_backend;
+    }
+    if req.mywork_dir.is_some() {
+        merged.mywork_dir = req.mywork_dir;
+    }
+    if req.db_dir.is_some() {
+        merged.db_dir = req.db_dir;
+    }
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let body = serde_json::to_string_pretty(&req)
+    let body = serde_json::to_string_pretty(&merged)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     std::fs::write(&p, body)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(req))
+    Ok(Json(merged))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1701,10 +2033,12 @@ async fn get_vast_config(
     let key = vast::load_api_key(state.vast_api_key.as_deref(), &state.mywork_dir);
     let mut t = state.vast_tunnel.lock().await;
     let running = t.is_running();
+    let pending_cleanup = t.pending_cleanup_records();
     Ok(Json(serde_json::json!({
         "configured": key.is_some(),
         "masked_key": key.as_deref().map(vast::mask_api_key),
         "default_image": vast::DEFAULT_CLOUD_IMAGE,
+        "pending_cleanup": pending_cleanup,
         "tunnel": {
             "running": running,
             "ssh_host": t.ssh_host,
@@ -1767,8 +2101,10 @@ async fn get_vast_instances(
     let mut t = state.vast_tunnel.lock().await;
     let running = t.is_running();
     let last_error = t.last_error_string();
+    let pending_cleanup = t.pending_cleanup_records();
     Ok(Json(serde_json::json!({
         "instances": instances,
+        "pending_cleanup": pending_cleanup,
         "tunnel": {
             "running": running,
             "ssh_host": t.ssh_host,
@@ -1815,50 +2151,91 @@ async fn post_vast_rent(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    // Track rented instance for local auto-destroy on app exit & synced safety timeout
+    // Track rented instance in persistent ledger for auto-destroy on timeout or app exit.
     if let Some(cid) = res.get("new_contract").and_then(|v| v.as_u64()) {
         let mins = req.auto_shutdown_minutes.unwrap_or(60).clamp(5, 360);
+        let deadline = Utc::now() + chrono::Duration::minutes(mins as i64);
         {
             let mut t = state.vast_tunnel.lock().await;
-            if !t.managed_instances.contains(&cid) {
-                t.managed_instances.push(cid);
-            }
-            t.managed_deadlines
-                .insert(cid, Some(Utc::now() + chrono::Duration::minutes(mins as i64)));
+            t.register_rented(cid, Some(deadline), &state.data_dir);
         }
         let state_bg = state.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                let action = {
-                    let t = state_bg.vast_tunnel.lock().await;
-                    if !t.managed_instances.contains(&cid) {
-                        None // No longer managed (destroyed/stopped)
-                    } else {
-                        match t.managed_deadlines.get(&cid).copied() {
-                            Some(Some(deadline)) if Utc::now() >= deadline => Some(true),
-                            _ => Some(false), // Still waiting or paused in Manual mode
+                let should_destroy = {
+                    let mut t = state_bg.vast_tunnel.lock().await;
+                    let Some(rec) = t.managed.get(&cid) else {
+                        break; // Confirmed destroyed or no longer tracked
+                    };
+                    if t.in_flight_ops.contains(&cid) {
+                        false
+                    } else if rec.pending_destroy {
+                        t.in_flight_ops.insert(cid);
+                        true
+                    } else if rec.mode == vast::ManagedMode::Auto {
+                        if let Some(dl) = rec.deadline {
+                            if Utc::now() >= dl {
+                                t.in_flight_ops.insert(cid);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
                         }
+                    } else {
+                        // Manual or StoppedSaved: never auto-destroy on timer!
+                        false
                     }
                 };
-                match action {
-                    None => break,
-                    Some(false) => continue,
-                    Some(true) => {
-                        if let Some(k) = vast::load_api_key(
-                            state_bg.vast_api_key.as_deref(),
-                            &state_bg.mywork_dir,
-                        ) {
-                            warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
-                            let _ = vast::destroy_instance(&k, cid).await;
-                        }
+                if !should_destroy {
+                    continue;
+                }
+                let Some(k) = vast::load_api_key(
+                    state_bg.vast_api_key.as_deref(),
+                    &state_bg.mywork_dir,
+                ) else {
+                    let msg = format!(
+                        "Auto-destroy skipped for Vast.ai #{cid}: API key missing"
+                    );
+                    warn!(instance_id = cid, "{msg}");
+                    let mut t = state_bg.vast_tunnel.lock().await;
+                    t.in_flight_ops.remove(&cid);
+                    t.mark_destroy_failed(cid, msg.clone(), &state_bg.data_dir);
+                    let _ = state_bg.events.send(BridgeEvent::Error {
+                        engine: None,
+                        message: msg,
+                    });
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    continue;
+                };
+
+                warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
+                match vast::destroy_instance(&k, cid).await {
+                    Ok(_) => {
                         let mut t = state_bg.vast_tunnel.lock().await;
-                        t.managed_instances.retain(|&x| x != cid);
-                        t.managed_deadlines.remove(&cid);
+                        t.in_flight_ops.remove(&cid);
+                        t.confirm_destroyed(cid, &state_bg.data_dir);
                         if t.instance_id == Some(cid) {
                             t.disconnect().await;
                         }
                         break;
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Auto-destroy failed for Vast.ai #{cid} (still tracked for cleanup): {err}"
+                        );
+                        warn!(instance_id = cid, error = %err, "Timer auto-destroy failed; retaining in ledger");
+                        let mut t = state_bg.vast_tunnel.lock().await;
+                        t.in_flight_ops.remove(&cid);
+                        t.mark_destroy_failed(cid, err.to_string(), &state_bg.data_dir);
+                        let _ = state_bg.events.send(BridgeEvent::Error {
+                            engine: None,
+                            message: msg,
+                        });
+                        // Back off before retrying so we don't spam the provider
+                        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
                     }
                 }
             }
@@ -1887,30 +2264,31 @@ async fn post_vast_instance_timer(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let mut t = state.vast_tunnel.lock().await;
-    if !t.managed_instances.contains(&id) {
+    let Some(rec) = t.managed.get_mut(&id) else {
         return Ok(Json(serde_json::json!({ "ok": true, "managed": false })));
-    }
+    };
     let now = Utc::now();
     if req.enabled == Some(false) {
-        t.managed_deadlines.insert(id, None);
+        rec.mode = vast::ManagedMode::Manual;
+        rec.deadline = None;
     } else if let Some(add_mins) = req.extend_minutes {
-        let base = t
-            .managed_deadlines
-            .get(&id)
-            .and_then(|d| *d)
-            .map(|d| d.max(now))
-            .unwrap_or(now);
+        let base = rec.deadline.map(|d| d.max(now)).unwrap_or(now);
         let next = base + chrono::Duration::minutes(add_mins.clamp(1, 720) as i64);
-        t.managed_deadlines.insert(id, Some(next));
+        rec.mode = vast::ManagedMode::Auto;
+        rec.deadline = Some(next);
     } else if req.enabled == Some(true) || req.minutes.is_some() {
         let mins = req.minutes.unwrap_or(60).clamp(5, 720);
-        t.managed_deadlines
-            .insert(id, Some(now + chrono::Duration::minutes(mins as i64)));
+        rec.mode = vast::ManagedMode::Auto;
+        rec.deadline = Some(now + chrono::Duration::minutes(mins as i64));
     }
-    let deadline = t.managed_deadlines.get(&id).and_then(|d| *d);
+    rec.updated_at = now;
+    let deadline = rec.deadline;
+    let mode = rec.mode;
+    t.persist_ledger(&state.data_dir);
     Ok(Json(serde_json::json!({
         "ok": true,
         "managed": true,
+        "mode": mode,
         "deadline": deadline
     })))
 }
@@ -1927,6 +2305,10 @@ async fn post_vast_start(
     let res = vast::set_instance_state(&key, id, "running")
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    {
+        let mut t = state.vast_tunnel.lock().await;
+        t.mark_started(id, 60, &state.data_dir);
+    }
     Ok(Json(res))
 }
 
@@ -1941,14 +2323,27 @@ async fn post_vast_stop(
     let key = resolve_vast_key(&state)?;
     {
         let mut t = state.vast_tunnel.lock().await;
+        if !t.in_flight_ops.insert(id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("A lifecycle operation is already in progress for instance #{id}"),
+            ));
+        }
         if t.instance_id == Some(id) {
             t.disconnect().await;
         }
     }
-    let res = vast::set_instance_state(&key, id, "stopped")
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(res))
+    let res = vast::set_instance_state(&key, id, "stopped").await;
+    let mut t = state.vast_tunnel.lock().await;
+    t.in_flight_ops.remove(&id);
+    match res {
+        Ok(val) => {
+            // Mark intentionally stopped/saved so timer expiry & app exit never destroy it!
+            t.mark_stopped_saved(id, &state.data_dir);
+            Ok(Json(val))
+        }
+        Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+    }
 }
 
 async fn delete_vast_instance(
@@ -1962,16 +2357,41 @@ async fn delete_vast_instance(
     let key = resolve_vast_key(&state)?;
     {
         let mut t = state.vast_tunnel.lock().await;
-        t.managed_instances.retain(|&x| x != id);
-        t.managed_deadlines.remove(&id);
-        if t.instance_id == Some(id) {
-            t.disconnect().await;
+        if !t.in_flight_ops.insert(id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("Destroy or stop is already in progress for instance #{id}"),
+            ));
         }
     }
-    let res = vast::destroy_instance(&key, id)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(res))
+
+    // Confirm destruction with provider BEFORE removing from managed tracking!
+    let outcome = vast::destroy_instance(&key, id).await;
+    let mut t = state.vast_tunnel.lock().await;
+    t.in_flight_ops.remove(&id);
+    match outcome {
+        Ok(vast::DestroyOutcome::Destroyed(val)) => {
+            t.confirm_destroyed(id, &state.data_dir);
+            if t.instance_id == Some(id) {
+                t.disconnect().await;
+            }
+            Ok(Json(val))
+        }
+        Ok(vast::DestroyOutcome::AlreadyAbsent) => {
+            t.confirm_destroyed(id, &state.data_dir);
+            if t.instance_id == Some(id) {
+                t.disconnect().await;
+            }
+            Ok(Json(serde_json::json!({ "ok": true, "already_absent": true })))
+        }
+        Err(err) => {
+            // Retain tracking & persist pending cleanup so billing risk is never silently forgotten!
+            if t.managed.contains_key(&id) || t.instance_id == Some(id) {
+                t.mark_destroy_failed(id, err.to_string(), &state.data_dir);
+            }
+            Err((StatusCode::BAD_GATEWAY, err.to_string()))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2030,5 +2450,180 @@ async fn get_vast_tunnel_status(
         "instance_id": t.instance_id,
         "local_port": t.local_port,
         "last_error": last_error,
+    })))
+}
+
+// --- Phase 3A: Integrated ChessBase & PGN Migration / First-Run Onboarding Routes ---
+
+async fn get_import_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let suggestions = chess_cloud_db::suggest_chessbase_dirs();
+    Ok(Json(serde_json::json!({
+        "suggestions": suggestions,
+        "default_ref_db_dir": state.data_dir.join("db").to_string_lossy(),
+        "current_mywork_dir": state.mywork_dir.to_string_lossy(),
+        "db_attached": state.current_db().is_some(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPickReq {
+    mode: String, // "cbh_file" | "pgn_files" | "folder"
+}
+
+async fn post_import_pick(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportPickReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let mode = req.mode;
+    let paths = tokio::task::spawn_blocking(move || import_jobs::open_native_picker(&mode))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "paths": paths })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportScanReq {
+    path: String,
+}
+
+async fn post_import_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportScanReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let p = PathBuf::from(req.path.trim());
+    let items = tokio::task::spawn_blocking(move || chess_cloud_db::discover_chess_databases(&p))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "items": items })))
+}
+
+async fn post_import_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<import_jobs::StartImportReq>,
+) -> Result<Json<import_jobs::ImportJobSnapshot>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let snap = state
+        .import_jobs
+        .start_job(
+            req,
+            state.mywork_dir.clone(),
+            state.data_dir.clone(),
+            Arc::clone(&state.mywork_index),
+            Arc::clone(&state.db),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(snap))
+}
+
+async fn get_import_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<import_jobs::ImportJobSnapshot>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let Some(snap) = state.import_jobs.get_snapshot(&id) else {
+        return Err((StatusCode::NOT_FOUND, format!("Import job '{id}' not found")));
+    };
+    Ok(Json(snap))
+}
+
+async fn post_import_job_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let ok = state.import_jobs.cancel_job(&id);
+    Ok(Json(serde_json::json!({ "ok": ok })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportDirReq {
+    path: String,
+}
+
+async fn post_import_attach_ref_db(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportDirReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = PathBuf::from(req.path.trim());
+    if !dir.join("meta.json").is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "No Talon reference database found in '{}' (missing meta.json).",
+                dir.display()
+            ),
+        ));
+    }
+    let dir_clone = dir.clone();
+    let reader = tokio::task::spawn_blocking(move || DbReader::open(&dir_clone))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let total_games = reader.total_games();
+    if let Ok(mut guard) = state.db.write() {
+        *guard = Some(Arc::new(reader));
+    }
+    let _ = import_jobs::persist_db_dir_setting(&state.data_dir, &dir);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "path": dir.to_string_lossy(),
+        "total_games": total_games,
+    })))
+}
+
+async fn post_import_open_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportDirReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = PathBuf::from(req.path.trim());
+    if !dir.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Workspace folder does not exist: {}", dir.display()),
+        ));
+    }
+    // Accept either a Talon data dir containing MyWork/ or a direct MyWork PGN folder
+    let resolved = if dir.join("MyWork").is_dir() {
+        dir.join("MyWork")
+    } else {
+        dir
+    };
+    import_jobs::persist_mywork_dir_setting(&state.data_dir, &resolved)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "mywork_dir": resolved.to_string_lossy(),
+        "restart_required": true,
     })))
 }

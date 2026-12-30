@@ -3,10 +3,11 @@ use chess_cloud_core::{VastInstance, VastOffer};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
@@ -14,6 +15,65 @@ use tracing::{info, warn};
 const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
 const VAST_API_V1: &str = "https://console.vast.ai/api/v1";
 pub const DEFAULT_CLOUD_IMAGE: &str = "ghcr.io/awonder676/chess-cloud-engine:latest";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedMode {
+    Auto,
+    Manual,
+    StoppedSaved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedInstanceRecord {
+    pub id: u64,
+    pub mode: ManagedMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub pending_destroy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LifecycleLedger {
+    #[serde(default)]
+    pub instances: Vec<ManagedInstanceRecord>,
+}
+
+pub fn lifecycle_ledger_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("vast_lifecycle.json")
+}
+
+pub fn load_lifecycle_ledger(data_dir: &Path) -> LifecycleLedger {
+    let path = lifecycle_ledger_path(data_dir);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LifecycleLedger>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_lifecycle_ledger(data_dir: &Path, ledger: &LifecycleLedger) -> Result<()> {
+    let path = lifecycle_ledger_path(data_dir);
+    if ledger.instances.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = data_dir.join(format!(".vast_lifecycle.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(ledger)?;
+    std::fs::write(&tmp, body)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        // Windows fallback if destination exists
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path).map_err(|_| err)?;
+    }
+    Ok(())
+}
 
 pub struct TunnelState {
     pub child: Option<Child>,
@@ -23,10 +83,10 @@ pub struct TunnelState {
     pub local_port: u16,
     /// Latest stderr error line from the background `ssh` process (e.g. Permission denied).
     pub last_error: Arc<Mutex<Option<String>>>,
-    /// Instances launched from this desktop session that should be auto-destroyed on timeout or app close.
-    pub managed_instances: Vec<u64>,
-    /// Per-instance local auto-destroy deadline (`Some(dt)` = destroy at `dt`, `None` = manual/paused).
-    pub managed_deadlines: HashMap<u64, Option<chrono::DateTime<chrono::Utc>>>,
+    /// Instances launched from this desktop session with their lifecycle mode, deadline, and cleanup status.
+    pub managed: HashMap<u64, ManagedInstanceRecord>,
+    /// Set of instance IDs currently undergoing a lifecycle mutation (destroy/stop) to prevent duplicate races.
+    pub in_flight_ops: HashSet<u64>,
     pub auto_destroy_on_exit: bool,
 }
 
@@ -39,14 +99,128 @@ impl Default for TunnelState {
             instance_id: None,
             local_port: 8788,
             last_error: Arc::new(Mutex::new(None)),
-            managed_instances: Vec::new(),
-            managed_deadlines: HashMap::new(),
+            managed: HashMap::new(),
+            in_flight_ops: HashSet::new(),
             auto_destroy_on_exit: true,
         }
     }
 }
 
 impl TunnelState {
+    pub fn persist_ledger(&self, data_dir: &Path) {
+        let mut instances: Vec<ManagedInstanceRecord> = self.managed.values().cloned().collect();
+        instances.sort_by_key(|r| r.id);
+        let ledger = LifecycleLedger { instances };
+        if let Err(err) = save_lifecycle_ledger(data_dir, &ledger) {
+            warn!(error = %err, "Failed to persist Vast.ai lifecycle ledger");
+        }
+    }
+
+    pub fn pending_cleanup_records(&self) -> Vec<ManagedInstanceRecord> {
+        let mut out: Vec<ManagedInstanceRecord> = self
+            .managed
+            .values()
+            .filter(|r| r.pending_destroy)
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| r.id);
+        out
+    }
+
+    pub fn register_rented(
+        &mut self,
+        id: u64,
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
+        data_dir: &Path,
+    ) {
+        let mode = if deadline.is_some() {
+            ManagedMode::Auto
+        } else {
+            ManagedMode::Manual
+        };
+        self.managed.insert(
+            id,
+            ManagedInstanceRecord {
+                id,
+                mode,
+                deadline,
+                pending_destroy: false,
+                last_error: None,
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        self.persist_ledger(data_dir);
+    }
+
+    pub fn mark_stopped_saved(&mut self, id: u64, data_dir: &Path) {
+        if let Some(rec) = self.managed.get_mut(&id) {
+            rec.mode = ManagedMode::StoppedSaved;
+            rec.deadline = None;
+            rec.pending_destroy = false;
+            rec.last_error = None;
+            rec.updated_at = chrono::Utc::now();
+            self.persist_ledger(data_dir);
+        }
+    }
+
+    pub fn mark_started(&mut self, id: u64, default_minutes: u64, data_dir: &Path) {
+        if let Some(rec) = self.managed.get_mut(&id) {
+            if rec.mode == ManagedMode::StoppedSaved {
+                rec.mode = ManagedMode::Auto;
+                rec.deadline = Some(
+                    chrono::Utc::now() + chrono::Duration::minutes(default_minutes.clamp(5, 720) as i64),
+                );
+                rec.pending_destroy = false;
+                rec.last_error = None;
+                rec.updated_at = chrono::Utc::now();
+                self.persist_ledger(data_dir);
+            }
+        }
+    }
+
+    pub fn mark_destroy_failed(&mut self, id: u64, err: String, data_dir: &Path) {
+        let entry = self
+            .managed
+            .entry(id)
+            .or_insert_with(|| ManagedInstanceRecord {
+                id,
+                mode: ManagedMode::Auto,
+                deadline: None,
+                pending_destroy: true,
+                last_error: None,
+                updated_at: chrono::Utc::now(),
+            });
+        entry.pending_destroy = true;
+        entry.last_error = Some(err);
+        entry.updated_at = chrono::Utc::now();
+        self.persist_ledger(data_dir);
+    }
+
+    pub fn confirm_destroyed(&mut self, id: u64, data_dir: &Path) {
+        if self.managed.remove(&id).is_some() {
+            self.persist_ledger(data_dir);
+        }
+    }
+
+    /// Instances eligible for automatic destruction on app exit:
+    /// - `pending_destroy == true` (failed earlier cleanup)
+    /// - `mode == Auto` (active auto-managed instances launched by Talon)
+    /// Explicitly excludes `Manual` and `StoppedSaved` instances!
+    pub fn exit_destroy_candidates(&self) -> Vec<u64> {
+        if !self.auto_destroy_on_exit {
+            return self
+                .managed
+                .values()
+                .filter(|r| r.pending_destroy)
+                .map(|r| r.id)
+                .collect();
+        }
+        self.managed
+            .values()
+            .filter(|r| r.pending_destroy || r.mode == ManagedMode::Auto)
+            .map(|r| r.id)
+            .collect()
+    }
     pub fn last_error_string(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
@@ -517,19 +691,243 @@ pub async fn set_instance_state(api_key: &str, instance_id: u64, state: &str) ->
     Ok(resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true })))
 }
 
-pub async fn destroy_instance(api_key: &str, instance_id: u64) -> Result<Value> {
-    let client = Client::new();
-    let resp = client
-        .delete(format!("{VAST_API_BASE}/instances/{instance_id}/"))
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .context("failed to destroy Vast.ai instance")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        warn!(instance_id, %status, %text, "Vast.ai destroy returned error");
-        return Err(anyhow!("Vast.ai destroy failed ({status}): {text}"));
+#[derive(Debug, Clone, Copy)]
+pub struct DestroyRetryConfig {
+    pub max_attempts: usize,
+    pub base_backoff: Duration,
+    pub request_timeout: Duration,
+}
+
+impl Default for DestroyRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_backoff: Duration::from_millis(400),
+            request_timeout: Duration::from_secs(8),
+        }
     }
-    Ok(resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true })))
+}
+
+#[derive(Debug, Clone)]
+pub enum DestroyOutcome {
+    Destroyed(Value),
+    AlreadyAbsent,
+}
+
+fn is_absent_response(status: reqwest::StatusCode, body: &str) -> bool {
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("no_such_instance") || lower.contains("instance not found")
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+}
+
+pub async fn destroy_instance_at(
+    api_base: &str,
+    api_key: &str,
+    instance_id: u64,
+    retry_cfg: DestroyRetryConfig,
+) -> Result<DestroyOutcome> {
+    let client = Client::builder()
+        .timeout(retry_cfg.request_timeout)
+        .build()
+        .unwrap_or_else(|_| Client::new());
+    let url = format!("{}/instances/{instance_id}/", api_base.trim_end_matches('/'));
+    let attempts = retry_cfg.max_attempts.max(1);
+    let mut last_err = String::new();
+
+    for attempt in 1..=attempts {
+        match client.delete(&url).bearer_auth(api_key).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }));
+                    return Ok(DestroyOutcome::Destroyed(val));
+                }
+                let text = resp.text().await.unwrap_or_default();
+                if is_absent_response(status, &text) {
+                    info!(instance_id, %status, "Vast.ai instance confirmed already absent");
+                    return Ok(DestroyOutcome::AlreadyAbsent);
+                }
+                last_err = format!("Vast.ai destroy failed ({status}): {text}");
+                warn!(instance_id, attempt, attempts, %status, %text, "Vast.ai destroy returned error");
+                if !is_retryable_status(status) || attempt == attempts {
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = format!("Vast.ai destroy request failed: {err}");
+                warn!(instance_id, attempt, attempts, error = %err, "Vast.ai destroy network/timeout error");
+                if attempt == attempts {
+                    break;
+                }
+            }
+        }
+        let sleep_dur = retry_cfg
+            .base_backoff
+            .saturating_mul(1u32 << (attempt.saturating_sub(1).min(4)));
+        tokio::time::sleep(sleep_dur).await;
+    }
+
+    Err(anyhow!("{last_err}"))
+}
+
+pub async fn destroy_instance(api_key: &str, instance_id: u64) -> Result<DestroyOutcome> {
+    destroy_instance_at(VAST_API_BASE, api_key, instance_id, DestroyRetryConfig::default()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::delete;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_mock_provider(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn fast_retry_cfg() -> DestroyRetryConfig {
+        DestroyRetryConfig {
+            max_attempts: 3,
+            base_backoff: Duration::from_millis(25),
+            request_timeout: Duration::from_millis(300),
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_retries_transient_500_and_confirms_on_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att = attempts.clone();
+        let app = Router::new().route(
+            "/instances/{id}/",
+            delete(move || {
+                let att = att.clone();
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "temporary outage").into_response()
+                    } else {
+                        (StatusCode::OK, r#"{"success":true}"#).into_response()
+                    }
+                }
+            }),
+        );
+        use axum::response::IntoResponse;
+        let (base, srv) = spawn_mock_provider(app).await;
+
+        let res = destroy_instance_at(&base, "mock-key", 42, fast_retry_cfg()).await;
+        assert!(matches!(res, Ok(DestroyOutcome::Destroyed(_))));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn destroy_treats_404_as_confirmed_absent() {
+        let app = Router::new().route(
+            "/instances/{id}/",
+            delete(|| async { (StatusCode::NOT_FOUND, "no_such_instance") }),
+        );
+        let (base, srv) = spawn_mock_provider(app).await;
+
+        let res = destroy_instance_at(&base, "mock-key", 99, fast_retry_cfg()).await;
+        assert!(matches!(res, Ok(DestroyOutcome::AlreadyAbsent)));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_destroy_retains_tracking_in_ledger_and_reconciles_later() {
+        let tmp = std::env::temp_dir().join(format!(
+            "talon_vast_ledger_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Provider always fails initially
+        let fail_app = Router::new().route(
+            "/instances/{id}/",
+            delete(|| async { (StatusCode::BAD_GATEWAY, "provider down") }),
+        );
+        let (fail_base, fail_srv) = spawn_mock_provider(fail_app).await;
+
+        let mut ts = TunnelState::default();
+        ts.register_rented(
+            777,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(60)),
+            &tmp,
+        );
+        let err = destroy_instance_at(&fail_base, "mock-key", 777, fast_retry_cfg())
+            .await
+            .unwrap_err();
+        ts.mark_destroy_failed(777, err.to_string(), &tmp);
+        fail_srv.abort();
+
+        // Instance MUST remain tracked & persisted on disk!
+        assert!(ts.managed.contains_key(&777));
+        assert_eq!(ts.pending_cleanup_records().len(), 1);
+        let reloaded = load_lifecycle_ledger(&tmp);
+        assert_eq!(reloaded.instances.len(), 1);
+        assert!(reloaded.instances[0].pending_destroy);
+
+        // Next startup: provider recovers -> reconciliation confirms destroy and removes ledger file!
+        let ok_app = Router::new().route(
+            "/instances/{id}/",
+            delete(|| async { (StatusCode::OK, r#"{"ok":true}"#) }),
+        );
+        let (ok_base, ok_srv) = spawn_mock_provider(ok_app).await;
+        let outcome = destroy_instance_at(&ok_base, "mock-key", 777, fast_retry_cfg()).await;
+        assert!(outcome.is_ok());
+        ts.confirm_destroyed(777, &tmp);
+        ok_srv.abort();
+
+        assert!(ts.managed.is_empty());
+        assert!(!lifecycle_ledger_path(&tmp).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manual_and_stopped_saved_instances_are_preserved_on_exit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "talon_vast_modes_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut ts = TunnelState::default();
+        // 1: Auto-managed -> SHOULD be destroyed on exit
+        ts.register_rented(
+            1,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(60)),
+            &tmp,
+        );
+        // 2: Manual mode -> MUST be preserved on exit
+        ts.register_rented(2, None, &tmp);
+        // 3: Stopped/Saved -> MUST be preserved on exit
+        ts.register_rented(
+            3,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(60)),
+            &tmp,
+        );
+        ts.mark_stopped_saved(3, &tmp);
+
+        let mut candidates = ts.exit_destroy_candidates();
+        candidates.sort();
+        assert_eq!(candidates, vec![1]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

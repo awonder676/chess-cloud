@@ -44,9 +44,12 @@
 
 ## Quick Start (Windows Portable Release)
 
+All core features (board, notation, variation editing, database manager, local `MyWork` PGN workspace, starter opening book) work **100% offline with zero setup**:
+
 1. Download **`Talon-v0.1.0-windows-x64.zip`** from the [Releases](https://github.com/awonder676/chess-cloud/releases) page and extract it anywhere.
-2. *(Optional — Local Engines)* Drop `stockfish.exe` (and/or `lc0.exe` + `.pb.gz` weights) into the `engines/` folder.
-3. Double-click **`Talon.exe`**.
+2. Double-click **`Talon.exe`**.
+3. *(Optional — Local Engines)* Drop `stockfish.exe` (and/or `lc0.exe` + `.pb.gz` weights) into the `engines/` folder.
+4. *(Optional — Reference DB / Cloud)* Import a `.cbh`/`.2cbh` reference database or connect a Vast.ai / SSH server anytime — neither is required to use Talon.
 
 ### Importing `.cbh` / `.2cbh` Databases & TWIC
 Included in the release zip is **`chess-cloud-cli.exe`** (read-only — never modifies your original files) plus `scripts/convert-cbh-folder.ps1`:
@@ -72,8 +75,16 @@ Requires [Rust](https://rustup.rs/) (stable):
 ```bash
 git clone https://github.com/awonder676/chess-cloud.git
 cd chess-cloud
-cargo build --release -p chess-cloud-desktop -p chess-cloud-bridge -p chess-cloud-cli
+cargo build --release -p chess-cloud-bridge -p chess-cloud-cli
+cargo build --release --manifest-path crates/chess-cloud-desktop/Cargo.toml
 ```
+
+To build and verify a clean Windows release package (`dist/Talon-v<version>-windows-x64.zip`):
+```powershell
+.\scripts\package-release.ps1
+```
+
+Contributors and AI coding agents should also review **[AGENTS.md](AGENTS.md)** for Talon's product vision, clean-machine requirements, and engineering principles.
 
 | Crate / Path | Purpose |
 | --- | --- |

@@ -193,7 +193,7 @@ fn print_event(event: &BridgeEvent) {
                 status.lc0_contempt.label
             );
         }
-        BridgeEvent::EngineInfo { engine, info } => {
+        BridgeEvent::EngineInfo { engine, info, .. } => {
             let depth = info
                 .depth
                 .map(|d| format!("d{d}"))
@@ -234,6 +234,7 @@ fn print_event(event: &BridgeEvent) {
             engine,
             bestmove,
             ponder,
+            ..
         } => {
             println!(
                 "[{:<9}] BESTMOVE {} (ponder: {})",

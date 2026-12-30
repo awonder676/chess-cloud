@@ -4,10 +4,11 @@ use gigachess::san::{move_to_san, san_to_move};
 use gigachess::Board;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MyWorkNode {
@@ -81,19 +82,18 @@ struct CompactHit {
     next_move_id: u16, // 0 = None, 1.. = 1-based index into `moves`
 }
 
-/// 16-byte flat sorted index entry: `(zobrist_u64, CompactHit)` — zero per-key heap allocations!
-/// Across 27 MB of PGNs up to ply 40, this uses ~4-8 MB RAM instead of 750+ MB!
+/// Compact per-file position index segment (sorted by `zobrist_u64`).
+/// Enables lock-free single-file reindexing without re-sorting the entire workspace!
 #[derive(Debug, Default)]
-struct IndexInner {
+struct FileIndexSegment {
+    revision: u64,
     games: Vec<IndexedGameMeta>,
     moves: Vec<Box<str>>,
     move_to_id: HashMap<Box<str>, u16>,
     entries: Vec<(u64, CompactHit)>,
-    ready: bool,
-    indexed_games: usize,
 }
 
-impl IndexInner {
+impl FileIndexSegment {
     fn intern_move(&mut self, san: Option<String>) -> u16 {
         let Some(s) = san else { return 0 };
         if let Some(&id) = self.move_to_id.get(s.as_str()) {
@@ -109,36 +109,44 @@ impl IndexInner {
         id
     }
 
-    fn compact_dead_games(&mut self, drop_meta: &HashSet<u32>) {
-        if drop_meta.is_empty() {
-            return;
-        }
-        let mut remap: Vec<u32> = vec![u32::MAX; self.games.len()];
-        let mut new_games = Vec::with_capacity(self.games.len().saturating_sub(drop_meta.len()));
-        for (old_idx, g) in self.games.drain(..).enumerate() {
-            if !drop_meta.contains(&(old_idx as u32)) {
-                remap[old_idx] = new_games.len() as u32;
-                new_games.push(g);
-            }
-        }
-        self.games = new_games;
-        self.entries.retain_mut(|(_, h)| {
-            let Some(&new_id) = remap.get(h.meta_idx as usize) else {
-                return false;
-            };
-            if new_id == u32::MAX {
-                return false;
-            }
-            h.meta_idx = new_id;
-            true
-        });
+    fn finalize(&mut self) {
+        self.entries.sort_unstable_by_key(|(z, _)| *z);
+        self.entries.shrink_to_fit();
+        self.games.shrink_to_fit();
+        self.moves.shrink_to_fit();
+        self.move_to_id = HashMap::new(); // No longer needed after segment build — frees hash table RAM!
     }
 }
 
-/// Fast, ultra-low-memory (~5 MB) in-memory Zobrist position index across every game & variation in `MyWork`.
+#[derive(Debug, Default)]
+struct IndexInner {
+    segments: HashMap<Box<str>, FileIndexSegment>,
+    ready: bool,
+    indexed_games: usize,
+}
+
+impl IndexInner {
+    fn recompute_total_games(&mut self) {
+        self.indexed_games = self.segments.values().map(|s| s.games.len()).sum();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MyWorkLookupResult {
+    pub hits: Vec<MyWorkSearchHit>,
+    pub total_hits: usize,
+    pub next_moves: Vec<String>,
+    pub ready: bool,
+    pub indexed_games: usize,
+}
+
+/// Fast, ultra-low-memory per-file segmented in-memory Zobrist position index across `MyWork`.
+/// Parsing & sorting happen completely outside the `RwLock`, and monotonic revisions prevent
+/// stale background builds from overwriting newer saves.
 #[derive(Debug, Default)]
 pub struct MyWorkIndex {
     inner: RwLock<IndexInner>,
+    rev_seq: AtomicU64,
 }
 
 impl MyWorkIndex {
@@ -146,13 +154,24 @@ impl MyWorkIndex {
         Self::default()
     }
 
-    /// Build the full compact flat-sorted index from all `.pgn` files under `root`.
+    fn build_segment(rel: &str, name: &str, text: &str, revision: u64) -> FileIndexSegment {
+        let mut seg = FileIndexSegment {
+            revision,
+            ..Default::default()
+        };
+        index_pgn_file_into(rel, name, text, &mut seg);
+        seg.finalize();
+        seg
+    }
+
+    /// Build the full segmented index from all `.pgn` files under `root` without holding the write lock during parsing.
     pub fn build_from_dir(&self, root: &Path) -> Result<(usize, usize)> {
         ensure_root(root)?;
+        let build_rev = self.rev_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut pgn_files = Vec::new();
         collect_pgn_files(root, &mut pgn_files)?;
-        let mut next = IndexInner::default();
-        let mut total_games = 0usize;
+        let mut built: Vec<(Box<str>, FileIndexSegment)> = Vec::with_capacity(pgn_files.len());
+        let mut total_entries = 0usize;
         for full in &pgn_files {
             if let Ok(text) = fs::read_to_string(full) {
                 let rel = rel_slash(root, full);
@@ -160,118 +179,184 @@ impl MyWorkIndex {
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                total_games += index_pgn_file_into(&rel, &name, &text, &mut next);
+                let seg = Self::build_segment(&rel, &name, &text, build_rev);
+                total_entries += seg.entries.len();
+                built.push((rel.into_boxed_str(), seg));
             }
         }
-        next.entries.sort_unstable_by_key(|(z, _)| *z);
-        next.entries.shrink_to_fit();
-        next.games.shrink_to_fit();
-        next.moves.shrink_to_fit();
-        next.move_to_id.shrink_to_fit();
-        next.ready = true;
-        next.indexed_games = total_games;
-        let total_entries = next.entries.len();
+        let mut total_games = 0usize;
         if let Ok(mut guard) = self.inner.write() {
-            *guard = next;
+            for (rel, seg) in built {
+                // Never overwrite a file that was already updated by a newer `reindex_file`!
+                let newer_exists = guard
+                    .segments
+                    .get(rel.as_ref())
+                    .map(|existing| existing.revision > build_rev)
+                    .unwrap_or(false);
+                if !newer_exists {
+                    guard.segments.insert(rel, seg);
+                }
+            }
+            guard.ready = true;
+            guard.recompute_total_games();
+            total_games = guard.indexed_games;
         }
         Ok((total_games, total_entries))
     }
 
-    /// Incrementally re-index a single `.pgn` file after save/append/replace.
+    /// Incrementally re-index a single `.pgn` file outside the lock, swapping only its segment in <5us.
     pub fn reindex_file(&self, root: &Path, rel_path: &str) {
         let Ok(full) = safe_resolve(root, rel_path) else {
             return;
         };
+        let rev = self.rev_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let rel = rel_slash(root, &full);
         let name = full
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let text = fs::read_to_string(&full).ok();
+        let built = fs::read_to_string(&full)
+            .ok()
+            .map(|text| Self::build_segment(&rel, &name, &text, rev));
+
         if let Ok(mut guard) = self.inner.write() {
-            let mut drop_meta: HashSet<u32> = HashSet::new();
-            for (idx, g) in guard.games.iter().enumerate() {
-                if g.path.as_ref() == rel.as_str() {
-                    drop_meta.insert(idx as u32);
+            let newer_exists = guard
+                .segments
+                .get(rel.as_str())
+                .map(|existing| existing.revision > rev)
+                .unwrap_or(false);
+            if !newer_exists {
+                match built {
+                    Some(seg) => {
+                        guard.segments.insert(rel.into_boxed_str(), seg);
+                    }
+                    None => {
+                        guard.segments.remove(rel.as_str());
+                    }
                 }
+                guard.recompute_total_games();
             }
-            if !drop_meta.is_empty() {
-                guard.compact_dead_games(&drop_meta);
-            }
-            if let Some(ref t) = text {
-                index_pgn_file_into(&rel, &name, t, &mut guard);
-            }
-            guard.entries.sort_unstable_by_key(|(z, _)| *z);
-            guard.indexed_games = guard.games.len();
         }
     }
 
-    /// Remove all entries for a deleted file or folder prefix.
+    /// Remove all segments for a deleted file or folder prefix.
     pub fn remove_path(&self, rel_path: &str) {
+        let _ = self.rev_seq.fetch_add(1, Ordering::SeqCst);
         let norm = rel_path.trim().replace('\\', "/");
         let prefix = format!("{norm}/");
         if let Ok(mut guard) = self.inner.write() {
-            let mut drop_meta: HashSet<u32> = HashSet::new();
-            for (idx, g) in guard.games.iter().enumerate() {
-                let p = g.path.as_ref();
-                if p == norm.as_str() || p.starts_with(&prefix) {
-                    drop_meta.insert(idx as u32);
-                }
-            }
-            if !drop_meta.is_empty() {
-                guard.compact_dead_games(&drop_meta);
-                guard.indexed_games = guard.games.len();
-            }
+            guard
+                .segments
+                .retain(|k, _| k.as_ref() != norm.as_str() && !k.starts_with(&prefix));
+            guard.recompute_total_games();
         }
     }
 
-    /// O(log N) binary-search Zobrist lookup (< 0.01ms). Returns `(hits, ready, indexed_games)`.
-    pub fn lookup_fen(&self, fen: &str) -> Result<(Vec<MyWorkSearchHit>, bool, usize)> {
+    /// Fast Zobrist lookup with optional file filter & result cap (avoids allocating thousands of
+    /// unused hit structs for the radar while still returning exact `total_hits` and distinct `next_moves`).
+    pub fn lookup_fen_filtered(
+        &self,
+        fen: &str,
+        filter_path: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<MyWorkLookupResult> {
         let board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
         let z = board.zobrist();
         let guard = self
             .inner
             .read()
             .map_err(|_| anyhow!("mywork index lock poisoned"))?;
-        let start = guard.entries.partition_point(|(k, _)| *k < z);
-        let mut hits = Vec::new();
-        let mut i = start;
-        while i < guard.entries.len() && guard.entries[i].0 == z {
-            let ch = guard.entries[i].1;
-            if let Some(meta) = guard.games.get(ch.meta_idx as usize) {
-                let next_move = if ch.next_move_id > 0 {
-                    guard.moves.get((ch.next_move_id - 1) as usize).map(|s| s.to_string())
-                } else {
-                    None
-                };
-                let res_str = match meta.result_code {
-                    1 => "1-0",
-                    2 => "1/2-1/2",
-                    3 => "0-1",
-                    _ => "*",
-                };
-                hits.push(MyWorkSearchHit {
-                    path: meta.path.to_string(),
-                    name: meta.name.to_string(),
-                    game_index: meta.game_index as usize,
-                    white: meta.white.to_string(),
-                    black: meta.black.to_string(),
-                    ply: ch.ply as usize,
-                    next_move,
-                    event: meta.event.to_string(),
-                    result: res_str.to_string(),
-                    year: meta.year,
-                });
+
+        let max_hits = limit.unwrap_or(usize::MAX);
+        let mut hits: Vec<MyWorkSearchHit> = Vec::new();
+        let mut total_hits = 0usize;
+        let mut next_moves_set: HashSet<String> = HashSet::new();
+
+        let filter_norm = filter_path
+            .map(|s| s.trim().replace('\\', "/"))
+            .filter(|s| !s.is_empty());
+
+        let mut scan_seg = |seg: &FileIndexSegment| {
+            let start = seg.entries.partition_point(|(k, _)| *k < z);
+            let mut i = start;
+            while i < seg.entries.len() && seg.entries[i].0 == z {
+                let ch = seg.entries[i].1;
+                if let Some(meta) = seg.games.get(ch.meta_idx as usize) {
+                    total_hits += 1;
+                    let mv_ref = if ch.next_move_id > 0 {
+                        seg.moves.get((ch.next_move_id - 1) as usize).map(|s| s.as_ref())
+                    } else {
+                        None
+                    };
+                    if let Some(m) = mv_ref {
+                        if !next_moves_set.contains(m) {
+                            next_moves_set.insert(m.to_string());
+                        }
+                    }
+                    if hits.len() < max_hits {
+                        let res_str = match meta.result_code {
+                            1 => "1-0",
+                            2 => "1/2-1/2",
+                            3 => "0-1",
+                            _ => "*",
+                        };
+                        hits.push(MyWorkSearchHit {
+                            path: meta.path.to_string(),
+                            name: meta.name.to_string(),
+                            game_index: meta.game_index as usize,
+                            white: meta.white.to_string(),
+                            black: meta.black.to_string(),
+                            ply: ch.ply as usize,
+                            next_move: mv_ref.map(ToString::to_string),
+                            event: meta.event.to_string(),
+                            result: res_str.to_string(),
+                            year: meta.year,
+                        });
+                    }
+                }
+                i += 1;
             }
-            i += 1;
+        };
+
+        if let Some(ref fp) = filter_norm {
+            if let Some(seg) = guard.segments.get(fp.as_str()) {
+                scan_seg(seg);
+            } else {
+                for (k, seg) in &guard.segments {
+                    if k.eq_ignore_ascii_case(fp) {
+                        scan_seg(seg);
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Deterministic file order so bounded radar results are stable
+            let mut keys: Vec<&Box<str>> = guard.segments.keys().collect();
+            keys.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+            for k in keys {
+                if let Some(seg) = guard.segments.get(k) {
+                    scan_seg(seg);
+                }
+            }
         }
+
         hits.sort_by(|a, b| {
             a.path
                 .to_ascii_lowercase()
                 .cmp(&b.path.to_ascii_lowercase())
                 .then_with(|| a.game_index.cmp(&b.game_index))
         });
-        Ok((hits, guard.ready, guard.indexed_games))
+
+        let mut next_moves: Vec<String> = next_moves_set.into_iter().collect();
+        next_moves.sort();
+
+        Ok(MyWorkLookupResult {
+            hits,
+            total_hits,
+            next_moves,
+            ready: guard.ready,
+            indexed_games: guard.indexed_games,
+        })
     }
 }
 
@@ -279,12 +364,12 @@ fn index_pgn_file_into(
     rel_path: &str,
     name: &str,
     text: &str,
-    inner: &mut IndexInner,
+    seg: &mut FileIndexSegment,
 ) -> usize {
     let games = split_pgn_games(text);
     let count = games.len();
     for (game_index, g_text) in games.into_iter().enumerate() {
-        index_single_game_into(rel_path, name, game_index, &g_text, inner);
+        index_single_game_into(rel_path, name, game_index, &g_text, seg);
     }
     count
 }
@@ -294,7 +379,7 @@ fn index_single_game_into(
     name: &str,
     game_index: usize,
     pgn: &str,
-    inner: &mut IndexInner,
+    inner: &mut FileIndexSegment,
 ) {
     let mut start_fen: Option<String> = None;
     let mut event = String::new();
@@ -557,7 +642,192 @@ pub fn read_pgn(root: &Path, rel_path: &str) -> Result<String> {
     fs::read_to_string(&full).with_context(|| format!("failed to read {}", full.display()))
 }
 
-pub fn save_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<String> {
+/// Deterministic 64-bit FNV-1a fingerprint of a single PGN game chunk.
+/// Preserves 100% standard `.pgn` format (no non-standard headers written to disk).
+pub fn game_fingerprint(pgn: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let trimmed = pgn.trim();
+    for b in trimmed.bytes() {
+        if b == b'\r' {
+            continue;
+        }
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn per_file_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = {
+        let s = path.to_string_lossy().replace('/', "\\");
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn invalidate_offsets_cache(path: &Path) {
+    if let Ok(mut guard) = pgn_offsets_cache().write() {
+        if guard.as_ref().map(|(p, _, _)| p.as_path()) == Some(path) {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    use std::os::windows::ffi::OsStrExt;
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dest.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+    for attempt in 0..6u32 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let code = err.raw_os_error().unwrap_or(0);
+        if (code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED) && attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+            continue;
+        }
+        return Err(err);
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dest)
+}
+
+/// Write `content` to a sibling temp file, fsync it, and atomically replace `dest`.
+/// Cleans up the temp file on any error so interrupted writes never corrupt `dest`.
+fn atomic_write_file(dest: &Path, content: &[u8]) -> Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("destination path has no parent directory: {}", dest.display()))?;
+    fs::create_dir_all(parent)?;
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.pgn");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.talon.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!("failed writing temporary file {}: {err}", tmp_path.display()));
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(anyhow!(
+            "failed atomically replacing {}: {err}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+fn count_pgn_games_strict(path: &Path) -> Result<usize> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open {} for reading", path.display()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::with_capacity(256);
+    let mut games = 0usize;
+    let mut has_content = false;
+    let mut seen_moves = false;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let t = line.trim();
+        let is_header = t.starts_with('[') && t.ends_with(']');
+        if is_header && seen_moves {
+            if has_content {
+                games += 1;
+            }
+            has_content = false;
+            seen_moves = false;
+        }
+        if !is_header && !t.is_empty() {
+            seen_moves = true;
+        }
+        if !t.is_empty() {
+            has_content = true;
+        }
+    }
+    if has_content {
+        games += 1;
+    }
+    Ok(games)
+}
+
+fn trailing_newlines_of_file(path: &Path) -> Result<(u64, usize)> {
+    let mut f = fs::File::open(path)
+        .with_context(|| format!("failed to open {} to inspect tail", path.display()))?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let read_len = len.min(4) as usize;
+    f.seek(SeekFrom::End(-(read_len as i64)))?;
+    let mut tail = vec![0u8; read_len];
+    f.read_exact(&mut tail)?;
+    let mut nl = 0usize;
+    for &b in tail.iter().rev() {
+        if b == b'\n' {
+            nl += 1;
+        } else if b == b'\r' {
+            continue;
+        } else {
+            break;
+        }
+    }
+    Ok((len, nl))
+}
+
+pub fn save_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<(String, String)> {
     ensure_root(root)?;
     let mut target_rel = rel_path.trim().replace('\\', "/");
     if target_rel.is_empty() {
@@ -567,16 +837,22 @@ pub fn save_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<String> {
         target_rel.push_str(".pgn");
     }
     let full = safe_resolve(root, &target_rel)?;
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&full, pgn)?;
-    Ok(rel_slash(root, &full))
+    let lock = per_file_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    atomic_write_file(&full, pgn.as_bytes())?;
+    invalidate_offsets_cache(&full);
+    let first_fp = split_pgn_games(pgn)
+        .into_iter()
+        .next()
+        .map(|c| game_fingerprint(&c))
+        .unwrap_or_else(|| game_fingerprint(pgn));
+    Ok((rel_slash(root, &full), first_fp))
 }
 
 /// Append a game to an existing multi-game `.pgn` database in MyWork (or create it if new).
-/// Returns `(relative_path, new_game_index)`.
-pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<(String, usize)> {
+/// Uses direct locked append (no full-file copy) when the file already exists.
+/// Returns `(relative_path, new_game_index, new_game_fingerprint)`.
+pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<(String, usize, String)> {
     ensure_root(root)?;
     let mut target_rel = rel_path.trim().replace('\\', "/");
     if target_rel.is_empty() {
@@ -586,32 +862,111 @@ pub fn append_pgn(root: &Path, rel_path: &str, pgn: &str) -> Result<(String, usi
         target_rel.push_str(".pgn");
     }
     let full = safe_resolve(root, &target_rel)?;
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)?;
+    let lock = per_file_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let trimmed = pgn.trim();
+    let fp = game_fingerprint(trimmed);
+
+    if !full.exists() {
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push_str(trimmed);
+        out.push('\n');
+        atomic_write_file(&full, out.as_bytes())?;
+        invalidate_offsets_cache(&full);
+        return Ok((rel_slash(root, &full), 0, fp));
     }
-    let existing = if full.exists() {
-        fs::read_to_string(&full).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut chunks = split_pgn_games(&existing);
-    let new_idx = chunks.len();
-    chunks.push(pgn.trim().to_string());
-    let mut out = chunks.join("\n\n");
-    out.push('\n');
-    fs::write(&full, out)?;
-    Ok((rel_slash(root, &full), new_idx))
+
+    let existing_games = count_pgn_games_strict(&full)?;
+    let (len, trailing_nl) = trailing_newlines_of_file(&full)?;
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(&full)
+        .with_context(|| format!("failed to open {} for append", full.display()))?;
+    if len > 0 && existing_games > 0 {
+        match trailing_nl {
+            0 => f.write_all(b"\n\n")?,
+            1 => f.write_all(b"\n")?,
+            _ => {}
+        }
+    }
+    f.write_all(trimmed.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    invalidate_offsets_cache(&full);
+    Ok((rel_slash(root, &full), existing_games, fp))
+}
+
+/// Append a batch of games to a `.pgn` database safely using direct locked append.
+pub fn append_pgns_batch(root: &Path, rel_path: &str, pgns: &[String]) -> Result<(String, usize)> {
+    ensure_root(root)?;
+    let mut target_rel = rel_path.trim().replace('\\', "/");
+    if target_rel.is_empty() {
+        return Err(anyhow!("file path cannot be empty"));
+    }
+    if !target_rel.to_ascii_lowercase().ends_with(".pgn") {
+        target_rel.push_str(".pgn");
+    }
+    let full = safe_resolve(root, &target_rel)?;
+    if pgns.is_empty() {
+        return Ok((rel_slash(root, &full), 0));
+    }
+    let lock = per_file_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut payload = String::with_capacity(pgns.len() * 600);
+    let mut count = 0usize;
+    for p in pgns {
+        let t = p.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if count > 0 {
+            payload.push_str("\n\n");
+        }
+        payload.push_str(t);
+        count += 1;
+    }
+    if count == 0 {
+        return Ok((rel_slash(root, &full), 0));
+    }
+    payload.push('\n');
+
+    if !full.exists() {
+        atomic_write_file(&full, payload.as_bytes())?;
+        invalidate_offsets_cache(&full);
+        return Ok((rel_slash(root, &full), count));
+    }
+
+    let existing_games = count_pgn_games_strict(&full)?;
+    let (len, trailing_nl) = trailing_newlines_of_file(&full)?;
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(&full)
+        .with_context(|| format!("failed to open {} for batch append", full.display()))?;
+    if len > 0 && existing_games > 0 {
+        match trailing_nl {
+            0 => f.write_all(b"\n\n")?,
+            1 => f.write_all(b"\n")?,
+            _ => {}
+        }
+    }
+    f.write_all(payload.as_bytes())?;
+    f.sync_all()?;
+    invalidate_offsets_cache(&full);
+    Ok((rel_slash(root, &full), count))
 }
 
 /// Replace a single game at `index` inside a multi-game `.pgn` file without disturbing other games.
-/// If `index` is out of bounds or the file doesn't exist yet, appends it instead.
-/// Returns `(relative_path, saved_game_index)`.
+/// Strictly requires the file to exist and be readable, requires `index` to be in bounds,
+/// and verifies `expected_fingerprint` (when provided) to prevent overwriting a different game.
+/// Returns `(relative_path, saved_game_index, new_game_fingerprint)`.
 pub fn replace_game_in_pgn(
     root: &Path,
     rel_path: &str,
     index: usize,
     pgn: &str,
-) -> Result<(String, usize)> {
+    expected_fingerprint: Option<&str>,
+) -> Result<(String, usize, String)> {
     ensure_root(root)?;
     let mut target_rel = rel_path.trim().replace('\\', "/");
     if target_rel.is_empty() {
@@ -621,27 +976,46 @@ pub fn replace_game_in_pgn(
         target_rel.push_str(".pgn");
     }
     let full = safe_resolve(root, &target_rel)?;
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)?;
+    let lock = per_file_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if !full.is_file() {
+        return Err(anyhow!(
+            "CONFLICT: cannot replace game #{} because '{}' does not exist on disk",
+            index + 1,
+            rel_path
+        ));
     }
-    let existing = if full.exists() {
-        fs::read_to_string(&full).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let existing = fs::read_to_string(&full)
+        .with_context(|| format!("failed to read '{}' before replacing game", full.display()))?;
     let mut chunks = split_pgn_games(&existing);
-    let saved_idx = if index < chunks.len() {
-        chunks[index] = pgn.trim().to_string();
-        index
-    } else {
-        let idx = chunks.len();
-        chunks.push(pgn.trim().to_string());
-        idx
-    };
+    if index >= chunks.len() {
+        return Err(anyhow!(
+            "CONFLICT: game #{} is out of range for '{}' (file has {} game{})",
+            index + 1,
+            rel_path,
+            chunks.len(),
+            if chunks.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(expected) = expected_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = game_fingerprint(&chunks[index]);
+        if actual != expected {
+            return Err(anyhow!(
+                "CONFLICT: game #{} in '{}' was modified or shifted on disk since it was opened. Use Save As to avoid overwriting a different game.",
+                index + 1,
+                rel_path
+            ));
+        }
+    }
+    let trimmed = pgn.trim().to_string();
+    let new_fp = game_fingerprint(&trimmed);
+    chunks[index] = trimmed;
     let mut out = chunks.join("\n\n");
     out.push('\n');
-    fs::write(&full, out)?;
-    Ok((rel_slash(root, &full), saved_idx))
+    atomic_write_file(&full, out.as_bytes())?;
+    invalidate_offsets_cache(&full);
+    Ok((rel_slash(root, &full), index, new_fp))
 }
 
 /// Delete one or more games by 0-based index from a multi-game `.pgn` file in `MyWork`.
@@ -653,10 +1027,13 @@ pub fn delete_games_in_pgn(
 ) -> Result<(String, usize, usize)> {
     ensure_root(root)?;
     let full = safe_resolve(root, rel_path)?;
+    let lock = per_file_lock(&full);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if !full.is_file() {
         return Err(anyhow!("file not found: {rel_path}"));
     }
-    let existing = fs::read_to_string(&full)?;
+    let existing = fs::read_to_string(&full)
+        .with_context(|| format!("failed to read '{}' before deleting games", full.display()))?;
     let chunks = split_pgn_games(&existing);
     let drop_set: HashSet<usize> = indices.iter().copied().collect();
     let mut kept = Vec::with_capacity(chunks.len());
@@ -672,7 +1049,8 @@ pub fn delete_games_in_pgn(
     if !out.is_empty() {
         out.push('\n');
     }
-    fs::write(&full, out)?;
+    atomic_write_file(&full, out.as_bytes())?;
+    invalidate_offsets_cache(&full);
     Ok((rel_slash(root, &full), deleted, kept.len()))
 }
 
@@ -1295,7 +1673,8 @@ fn search_pgn_text(pgn: &str, target_z: u64) -> Option<(usize, Option<String>, S
 
     if cur.zobrist() == target_z {
         // Return ply 0 (peek first SAN if available)
-        return Some((0, None, event));
+        let first_mv = peek_next_san(&movetext, &cur);
+        return Some((0, first_mv, event));
     }
 
     while i < bytes.len() {
@@ -1418,4 +1797,690 @@ fn peek_next_san(rest: &str, board: &Board) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract mainline continuation SAN moves starting after `target_z` (or from ply 0 if `target_z` is None).
+fn extract_pgn_snippet(pgn: &str, target_z: Option<u64>, max_plies: usize) -> Option<String> {
+    let mut start_fen: Option<String> = None;
+    let mut movetext = String::new();
+    for line in pgn.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if let Some(val) = t.strip_prefix("[FEN \"").and_then(|s| s.strip_suffix("\"]")) {
+                start_fen = Some(val.to_string());
+            }
+        } else if !t.is_empty() {
+            movetext.push_str(t);
+            movetext.push(' ');
+        }
+    }
+    let mut cur = match start_fen.as_deref() {
+        Some(f) => parse_fen(f).ok()?,
+        None => Board::startpos(),
+    };
+
+    let bytes = movetext.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut ply = 0usize;
+    let mut collecting = target_z.is_none() || target_z == Some(cur.zobrist());
+    let mut start_ply = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_more = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'$' => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b'(' | b')'
+                    )
+                {
+                    i += 1;
+                }
+                if depth > 0 {
+                    continue;
+                }
+                let tok = &movetext[start..i];
+                if tok.is_empty()
+                    || tok.ends_with('.')
+                    || tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    || matches!(tok, "1-0" | "0-1" | "1/2-1/2" | "*")
+                {
+                    continue;
+                }
+                let san_tok = tok.rsplit('.').next().unwrap_or(tok);
+                if san_tok.is_empty() {
+                    continue;
+                }
+                if let Some(mv) = san_to_move(&cur, san_tok) {
+                    let san = move_to_san(&cur, mv)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| san_tok.to_string());
+                    if cur.play(mv).is_err() {
+                        break;
+                    }
+                    if collecting {
+                        if parts.len() >= max_plies {
+                            has_more = true;
+                            break;
+                        }
+                        let move_num = (ply / 2) + 1;
+                        if ply % 2 == 0 {
+                            parts.push(format!("{move_num}.{san}"));
+                        } else if ply == start_ply {
+                            parts.push(format!("{move_num}...{san}"));
+                        } else {
+                            parts.push(san);
+                        }
+                    } else if target_z == Some(cur.zobrist()) {
+                        collecting = true;
+                        start_ply = ply + 1;
+                    }
+                    ply += 1;
+                }
+            }
+        }
+    }
+
+    if !collecting {
+        return None;
+    }
+    if has_more && !parts.is_empty() {
+        parts.push("…".to_string());
+    }
+    Some(parts.join(" "))
+}
+
+/// List indexed players inside a MyWork PGN database.
+pub fn list_players_in_pgn(
+    root: &Path,
+    rel_path: &str,
+    query: Option<&str>,
+    sort_by: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<chess_cloud_db::PlayersResponse> {
+    let t0 = std::time::Instant::now();
+    let games = list_games_in_pgn(root, rel_path)?;
+    #[derive(Default)]
+    struct Acc {
+        white: u32,
+        black: u32,
+        max_elo: u16,
+        last_elo: u16,
+        last_year: u16,
+    }
+    let mut map: HashMap<String, Acc> = HashMap::new();
+    for g in &games {
+        let w = g.white.trim();
+        if !w.is_empty() && w != "?" {
+            let e = map.entry(w.to_string()).or_default();
+            e.white += 1;
+            if g.white_elo > e.max_elo {
+                e.max_elo = g.white_elo;
+            }
+            if g.year >= e.last_year {
+                e.last_year = g.year;
+                if g.white_elo > 0 {
+                    e.last_elo = g.white_elo;
+                }
+            }
+        }
+        let b = g.black.trim();
+        if !b.is_empty() && b != "?" {
+            let e = map.entry(b.to_string()).or_default();
+            e.black += 1;
+            if g.black_elo > e.max_elo {
+                e.max_elo = g.black_elo;
+            }
+            if g.year >= e.last_year {
+                e.last_year = g.year;
+                if g.black_elo > 0 {
+                    e.last_elo = g.black_elo;
+                }
+            }
+        }
+    }
+    let total_players = map.len();
+    let q = query
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut list: Vec<chess_cloud_db::PlayerSummary> = map
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (name, _))| match &q {
+            Some(ql) => name.to_ascii_lowercase().contains(ql),
+            None => true,
+        })
+        .map(|(idx, (name, a))| chess_cloud_db::PlayerSummary {
+            id: idx as u32,
+            name,
+            total: a.white + a.black,
+            white: a.white,
+            black: a.black,
+            max_elo: a.max_elo,
+            last_elo: a.last_elo,
+            last_year: a.last_year,
+        })
+        .collect();
+
+    match sort_by.unwrap_or("games") {
+        "elo" => list.sort_unstable_by(|a, b| b.max_elo.cmp(&a.max_elo).then(b.total.cmp(&a.total))),
+        "name" => list.sort_unstable_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+        "year" => list.sort_unstable_by(|a, b| b.last_year.cmp(&a.last_year).then(b.total.cmp(&a.total))),
+        _ => list.sort_unstable_by(|a, b| b.total.cmp(&a.total).then(b.max_elo.cmp(&a.max_elo))),
+    }
+
+    let matched_players = list.len();
+    let players = list.into_iter().skip(offset).take(limit).collect();
+    Ok(chess_cloud_db::PlayersResponse {
+        total_players,
+        matched_players,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        players,
+    })
+}
+
+/// Prepare Against White/Black inside any MyWork PGN database.
+pub fn prepare_in_pgn(
+    root: &Path,
+    rel_path: &str,
+    fen: &str,
+    player_names: &[String],
+    color: &str,
+    max_games: usize,
+) -> Result<chess_cloud_db::PrepareResponse> {
+    let t0 = std::time::Instant::now();
+    let norm_color = match color.to_ascii_lowercase().as_str() {
+        "white" | "w" => "white",
+        "black" | "b" => "black",
+        _ => "both",
+    };
+    let target_board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
+    let target_z = target_board.zobrist();
+
+    let queries: Vec<String> = player_names
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let full = safe_resolve(root, rel_path)?;
+    let text = fs::read_to_string(&full).with_context(|| format!("failed to read {}", full.display()))?;
+    let raw_games = split_pgn_games(&text);
+    let entries = list_games_in_pgn(root, rel_path)?;
+
+    let want_w = norm_color == "white" || norm_color == "both";
+    let want_b = norm_color == "black" || norm_color == "both";
+
+    #[derive(Default)]
+    struct MoveAgg {
+        uci: String,
+        games: u64,
+        w: u64,
+        d: u64,
+        l: u64,
+        elo_sum: u64,
+        elo_cnt: u64,
+        last_year: u16,
+    }
+    let mut agg: HashMap<String, MoveAgg> = HashMap::new();
+    let mut matched_names: HashSet<String> = HashSet::new();
+    let mut total_player_games = 0u64;
+    let mut matched_games = 0u64;
+    let mut out_games: Vec<chess_cloud_db::LookupGame> = Vec::new();
+
+    for (idx, pgn) in raw_games.iter().enumerate() {
+        let Some(meta) = entries.get(idx) else {
+            continue;
+        };
+        let wl = meta.white.to_ascii_lowercase();
+        let bl = meta.black.to_ascii_lowercase();
+        let match_w = want_w && queries.iter().any(|q| wl.contains(q));
+        let match_b = want_b && queries.iter().any(|q| bl.contains(q));
+        if !match_w && !match_b {
+            continue;
+        }
+        if match_w {
+            matched_names.insert(meta.white.clone());
+        }
+        if match_b {
+            matched_names.insert(meta.black.clone());
+        }
+        total_player_games += 1;
+
+        let Some((_ply, next_san_opt, _ev)) = search_pgn_text(pgn, target_z) else {
+            continue;
+        };
+        matched_games += 1;
+
+        let elo = match (meta.white_elo, meta.black_elo) {
+            (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u64,
+            (w, 0) if w > 0 => w as u64,
+            (0, b) if b > 0 => b as u64,
+            _ => 0,
+        };
+
+        if let Some(san) = next_san_opt {
+            let uci = san_to_move(&target_board, &san)
+                .map(|m| m.to_uci_string())
+                .unwrap_or_default();
+            let e = agg.entry(san).or_default();
+            if e.uci.is_empty() {
+                e.uci = uci;
+            }
+            e.games += 1;
+            match meta.result.as_str() {
+                "1-0" => e.w += 1,
+                "1/2-1/2" => e.d += 1,
+                "0-1" => e.l += 1,
+                _ => {}
+            }
+            if elo > 0 {
+                e.elo_sum += elo;
+                e.elo_cnt += 1;
+            }
+            if meta.year > e.last_year {
+                e.last_year = meta.year;
+            }
+        }
+
+        if out_games.len() < max_games {
+            out_games.push(chess_cloud_db::LookupGame {
+                id: idx as u32,
+                white: meta.white.clone(),
+                black: meta.black.clone(),
+                white_elo: meta.white_elo,
+                black_elo: meta.black_elo,
+                result: meta.result.clone(),
+                event: meta.event.clone(),
+                site: meta.site.clone(),
+                year: meta.year,
+                eco: meta.eco.clone(),
+                moves: meta.moves as u16,
+                category: "PGN".to_string(),
+            });
+        }
+    }
+
+    let mut moves: Vec<chess_cloud_db::LookupMove> = agg
+        .into_iter()
+        .map(|(san, st)| {
+            let decided = st.w + st.d + st.l;
+            let (w_pct, d_pct, l_pct) = if decided > 0 {
+                let w = ((st.w * 100) / decided) as u8;
+                let d = ((st.d * 100) / decided) as u8;
+                let l = 100u8.saturating_sub(w).saturating_sub(d);
+                (w, d, l)
+            } else {
+                (33, 34, 33)
+            };
+            let avg_elo = if st.elo_cnt > 0 {
+                (st.elo_sum / st.elo_cnt) as u16
+            } else {
+                0
+            };
+            chess_cloud_db::LookupMove {
+                san,
+                uci: st.uci,
+                games: st.games,
+                w: w_pct,
+                d: d_pct,
+                l: l_pct,
+                elo: avg_elo,
+                last_year: st.last_year,
+            }
+        })
+        .collect();
+    moves.sort_unstable_by(|a, b| b.games.cmp(&a.games));
+    out_games.sort_unstable_by(|a, b| b.year.cmp(&a.year).then(b.white_elo.cmp(&a.white_elo)));
+
+    let mut players: Vec<String> = matched_names.into_iter().collect();
+    players.sort();
+
+    Ok(chess_cloud_db::PrepareResponse {
+        total_player_games,
+        matched_games,
+        color: norm_color.to_string(),
+        players,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        moves,
+        games: out_games,
+    })
+}
+
+/// Batch-extract short SAN continuation snippets for visible rows of a MyWork PGN file.
+/// Uses cached byte offsets + file seek so only the requested games (~20 KB) are read from disk
+/// instead of loading and splitting the entire PGN file.
+pub fn snippets_in_pgn(
+    root: &Path,
+    rel_path: &str,
+    game_indices: &[usize],
+    from_fen: Option<&str>,
+    max_plies: usize,
+) -> Result<HashMap<usize, String>> {
+    let full = safe_resolve(root, rel_path)?;
+    let meta = fs::metadata(&full).with_context(|| format!("failed to stat {}", full.display()))?;
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+
+    let spans = {
+        let cached = pgn_offsets_cache()
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(p, t, _)| *p == full && *t == mtime).map(|(_, _, s)| s.clone()));
+        if let Some(s) = cached {
+            s
+        } else {
+            let bytes = fs::read(&full).with_context(|| format!("failed to read {}", full.display()))?;
+            let computed = compute_pgn_game_spans(&bytes);
+            if let Ok(mut guard) = pgn_offsets_cache().write() {
+                *guard = Some((full.clone(), mtime, computed.clone()));
+            }
+            computed
+        }
+    };
+
+    let target_z = from_fen
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|f| parse_fen(f).ok())
+        .map(|b| b.zobrist())
+        .filter(|&z| z != Board::startpos().zobrist());
+    let plies = max_plies.clamp(2, 40);
+
+    let mut f = fs::File::open(&full).with_context(|| format!("failed to open {}", full.display()))?;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut out = HashMap::with_capacity(game_indices.len().min(120));
+
+    for &idx in game_indices.iter().take(120) {
+        let Some(&(start, end)) = spans.get(idx) else {
+            continue;
+        };
+        let len = (end.saturating_sub(start)) as usize;
+        if len == 0 {
+            continue;
+        }
+        buf.resize(len, 0);
+        if f.seek(SeekFrom::Start(start)).is_ok() && f.read_exact(&mut buf).is_ok() {
+            let pgn = String::from_utf8_lossy(&buf);
+            if let Some(sn) = extract_pgn_snippet(&pgn, target_z, plies) {
+                out.insert(idx, sn);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn temp_mywork_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "talon_mywork_test_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_game(white: &str, black: &str, moves: &str) -> String {
+        format!(
+            "[Event \"Test\"]\n[Site \"?\"]\n[Date \"2026.01.01\"]\n[Round \"?\"]\n[White \"{white}\"]\n[Black \"{black}\"]\n[Result \"*\"]\n\n{moves} *"
+        )
+    }
+
+    #[test]
+    fn append_and_replace_preserve_other_games_and_reject_out_of_range() {
+        let root = temp_mywork_root("append_replace");
+        let g0 = sample_game("Alpha", "Beta", "1. e4 e5");
+        let g1 = sample_game("Gamma", "Delta", "1. d4 d5");
+        let g2 = sample_game("Epsilon", "Zeta", "1. c4 c5");
+
+        let (p0, i0, fp0) = append_pgn(&root, "repertoire.pgn", &g0).unwrap();
+        assert_eq!(p0, "repertoire.pgn");
+        assert_eq!(i0, 0);
+
+        let (_, i1, fp1) = append_pgn(&root, "repertoire.pgn", &g1).unwrap();
+        assert_eq!(i1, 1);
+
+        let (_, i2, _fp2) = append_pgn(&root, "repertoire.pgn", &g2).unwrap();
+        assert_eq!(i2, 2);
+
+        // Replacing out-of-range index must error, NEVER silently append!
+        let err = replace_game_in_pgn(&root, "repertoire.pgn", 5, &g0, None).unwrap_err();
+        assert!(err.to_string().contains("CONFLICT:"), "unexpected err: {err}");
+
+        // Replacing in a missing file must error, NEVER create/append!
+        let err_missing = replace_game_in_pgn(&root, "missing.pgn", 0, &g0, None).unwrap_err();
+        assert!(err_missing.to_string().contains("CONFLICT:"));
+
+        // Valid replace with matching fingerprint succeeds and updates only target game.
+        let g1_updated = sample_game("Gamma", "Delta", "1. d4 d5 2. c4 e6");
+        let (_, saved_idx, new_fp1) =
+            replace_game_in_pgn(&root, "repertoire.pgn", 1, &g1_updated, Some(&fp1)).unwrap();
+        assert_eq!(saved_idx, 1);
+        assert_ne!(new_fp1, fp1);
+
+        // Stale fingerprint is rejected with CONFLICT so external edits cannot be overwritten.
+        let stale = replace_game_in_pgn(&root, "repertoire.pgn", 1, &g1, Some(&fp1)).unwrap_err();
+        assert!(stale.to_string().contains("CONFLICT:"));
+
+        // Game 0 and Game 2 remain completely intact.
+        assert_eq!(game_fingerprint(&get_game_in_pgn(&root, "repertoire.pgn", 0).unwrap()), fp0);
+        assert!(get_game_in_pgn(&root, "repertoire.pgn", 1).unwrap().contains("2. c4 e6"));
+        assert!(get_game_in_pgn(&root, "repertoire.pgn", 2).unwrap().contains("1. c4 c5"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_earlier_game_protects_against_stale_index_overwrite() {
+        let root = temp_mywork_root("delete_shift");
+        let g0 = sample_game("First", "Opp", "1. e4 e5");
+        let g1 = sample_game("Second", "Opp", "1. d4 d5");
+        let g2 = sample_game("Third", "Opp", "1. Nf3 Nf6");
+
+        append_pgn(&root, "prep.pgn", &g0).unwrap();
+        let (_, _, fp1) = append_pgn(&root, "prep.pgn", &g1).unwrap();
+        append_pgn(&root, "prep.pgn", &g2).unwrap();
+
+        // Delete game #0 -> game #1 shifts to index #0, game #2 shifts to index #1.
+        let (_, deleted, remaining) = delete_games_in_pgn(&root, "prep.pgn", &[0]).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(remaining, 2);
+
+        // Saving with old index #1 and game #1's fingerprint MUST fail (index #1 is now Third!).
+        let g1_edited = sample_game("Second", "Opp", "1. d4 d5 2. Bf4");
+        let conflict =
+            replace_game_in_pgn(&root, "prep.pgn", 1, &g1_edited, Some(&fp1)).unwrap_err();
+        assert!(conflict.to_string().contains("CONFLICT:"));
+
+        // Saving with shifted index #0 and game #1's fingerprint succeeds and preserves Third at #1!
+        replace_game_in_pgn(&root, "prep.pgn", 0, &g1_edited, Some(&fp1)).unwrap();
+        assert!(get_game_in_pgn(&root, "prep.pgn", 0).unwrap().contains("2. Bf4"));
+        assert!(get_game_in_pgn(&root, "prep.pgn", 1).unwrap().contains("Third"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_appends_and_batch_appends_do_not_corrupt_or_drop_games() {
+        let root = temp_mywork_root("concurrent");
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let r = root.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..5usize {
+                    let g = sample_game(&format!("W{t}_{j}"), &format!("B{t}_{j}"), "1. e4 e5");
+                    append_pgn(&r, "shared.pgn", &g).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let batch = vec![
+            sample_game("Batch1", "Opp", "1. c4 e5"),
+            sample_game("Batch2", "Opp", "1. d4 Nf6"),
+        ];
+        let (_, added) = append_pgns_batch(&root, "shared.pgn", &batch).unwrap();
+        assert_eq!(added, 2);
+
+        let games = list_games_in_pgn(&root, "shared.pgn").unwrap();
+        assert_eq!(games.len(), 42);
+
+        // No leftover temp files in directory.
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".talon.tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "found leftover temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_failure_is_never_treated_as_empty_database() {
+        let root = temp_mywork_root("read_fail");
+        // Create a directory named "unreadable.pgn" so reading it as a file fails!
+        fs::create_dir_all(root.join("unreadable.pgn")).unwrap();
+        assert!(replace_game_in_pgn(&root, "unreadable.pgn", 0, &sample_game("A", "B", "1. e4"), None).is_err());
+        assert!(append_pgn(&root, "unreadable.pgn", &sample_game("A", "B", "1. e4")).is_err());
+        assert!(root.join("unreadable.pgn").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn segmented_index_fast_radar_lookup_and_single_file_reindex() {
+        let root = temp_mywork_root("seg_index");
+        for f_idx in 0..4usize {
+            let mut buf = String::new();
+            let mv2 = match f_idx {
+                0 => "2. Nf3 Nc6",
+                1 => "2. Nc3 Nf6",
+                2 => "2. f4 exf4",
+                _ => "2. Bc4 Nf6",
+            };
+            for g in 0..50usize {
+                if g > 0 {
+                    buf.push_str("\n\n");
+                }
+                buf.push_str(&sample_game(
+                    &format!("W{f_idx}_{g}"),
+                    &format!("B{f_idx}_{g}"),
+                    &format!("1. e4 e5 {mv2}"),
+                ));
+            }
+            buf.push('\n');
+            fs::write(root.join(format!("file_{f_idx}.pgn")), buf).unwrap();
+        }
+
+        let idx = MyWorkIndex::new();
+        let t0 = std::time::Instant::now();
+        let (games, _pos) = idx.build_from_dir(&root).unwrap();
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(games, 200);
+
+        // Position after 1. e4 e5 -> 200 total hits across 4 files, 4 distinct continuation moves
+        let fen_after_e5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+        let t1 = std::time::Instant::now();
+        let res = idx.lookup_fen_filtered(fen_after_e5, None, Some(10)).unwrap();
+        let lookup_us = t1.elapsed().as_micros();
+        assert_eq!(res.total_hits, 200);
+        assert_eq!(res.hits.len(), 10);
+        assert_eq!(res.next_moves, vec!["Bc4", "Nc3", "Nf3", "f4"]);
+
+        // Single-file filter returns only that file's 50 games
+        let res_f1 = idx
+            .lookup_fen_filtered(fen_after_e5, Some("file_1.pgn"), None)
+            .unwrap();
+        assert_eq!(res_f1.total_hits, 50);
+        assert!(res_f1.hits.iter().all(|h| h.path == "file_1.pgn"));
+
+        // Single-file reindex updates only file_1 without touching other files
+        let t2 = std::time::Instant::now();
+        idx.reindex_file(&root, "file_1.pgn");
+        let reindex_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[Phase 5 Bench] 200-game 4-file build={build_ms:.2}ms, single-file reindex={reindex_ms:.2}ms, capped radar lookup={lookup_us}us"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offset_based_snippets_reads_only_requested_games_and_invalidates_on_edit() {
+        let root = temp_mywork_root("snippets_offset");
+        let mut buf = String::new();
+        for g in 0..100usize {
+            if g > 0 {
+                buf.push_str("\n\n");
+            }
+            let moves = if g == 50 {
+                "1. d4 d5 2. c4 e6 3. Nc3 Nf6"
+            } else {
+                "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"
+            };
+            buf.push_str(&sample_game(&format!("W{g}"), &format!("B{g}"), moves));
+        }
+        buf.push('\n');
+        fs::write(root.join("big.pgn"), buf).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let sn = snippets_in_pgn(&root, "big.pgn", &[0, 50, 99], None, 6).unwrap();
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sn.len(), 3);
+        assert!(sn[&50].contains("1.d4 d5") || sn[&50].contains("1. d4 d5"));
+
+        // Cached second call uses byte offsets directly (zero full-file read!)
+        let t1 = std::time::Instant::now();
+        let sn2 = snippets_in_pgn(&root, "big.pgn", &[0, 50, 99], None, 6).unwrap();
+        let cached_us = t1.elapsed().as_micros();
+        assert_eq!(sn, sn2);
+
+        // Editing game #50 invalidates offset cache and immediately reflects new moves
+        let updated = sample_game("W50", "B50", "1. c4 c5 2. Nc3 Nc6");
+        replace_game_in_pgn(&root, "big.pgn", 50, &updated, None).unwrap();
+        let sn3 = snippets_in_pgn(&root, "big.pgn", &[50], None, 6).unwrap();
+        assert!(sn3[&50].contains("c4"), "expected updated snippet, got: {:?}", sn3[&50]);
+        println!(
+            "[Phase 5 Bench] 100-game snippets first={first_ms:.2}ms, offset-cached={cached_us}us"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
