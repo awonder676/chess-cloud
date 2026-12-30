@@ -523,7 +523,7 @@ try {
   <div id="dbmSidebarResizer" class="dbm-side-resizer" title="Drag to resize Library sidebar · double-click to reset"></div>
 
   <div class="dbm-main">
-    <!-- Top: My Databases Home (supports Layouts A, B, C) -->
+    <!-- Top: My Databases Home (supports Layouts A, B) -->
     <div class="dbm-top">
       <div class="dbm-bar">
         <div style="display:flex;align-items:center;gap:6px">
@@ -539,7 +539,6 @@ try {
             <button type="button" class="seg-tab active" data-am="grid" title="Card Grid">⊞</button>
             <button type="button" class="seg-tab" data-am="list" title="Compact Table">☰</button>
           </div>
-          <button type="button" id="dbmTogglePreviewBtn" class="outline-btn" hidden title="Toggle bottom game preview pane">▾ Preview</button>
           <button type="button" id="dbmBulkHideBtn" class="outline-btn" hidden title="Hide or unhide checked databases">👁 Hide</button>
           <button type="button" id="dbmBulkDeleteBtn" class="danger-btn" hidden title="Move checked databases to Recently Deleted (14 days)">🗑 Delete</button>
           <button type="button" id="dbmImportCenterBtn" class="keep-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database">📥 Import</button>
@@ -551,7 +550,9 @@ try {
         </div>
       </div>
 
-      <!-- Smart Home Dashboard (rendered for Layouts A, B, and compact strip for C) -->
+      <div id="dbmPrepHost" class="dbm-prep-host" hidden></div>
+
+      <!-- Smart Home Dashboard (rendered for Layouts A and B) -->
       <div id="dbmHomeDashboard" class="dbm-home-dash"><span role="status">Loading databases…</span></div>
 
       <div class="dbm-list-wrap" id="dbmListWrap">
@@ -573,8 +574,8 @@ try {
     <!-- Bottom: Database Preview + Mini Board -->
     <div class="dbm-bottom" id="dbmBottom">
       <div class="dbm-preview-left">
-        <div class="dbm-bar">
-          <div class="title-group" style="flex-wrap:nowrap">
+        <div class="dbm-bar dbm-open-bar">
+          <div class="title-group">
             <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to My Databases list">← All Databases</button>
             <div class="seg-tabs" id="dbmSubTabs" role="tablist" style="margin-right:4px">
               <button type="button" class="seg-tab active" id="dbmSubTabGames" data-dbmsub="games">Games</button>
@@ -585,15 +586,12 @@ try {
             <strong id="dbmPreviewTitle">Database Preview</strong>
           </div>
           <div class="tools" id="dbmGamesTools">
-            <button type="button" id="dbmMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current Board notation">⊕ Merge into Board</button>
+            <button type="button" id="dbmMergeSelBtn" class="keep-btn" hidden title="Merge checked games into current Board notation">⊕ Merge</button>
             <button type="button" id="dbmDeleteSelBtn" class="danger-btn" hidden title="Delete checked games from this MyWork PGN database">🗑 Delete</button>
-            <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player (e.g. Carlsen)…">
-            <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…">
-            <button type="button" id="dbmEliteBtn" class="chip elite-chip active">★ ≥2400</button>
-            <button type="button" id="dbmTtBtn" class="chip" title="Filter for Titled Tuesday games">🏆 Titled Tuesday</button>
-            <button type="button" id="dbmFilterModalBtn" title="Advanced Filter &amp; Position Search (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
+            <input id="dbmSearchPlayer" class="dbm-input" type="search" placeholder="Filter player…" title="The list updates as you type">
+            <input id="dbmSearchEvent" class="dbm-input" type="search" placeholder="Filter event…" title="The list updates as you type">
+            <button type="button" id="dbmFilterModalBtn" title="Search by player, rating, year, event or position (Ctrl+F)"><svg><use href="#search"/></svg>Ctrl+F</button>
             <button type="button" id="dbmColsBtn" class="outline-btn" title="Show or hide table columns (right-click any header too)">⚙ Cols</button>
-            <button type="button" id="dbmSearchGo">Apply</button>
           </div>
           <div class="tools" id="dbmPlayersTools" hidden>
             <input id="dbmPlayerFilterInput" class="dbm-input" type="search" placeholder="Search players…" style="width:170px">
@@ -1225,9 +1223,8 @@ try {
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Databases &amp; Prepare Against</div>
       <label style="margin:2px 0 0">Database layout
         <select id="gsHomeLayout">
-          <option value="A">A — Detailed · folders, cards and quick prep</option>
-          <option value="B">B — Compact · quick access and pins</option>
-          <option value="C">C — Table with collapsible preview</option>
+          <option value="A">Detailed: folder sidebar, with cards or a table</option>
+          <option value="B">Compact: one simple list with your pinned and recent databases first</option>
         </select>
       </label>
       <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:2px 0 0;cursor:pointer">
@@ -1263,7 +1260,7 @@ try {
 <dialog id="onlineImportDialog" class="dialog-compact">
   <form id="onlineImportForm">
     <h2>☁ Sync Online Games (Chess.com &amp; Lichess)</h2>
-    <p class="note" style="margin-top:0">Fetches your games directly from the free public APIs into a local <code>MyWork</code> PGN database. Re-syncing automatically skips duplicates.</p>
+    <p class="note" style="margin-top:0">Fetches your games directly from the free public APIs into a local <code>MyWork</code> PGN database. Syncing again only adds games that are not saved there yet.</p>
     <div class="grid-2">
       <label>Chess.com Username
         <input id="oiChessComUser" type="text" placeholder="e.g. Hikaru" autocomplete="off">
@@ -1520,7 +1517,7 @@ window.talonReady = new Promise((resolve, reject) => {
   document.getElementById('databasesView').hidden = false;
   try {
     const settings = JSON.parse(localStorage.getItem('chess-cloud-cfg-v1') || '{}');
-    document.getElementById('databasesView').dataset.homeLayout = settings.homeLayout || 'A';
+    document.getElementById('databasesView').dataset.homeLayout = settings.homeLayout === 'B' ? 'B' : 'A';
   } catch {}
   if (window.__talonNativeStartup) return start();
   // A minimized WebView may suspend animation frames. Whichever fires first owns boot.

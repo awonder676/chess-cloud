@@ -42,6 +42,11 @@ let cfg = Object.assign({
   showNotation: true,
   showEngines: true,
 }, readJSON(STORAGE_CFG));
+// The former layout C was the Detailed layout's table view, so its users land there.
+if (cfg.homeLayout === 'C') {
+  cfg.homeLayout = 'A';
+  cfg.homeViewMode = 'list';
+}
 let boards = [];
 let activeBoardId = null;
 let boardSeq = 1;
@@ -63,7 +68,7 @@ let activeGameHeaders = {
   white: '', black: '', whiteElo: '', blackElo: '', event: '', site: '',
   date: '', round: '?', eco: '', result: '*', annotator: '',
 };
-let activeDbFilter = { white: '', black: '', event: '', eco: '', result: 'any', minElo: 2400, minYear: 0, maxYear: 0, sort: 'relevance' };
+let activeDbFilter = { white: '', black: '', event: '', eco: '', result: 'any', minElo: 0, minYear: 0, maxYear: 0, sort: 'relevance' };
 let setupPieces = {};
 let setupTool = 'P'; // piece char or 'erase'
 let startFen = Chess.START_FEN;
@@ -4145,12 +4150,15 @@ function resetMiniPreview(label = 'Select a game to preview') {
 }
 
 const dbmCheckedGames = new Map();
+// True while the ticked rows came from a drag rectangle. Rows ticked by hand stay ticked on click.
+let dbmBoxSelected = false;
+let boardDbBoxSelected = false;
 function updateDbmMergeBtn() {
   const btn = $('dbmMergeSelBtn');
   const n = dbmCheckedGames.size;
   if (btn) {
     btn.hidden = n === 0;
-    btn.textContent = `⊕ Merge into Board (${n})`;
+    btn.textContent = `⊕ Merge (${n})`;
   }
   const delBtn = $('dbmDeleteSelBtn');
   if (delBtn) {
@@ -4624,7 +4632,8 @@ function makeDbmGameRow(g, isMyWorkPath, tbody) {
     e.dataTransfer.setData('text/plain', `${draggedMultiGameEntries.length} game(s)`);
   };
   tr.ondragend = () => { setTimeout(() => { draggedMultiGameEntries = null; }, 50); };
-  tr.onclick = async () => {
+  tr.onclick = async e => {
+    if (dbmBoxSelected && !e.ctrlKey && !e.metaKey && !e.shiftKey) clearBoxSelection('dbm');
     dbmFocusPane = 'games';
     dbmVirtState.activeKey = rowKey;
     for (const r of tbody.querySelectorAll('tr')) r.classList.remove('active-row');
@@ -4862,17 +4871,10 @@ function invalidateMyWorkCache(relPath = null) {
   }
 }
 
-function isTitledTuesdayGame(g) {
-  const hay = `${g.event || ''} ${g.site || ''} ${g.white || ''} ${g.black || ''}`.toLowerCase();
-  return hay.includes('titled tuesday') || hay.includes('titled-tuesday') || /\btt\b/.test(hay);
-}
-
 function filterAndRenderMyWorkGames(fullView = false) {
   const playerQ = ($('dbmSearchPlayer')?.value || '').trim().toLowerCase();
   const evQ = ($('dbmSearchEvent')?.value || '').trim().toLowerCase();
-  const ttOnly = Boolean($('dbmTtBtn')?.classList.contains('active'));
   const filtered = dbmCurrentMyWorkGames.filter(g => {
-    if (ttOnly && !isTitledTuesdayGame(g)) return false;
     if (playerQ && !(`${g.white || ''} ${g.black || ''}`).toLowerCase().includes(playerQ)) return false;
     if (evQ && !(`${g.event || ''} ${g.eco || ''}`).toLowerCase().includes(evQ)) return false;
     return true;
@@ -5842,9 +5844,6 @@ async function loadDatabasesWindow() {
     btn.classList.toggle('active', active);
     btn.textContent = active && smallHiddenCount > 0 ? `✦ Focus (${smallHiddenCount} small hidden)` : '✦ Focus';
   }
-  if ($('dbmTogglePrepBtn')) {
-    $('dbmTogglePrepBtn').classList.toggle('active', Boolean(cfg.showPrepHero));
-  }
 
   filteredMw.sort((a, b) => {
     let cmp = 0;
@@ -5884,7 +5883,7 @@ async function loadDatabasesWindow() {
   }
   syncSelectAllCb();
 
-  // Render Smart Home Dashboard (Layouts A, B, C)
+  // Render Smart Home Dashboard (Layouts A, B)
   if (typeof renderHomeDashboard === 'function') {
     const dashDbs = [];
     if (showBaza) {
@@ -5941,10 +5940,9 @@ async function loadBazaPreview() {
   dbmCurrentMyWorkPath = null;
   const player = $('dbmSearchPlayer')?.value.trim() || '';
   const ev = $('dbmSearchEvent')?.value.trim() || activeDbFilter.event || '';
-  const elite = $('dbmEliteBtn')?.classList.contains('active');
-  const minElo = Math.max(elite ? 2400 : 0, activeDbFilter.minElo || 0);
+  const minElo = activeDbFilter.minElo || 0;
   const refName = getRefDbShortLabel();
-  $('dbmPreviewTitle').textContent = `Database Preview: ${refName} (loading…)`;
+  $('dbmPreviewTitle').textContent = `${refName} (loading…)`;
   if ($('dbmPreviewGames')) {
     $('dbmPreviewGames').innerHTML = `<tr><td colspan="11" style="color:var(--muted);padding:12px">Loading ${escHtml(refName)}…</td></tr>`;
   }
@@ -5971,7 +5969,7 @@ async function loadBazaPreview() {
       ? `${data.matched_games.toLocaleString()} / ${(data.total_games || 0).toLocaleString()} games`
       : `${(data.total_games || 0).toLocaleString()} games`;
     const sampStr = data.sampled ? ' · sampled' : '';
-    $('dbmPreviewTitle').textContent = `Database Preview: ${refName} (${matchedStr} · ${(data.elapsed_ms || 0).toFixed(0)}ms${sampStr})`;
+    $('dbmPreviewTitle').textContent = `${refName} · ${matchedStr}${sampStr}`;
     renderPreviewGamesRows(data.games || [], null);
   } catch (err) {
     if (seq !== dbmPreviewSeq) return;
@@ -5983,27 +5981,17 @@ function applyDbmQuickFilter() {
   if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames();
   else loadBazaPreview();
 }
-$('dbmSearchGo').onclick = applyDbmQuickFilter;
-$('dbmSearchPlayer').onkeydown = e => { if (e.key === 'Enter') applyDbmQuickFilter(); };
-$('dbmSearchEvent').onkeydown = e => { if (e.key === 'Enter') applyDbmQuickFilter(); };
-$('dbmEliteBtn').onclick = () => {
-  const on = !$('dbmEliteBtn').classList.contains('active');
-  $('dbmEliteBtn').classList.toggle('active', on);
-  activeDbFilter.minElo = on ? 2400 : 0;
-  if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames();
-  else loadBazaPreview();
-};
-if ($('dbmTtBtn')) {
-  $('dbmTtBtn').onclick = () => {
-    const on = !$('dbmTtBtn').classList.contains('active');
-    $('dbmTtBtn').classList.toggle('active', on);
-    if (dbmCurrentMyWorkPath) {
-      filterAndRenderMyWorkGames();
-    } else {
-      $('dbmSearchEvent').value = on ? 'Titled Tuesday' : '';
-      activeDbFilter.event = on ? 'Titled Tuesday' : '';
-      loadBazaPreview();
-    }
+// The list follows the two boxes as you type. The pause keeps large databases responsive.
+let dbmQuickFilterTimer = null;
+for (const id of ['dbmSearchPlayer', 'dbmSearchEvent']) {
+  $(id).oninput = () => {
+    clearTimeout(dbmQuickFilterTimer);
+    dbmQuickFilterTimer = setTimeout(applyDbmQuickFilter, dbmCurrentMyWorkPath ? 120 : 350);
+  };
+  $(id).onkeydown = e => {
+    if (e.key !== 'Enter') return;
+    clearTimeout(dbmQuickFilterTimer);
+    applyDbmQuickFilter();
   };
 }
 
@@ -6207,19 +6195,29 @@ if ($('onlineImportForm')) {
     const btn = $('oiSubmitBtn');
     if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
     if ($('oiError')) $('oiError').textContent = '';
-    if ($('oiStatus')) $('oiStatus').textContent = 'Fetching games from Chess.com / Lichess APIs…';
+    if ($('oiStatus')) $('oiStatus').textContent = 'Checking Chess.com and Lichess for new games. This can take up to a minute…';
     try {
       const res = await bridgeFetch('/api/mywork/import-online', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      const summary = res.added
+        ? `Added ${res.added} new game${res.added === 1 ? '' : 's'} to ${res.path}`
+        : `No new games. ${res.path} is up to date`;
       invalidateMyWorkCache(res.path);
+      if (res.warnings?.length) {
+        if ($('oiError')) $('oiError').textContent = `${summary}. ${res.warnings.join(' ')}`;
+        await loadDatabasesWindow();
+        loadMyWorkTree();
+        return;
+      }
       $('onlineImportDialog')?.close();
+      if (!res.added) { toast(summary); return; }
       await loadDatabasesWindow();
       loadMyWorkTree();
       const baseTitle = res.path.replace(/\.pgn$/i, '');
       openOrFocusDbmTab('mywork', res.path, baseTitle);
-      toast(`Synced ${res.added} new game${res.added === 1 ? '' : 's'} into ${res.path} (${res.skipped_duplicates} already saved)`);
+      toast(summary);
     } catch (err) {
       if ($('oiError')) $('oiError').textContent = err.message || 'Sync failed';
     } finally {
@@ -6836,7 +6834,6 @@ $('filterForm').onsubmit = async e => {
 
       if (request.signal.aborted || !dialog.open) return;
       activeDbFilter = filter;
-      $('dbmEliteBtn').classList.toggle('active', filter.minElo >= 2400);
       const scopeLabel = choice.text;
       const summary = referenceTotal > referenceShown
         ? ' · showing ' + referenceShown + ' of ' + referenceTotal.toLocaleString() + ' reference matches' : '';
@@ -9422,6 +9419,20 @@ async function copySelectedGamesToClipboard() {
   }
 }
 
+function clearBoxSelection(mode) {
+  const isDbm = mode === 'dbm';
+  (isDbm ? dbmCheckedGames : dbSelectedGames).clear();
+  for (const r of document.querySelectorAll(isDbm ? '#dbmPreviewGames tr' : '#matchingGames tbody tr')) {
+    const cb = r.querySelector('.row-check');
+    if (!cb) continue;
+    cb.checked = false;
+    r.classList.remove('selected-row');
+    r.draggable = false;
+  }
+  if (isDbm) { dbmBoxSelected = false; updateDbmMergeBtn(); }
+  else { boardDbBoxSelected = false; updateDbMergeBtn(); }
+}
+
 // ChessBase-style dashed marquee rubber-band box selection for game tables
 function wireMarqueeTableSelection(containerEl, mode) {
   if (!containerEl || containerEl.dataset.marqueeWired) return;
@@ -9461,24 +9472,7 @@ function wireMarqueeTableSelection(containerEl, mode) {
         boxEl = document.createElement('div');
         boxEl.className = 'marquee-select-box';
         document.body.append(boxEl);
-        if (!additive) {
-          if (mode === 'dbm') {
-            dbmCheckedGames.clear();
-            for (const r of containerEl.querySelectorAll('tbody tr:not(.virt-spacer)')) {
-              const cb = r.querySelector('.row-check');
-              if (cb) cb.checked = false;
-              r.classList.remove('selected-row');
-              r.draggable = false;
-            }
-          } else {
-            dbSelectedGames.clear();
-            for (const r of containerEl.querySelectorAll('tbody tr')) {
-              const cb = r.querySelector('.row-check');
-              if (cb) cb.checked = false;
-              r.classList.remove('selected-row');
-            }
-          }
-        }
+        if (!additive) clearBoxSelection(mode);
       }
       const left = Math.min(startX, ev.clientX);
       const top = Math.min(startY, ev.clientY);
@@ -9538,6 +9532,8 @@ function wireMarqueeTableSelection(containerEl, mode) {
         if (boxEl) { boxEl.remove(); boxEl = null; }
         suppressClickUntil = performance.now() + 180;
         const cnt = mode === 'dbm' ? dbmCheckedGames.size : dbSelectedGames.size;
+        if (mode === 'dbm') dbmBoxSelected = cnt > 0;
+        else boardDbBoxSelected = cnt > 0;
         if (cnt > 0) toast(`Selected ${cnt} game${cnt === 1 ? '' : 's'} (Ctrl+C to copy, or drag onto a DB tab)`);
       }
     };
@@ -10975,6 +10971,7 @@ function renderSortableGamesTable({ container, games, dbKey, fromFen, cfgHiddenK
         updateDbMergeBtn();
         return;
       }
+      if (cb && boardDbBoxSelected) clearBoxSelection('boardDb');
       const lbl = `${shortSurname(g.white)} – ${shortSurname(g.black)}`;
       try {
         const pgn = await fetchThisGamePgn();
@@ -11589,7 +11586,7 @@ if ($('dbmPlayerSortSelect')) $('dbmPlayerSortSelect').onchange = loadDbmPlayers
 
 // --- 5. Home Page Layouts A, B, and C ---
 let homeFilterQuery = '';
-let homeLayoutAViewMode = 'grid'; // 'grid' | 'list'
+let homeLayoutAViewMode = cfg.homeViewMode === 'list' ? 'list' : 'grid';
 let homeSelectedCardKeys = new Set();
 let homeShowAllCards = false;
 let homeLastMarqueeEndTs = 0;
@@ -11699,29 +11696,22 @@ function buildHomeBulkBar(getVisibleKeys, onSync) {
 }
 
 function applyHomeLayout(layout) {
-  const norm = ['A', 'B', 'C'].includes(layout) ? layout : 'A';
+  const norm = layout === 'B' ? 'B' : 'A';
   const view = $('databasesView');
   if (view) {
     view.dataset.homeLayout = norm;
-    if (norm === 'C') {
-      view.classList.toggle('preview-collapsed', cfg.homeCPreviewCollapsed !== false);
-    } else {
-      view.classList.remove('preview-collapsed');
-    }
     view.classList.toggle('show-list-mode', norm === 'A' && homeLayoutAViewMode === 'list');
   }
   for (const b of document.querySelectorAll('#dbmViewModeToggle button')) {
     b.classList.toggle('active', b.dataset.am === homeLayoutAViewMode);
-  }
-  if ($('dbmTogglePreviewBtn')) {
-    $('dbmTogglePreviewBtn').hidden = norm !== 'C';
-    $('dbmTogglePreviewBtn').textContent = (cfg.homeCPreviewCollapsed !== false) ? '▸ Show Preview' : '▾ Hide Preview';
   }
 }
 
 for (const b of document.querySelectorAll('#dbmViewModeToggle button')) {
   b.onclick = () => {
     homeLayoutAViewMode = b.dataset.am;
+    cfg.homeViewMode = homeLayoutAViewMode;
+    writeJSON(STORAGE_CFG, cfg);
     applyHomeLayout(cfg.homeLayout || 'A');
   };
 }
@@ -11736,7 +11726,7 @@ if ($('dbmTogglePrepBtn')) {
   $('dbmTogglePrepBtn').onclick = () => {
     cfg.showPrepHero = !cfg.showPrepHero;
     writeJSON(STORAGE_CFG, cfg);
-    loadDatabasesWindow();
+    renderPrepPanel(true);
   };
 }
 $('dbmQuickFilterInput').onkeydown = e => {
@@ -11757,14 +11747,6 @@ if ($('dbmQuickFilterInput')) {
       tr.style.display = (!ql || txt.includes(ql)) ? '' : 'none';
     }
     if (typeof window.__rerenderHomeGrid === 'function') window.__rerenderHomeGrid();
-  };
-}
-
-if ($('dbmTogglePreviewBtn')) {
-  $('dbmTogglePreviewBtn').onclick = () => {
-    cfg.homeCPreviewCollapsed = !(cfg.homeCPreviewCollapsed !== false);
-    writeJSON(STORAGE_CFG, cfg);
-    applyHomeLayout(cfg.homeLayout || 'A');
   };
 }
 
@@ -11842,8 +11824,50 @@ function renderCompactLibrary(dash, ctx) {
   draw();
 }
 
+// The Prepare panel sits above the list in every layout, so its button always has something to toggle.
+let homePrepCtx = null;
+function renderPrepPanel(focus = false) {
+  const host = $('dbmPrepHost');
+  const open = Boolean(cfg.showPrepHero);
+  host.hidden = !open;
+  $('dbmTogglePrepBtn').classList.toggle('active', open);
+  $('dbmTogglePrepBtn').setAttribute('aria-expanded', String(open));
+  if (!open) return;
+  if (!host.firstChild) {
+    host.innerHTML = `
+      <div class="home-quick-prep">
+        <span class="home-qp-title">🎯 Prepare Against</span>
+        <input type="search" class="home-qp-input" placeholder="Opponent name (e.g. Carlsen, Nakamura)…" autocomplete="off">
+        <select class="home-qp-select" title="Database to look the opponent up in"></select>
+        <button type="button" class="home-qp-btn primary" data-qp="white">vs White</button>
+        <button type="button" class="home-qp-btn" data-qp="black">vs Black</button>
+      </div>`;
+    const input = host.querySelector('input');
+    const go = color => {
+      const name = input.value.trim();
+      if (!name) { input.focus(); toast('Enter an opponent name to prepare against'); return; }
+      launchPrepareAgainst({ dbKey: host.querySelector('select').value, players: [name], color, flipBoard: true });
+    };
+    for (const b of host.querySelectorAll('[data-qp]')) b.onclick = () => go(b.dataset.qp);
+    input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go('white'); } };
+  }
+  if (homePrepCtx) {
+    const select = host.querySelector('select');
+    const { allMwFiles, hasRefIndex, refTitle } = homePrepCtx;
+    const opts = allMwFiles.map(f => new Option(f.name.replace(/\.pgn$/i, ''), f.path));
+    if (hasRefIndex) opts.unshift(new Option(refTitle, 'baza'));
+    if (!opts.length) opts.push(new Option('No DBs yet', ''));
+    const wanted = select.value || getEffectiveDefaultRefDbKey(allMwFiles, hasRefIndex);
+    select.replaceChildren(...opts);
+    if (opts.some(o => o.value === wanted)) select.value = wanted;
+  }
+  if (focus) host.querySelector('input').focus();
+}
+
 function renderHomeDashboard(ctx) {
   window.__rerenderHomeGrid = null;
+  homePrepCtx = ctx;
+  renderPrepPanel();
   const dash = $('dbmHomeDashboard');
   if (!dash) return;
   const layout = cfg.homeLayout || 'A';
@@ -11858,37 +11882,6 @@ function renderHomeDashboard(ctx) {
   if ($('dbmListWrap')) $('dbmListWrap').style.display = '';
 
   const defaultRefKey = getEffectiveDefaultRefDbKey(ctx.allMwFiles, ctx.hasRefIndex);
-
-  const buildQuickPrepBar = (compact = false) => {
-    const wrap = document.createElement('div');
-    wrap.className = 'home-quick-prep';
-    if (compact) wrap.style.padding = '7px 10px';
-    const optionsHtml = [
-      ...(ctx.hasRefIndex ? [`<option value="baza">${escHtml(ctx.refTitle)}</option>`] : []),
-      ...ctx.allMwFiles.map(f => `<option value="${escHtml(f.path)}">${escHtml(f.name.replace(/\.pgn$/i, ''))}</option>`),
-    ].join('') || '<option value="">No DBs yet</option>';
-
-    wrap.innerHTML = `
-      <span class="home-qp-title">🎯 Prepare Against</span>
-      <input type="search" class="home-qp-input" placeholder="Opponent name (e.g. Carlsen, Nakamura)…" autocomplete="off">
-      <select class="home-qp-select" title="Reference database for Quick Prep">${optionsHtml}</select>
-      <button type="button" class="home-qp-btn primary" data-qpw>vs White</button>
-      <button type="button" class="home-qp-btn" data-qpb>vs Black</button>
-    `;
-    const sel = wrap.querySelector('.home-qp-select');
-    const inp = wrap.querySelector('.home-qp-input');
-    if (defaultRefKey && [...sel.options].some(o => o.value === defaultRefKey)) sel.value = defaultRefKey;
-
-    const go = color => {
-      const name = inp.value.trim();
-      if (!name) { inp.focus(); toast('Enter an opponent name to prepare against'); return; }
-      launchPrepareAgainst({ dbKey: sel.value || defaultRefKey, players: [name], color, flipBoard: true });
-    };
-    wrap.querySelector('[data-qpw]').onclick = () => go('white');
-    wrap.querySelector('[data-qpb]').onclick = () => go('black');
-    inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go('white'); } };
-    return wrap;
-  };
 
   const openRecentGame = async rg => {
     const titleTxt = rg.white && rg.black && (rg.white !== '?' || rg.black !== '?')
@@ -11996,42 +11989,6 @@ function renderHomeDashboard(ctx) {
 
   const frag = document.createDocumentFragment();
 
-  // ---- OPTION C: Compact Strip + Classic Table + Collapsible Preview ----
-  if (layout === 'C') {
-    frag.append(buildQuickPrepBar(true));
-    const pillsRow = document.createElement('div');
-    pillsRow.className = 'home-c-row';
-    const recentItems = [
-      ...ctx.recentDbs.slice(0, 4).map(rd => ({
-        icon: rd.key === 'baza' ? '👑' : '📂',
-        label: ctx.labelForDbKey(rd.key),
-        action: () => ctx.openDbByKey(rd.key),
-      })),
-      ...ctx.recentGames.slice(0, 3).map(rg => ({
-        icon: '♟',
-        label: (rg.white && rg.black) ? `${shortSurname(rg.white)}–${shortSurname(rg.black)}` : (rg.title || 'Game'),
-        action: () => openRecentGame(rg),
-      })),
-    ];
-    if (recentItems.length) {
-      const lbl = document.createElement('span');
-      lbl.className = 'home-sec-title';
-      lbl.textContent = 'Recent:';
-      pillsRow.append(lbl);
-      for (const it of recentItems) {
-        const pill = document.createElement('button');
-        pill.type = 'button';
-        pill.className = 'home-c-pill';
-        pill.innerHTML = `${it.icon}<span>${escHtml(it.label)}</span>`;
-        pill.onclick = it.action;
-        pillsRow.append(pill);
-      }
-      frag.append(pillsRow);
-    }
-    dash.replaceChildren(frag);
-    return;
-  }
-
   if (layout === 'B') {
     renderCompactLibrary(dash, ctx);
     return;
@@ -12066,9 +12023,6 @@ function renderHomeDashboard(ctx) {
       fr.remove();
     };
     frag.append(fr);
-  }
-  if (cfg.showPrepHero) {
-    frag.append(buildQuickPrepBar(false));
   }
 
   // Optional Continue Where You Left Off (hidden by default since Recent Games/DBs are in sidebar)

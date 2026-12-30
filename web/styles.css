@@ -1313,6 +1313,19 @@ body.vertical-tabs .boards-bar.collapsed-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   padding: 5px 10px; background: #1f1f1f; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--ice); flex: none;
 }
+/* An opened database keeps its controls on one row: the title and the filter boxes give way first. */
+.dbm-open-bar { flex-wrap: nowrap; }
+.dbm-open-bar .title-group { flex: 1 0 auto; }
+.dbm-open-bar .title-group > * { flex: none; }
+.dbm-open-bar #dbmPreviewTitle { flex: 1 1 0; width: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dbm-open-bar .tools { flex: 0 1 auto; min-width: 0; flex-wrap: nowrap; }
+.dbm-open-bar button { white-space: nowrap; }
+.dbm-open-bar .dbm-input { flex: 0 1 130px; min-width: 44px; width: 130px; }
+/* Only a small window with ticked games needs a second row, for Merge and Delete. */
+@media (max-width: 1200px) {
+  .dbm-open-bar:has(#dbmMergeSelBtn:not([hidden])) { flex-wrap: wrap; }
+}
+.dbm-prep-host { flex: none; padding: 10px 14px 0; }
 .dbm-input {
   height: 24px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line);
   background: #141414; color: var(--ice); font-size: 12px; width: 150px;
@@ -1676,7 +1689,7 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 /* Home Layout Switcher */
 .dbm-layout-switch .seg-tab { min-height: 20px; padding: 0 7px; font-size: 11px; font-weight: 700; }
 
-/* Home Dashboard Container (Layouts A, B, C) */
+/* Home Dashboard Container (Layouts A, B) */
 .dbm-home-dash {
   flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px;
   display: flex; flex-direction: column; gap: 14px;
@@ -1693,12 +1706,7 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 #databasesView[data-home-layout="A"]:not(.db-opened) .dbm-list-wrap,
 #databasesView[data-home-layout="B"]:not(.db-opened) .dbm-list-wrap { display: none; }
 
-/* Layout C: Compact Home Strip + Classic Table + Collapsible Preview */
-#databasesView[data-home-layout="C"]:not(.db-opened) .dbm-home-dash {
-  flex: none; overflow: visible; padding: 8px 12px; gap: 8px; border-bottom: 1px solid var(--line);
-}
-#databasesView[data-home-layout="C"]:not(.db-opened).preview-collapsed .dbm-top { flex: 1 1 100%; border-bottom: 0; }
-#databasesView[data-home-layout="C"]:not(.db-opened).preview-collapsed .dbm-bottom { display: none; }
+/* Layout A, table view */
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-list-wrap { display: block; flex: 1; min-height: 0; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash { flex: none; padding: 0 12px; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash:empty { display: none; padding: 0; }
@@ -1840,14 +1848,6 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 
 
 /* Layout C Compact Strip */
-.home-c-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.home-c-pill {
-  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 99px;
-  background: var(--panel); border: 1px solid var(--line); font-size: 11.5px; color: var(--ice);
-  cursor: pointer; max-width: 210px;
-}
-.home-c-pill:hover { border-color: var(--accent); background: var(--accent-soft); }
-.home-c-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Light Theme Overrides for New Components */
 body[data-theme="light"] .prep-bar,
@@ -1864,7 +1864,6 @@ body[data-theme="light"] .prep-chips-bar { background: #f8f9fb; }
 body[data-theme="light"] .prep-chip { background: #dbeafe; border-color: #93c5fd; color: #1e3a8a; }
 body[data-theme="light"] .home-recent-card,
 body[data-theme="light"] .home-db-card,
-body[data-theme="light"] .home-c-pill { background: #ffffff; border-color: #d1d5db; color: #111827; }
 body[data-theme="light"] .home-recent-card:hover,
 body[data-theme="light"] .home-db-card:hover { background: #f8fafc; border-color: #2563eb; }
 body[data-theme="light"] .home-dbc-name,

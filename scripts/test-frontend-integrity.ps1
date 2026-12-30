@@ -466,6 +466,38 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(fill.style.width === '100%' && fill.classList.contains('done'), 'Completed job should show 100% green bar');
   });
 
+  await test('Prepare opens and closes its panel in both database layouts', () => {
+    for (const layout of ['A', 'B']) {
+      cfg.homeLayout = layout;
+      cfg.showPrepHero = false;
+      renderHomeDashboard({ dbs: [], allMwFiles: [], hasRefIndex: false, recentGames: [], recentDbs: [], pinnedList: [] });
+      const host = document.getElementById('dbmPrepHost');
+      assert(host.hidden, `Layout ${layout}: panel should start closed`);
+      document.getElementById('dbmTogglePrepBtn').click();
+      assert(!host.hidden && host.querySelector('input'), `Layout ${layout}: panel did not open`);
+      document.getElementById('dbmTogglePrepBtn').click();
+      assert(host.hidden, `Layout ${layout}: panel did not close`);
+    }
+  });
+
+  await test('Clicking a new row clears a drag selection but keeps rows ticked by hand', () => {
+    const games = [0, 1, 2].map(index => ({ index, white: 'W' + index, black: 'B', result: '*', pgn: '1. e4 *' }));
+    const tbody = document.getElementById('dbmPreviewGames');
+    tbody.replaceChildren(...games.map(g => makeDbmGameRow(g, 'rep.pgn', tbody)));
+    const rows = [...tbody.children];
+    const tick = i => { const cb = rows[i].querySelector('.row-check'); cb.checked = true; cb.onchange(); };
+    dbmCheckedGames.clear();
+    dbmBoxSelected = false;
+    tick(0);
+    rows[2].click();
+    assert(dbmCheckedGames.size === 1, 'A hand-ticked row was cleared');
+    tick(1);
+    dbmBoxSelected = true;
+    rows[2].click();
+    assert(dbmCheckedGames.size === 0, 'The drag selection was not cleared');
+    assert(!tbody.querySelector('.selected-row, .row-check:checked'), 'Cleared rows still look selected');
+  });
+
   const pre = document.createElement('pre');
   pre.id = 'phase8-test-results';
   pre.textContent = JSON.stringify({ results });

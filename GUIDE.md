@@ -14,7 +14,7 @@
     - **⚙ Properties** (safely rename file & pick a custom icon)
     - **👁 Hide / Unhide** · **🗑 Move to Recently Deleted** (auto-flushes after 14 days, restorable anytime)
   - **☁ Sync Online Games:** Pulls your Chess.com and Lichess games directly from the free public APIs into a local `MyWork` PGN database, auto-tagging **Titled Tuesday** games and deduplicating on re-sync.
-  - **🏆 Titled Tuesday** chip: 1-click filter inside any open database.
+  - **Titled Tuesday games:** type `Titled Tuesday` in the event box of any open database, or use Ctrl+F.
 - **Board & Analysis Workspace:**
   - **Engines:** Local Stockfish & Lc0 spawn lazily on demand (0 MB idle) and auto-unload when toggled off or when closing a board. Connect to **Vast.ai** cloud engines in 1 click via **Cloud / SSH** with automatic idle/exit destroy guardrails.
   - **Twin-Board Compare (`⇄`):** Split-CPU dual Stockfish with tandem **Link Moves** and **Sandbox / What-If (`✎`)** mode.
