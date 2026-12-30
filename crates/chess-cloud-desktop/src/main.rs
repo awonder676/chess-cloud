@@ -17,8 +17,15 @@ use wry::{WebContext, WebViewBuilder};
 const DEFAULT_PORT: u16 = 8787;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
+mod snapshot;
+
 enum UserEvent {
     ForceClose,
+    #[cfg(windows)]
+    PageReady { light: bool, capture: bool },
 }
 
 #[cfg(not(windows))]
@@ -792,13 +799,28 @@ fn main() {
         .build(&event_loop)
         .expect("failed to create Talon window");
 
-    // Replace Win32's default bright-white (#ffffff) window class brush with a calm muted slate
-    // (#dde2eb) so not even a single bright-white frame flashes while WebView2 attaches.
-    #[cfg(windows)]
-    set_window_bg_brush(window.hwnd(), 221, 226, 235);
-
     let wv_dir = webview_data_dir(&data_dir, portable_mode);
     let _ = std::fs::create_dir_all(&wv_dir);
+    #[cfg(windows)]
+    let theme_marker = wv_dir.join("talon-light");
+    #[cfg(windows)]
+    let light = theme_marker.is_file();
+    #[cfg(windows)]
+    let background = if light { (255, 255, 255, 255) } else { (27, 27, 27, 255) };
+    #[cfg(not(windows))]
+    let background = (221, 226, 235, 255);
+    #[cfg(windows)]
+    let mut cache = snapshot::Cache::new(
+        &data_dir,
+        &settings_txt,
+        (window.scale_factor() * 96.0).round() as u32,
+        launch.port,
+    );
+    #[cfg(windows)]
+    let mut preview = {
+        set_window_bg_brush(window.hwnd(), background.0, background.1, background.2);
+        startup::Preview::show(window.hwnd(), window.scale_factor(), light, cache.as_ref())
+    };
     let mut web_context = WebContext::new(Some(wv_dir));
 
     // Confirm our spawned bridge is listening before navigating WebView2 (typically ~15ms).
@@ -813,11 +835,27 @@ fn main() {
     }
 
     let url = format!("http://127.0.0.1:{}", launch.port);
-    let webview = match WebViewBuilder::with_web_context(&mut web_context)
-        .with_background_color((221, 226, 235, 255))
+    let builder = WebViewBuilder::with_web_context(&mut web_context);
+    #[cfg(windows)]
+    let builder = builder
+        .with_visible(preview.is_none())
+        .with_initialization_script(include_str!("startup.js"));
+    let webview = match builder
+        .with_background_color(background)
         .with_url(&url)
+        // Talon opens boards in tabs. Suppress browser windows requested by web content.
+        .with_new_window_req_handler(|_| false)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
+            #[cfg(windows)]
+            if let Some(("library-ready" | "library-snapshot", "light" | "dark")) =
+                req.body().split_once(':')
+            {
+                let _ = proxy.send_event(UserEvent::PageReady {
+                    light: req.body().ends_with(":light"),
+                    capture: req.body().starts_with("library-snapshot:"),
+                });
+            }
             if req.body().trim() == "app-close-confirm" {
                 let _ = proxy.send_event(UserEvent::ForceClose);
             }
@@ -839,13 +877,55 @@ fn main() {
         }
     };
 
+    // Wry creates its child above existing siblings. Let it render behind the
+    // preview while the page loads, including requestAnimationFrame callbacks.
+    #[cfg(windows)]
+    if let Some(cover) = &preview {
+        cover.raise();
+        if let Err(err) = webview.set_visible(true) {
+            if let Some(mut child) = launch.child.take() {
+                graceful_shutdown_bridge(&mut child, launch.port, launch.instance_token.as_deref());
+            }
+            show_error_dialog(
+                "Talon — Startup Error",
+                &format!("Could not show the interface: {err}"),
+            );
+            return;
+        }
+        cover.repaint();
+    }
+
     let bridge_port = launch.port;
     let instance_token = launch.instance_token;
     let mut bridge_child = launch.child;
 
+    #[cfg(windows)]
+    let deadline = Instant::now() + Duration::from_secs(2);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        #[cfg(windows)]
+        if preview.is_some() {
+            if Instant::now() >= deadline {
+                preview.take();
+            } else {
+                *control_flow = ControlFlow::WaitUntil(deadline);
+            }
+        }
         match event {
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::PageReady { light: is_light, capture }) => {
+                preview.take();
+                if let Some(target) = cache.take().filter(|_| capture) {
+                    let _ = target.capture(&webview, &url);
+                }
+                if is_light != theme_marker.is_file() {
+                    if is_light {
+                        let _ = std::fs::write(&theme_marker, b"");
+                    } else {
+                        let _ = std::fs::remove_file(&theme_marker);
+                    }
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..

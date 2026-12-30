@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=talon.rc");
+    println!("cargo:rerun-if-changed=talon.manifest");
     println!("cargo:rerun-if-changed=../../web/talon.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

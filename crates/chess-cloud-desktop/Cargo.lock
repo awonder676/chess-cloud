@@ -147,6 +147,9 @@ name = "chess-cloud-desktop"
 version = "0.1.0"
 dependencies = [
  "tao",
+ "webview2-com",
+ "windows",
+ "windows-sys 0.61.2",
  "wry",
 ]
 
