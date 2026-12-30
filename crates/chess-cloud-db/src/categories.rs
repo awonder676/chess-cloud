@@ -11,10 +11,13 @@ impl CategoryFlags {
     pub const ICCF: u8 = 1 << 4;
     pub const ONLINE: u8 = 1 << 5;
     pub const FICS: u8 = 1 << 6;
+    // Query-only flag derived from existing records, including older indexes.
+    pub const CLASSICAL: u8 = 1 << 7;
 
     pub fn from_name(name: &str) -> u8 {
         match name.trim().to_ascii_lowercase().as_str() {
             "human" => Self::HUMAN,
+            "classical" => Self::CLASSICAL,
             "engine" | "computer" | "comp" => Self::ENGINE,
             "blitz" | "bullet" => Self::BLITZ,
             "rapid" => Self::RAPID,
@@ -45,7 +48,7 @@ impl CategoryFlags {
         } else if (flags & Self::ONLINE) != 0 {
             "Online"
         } else {
-            "Human"
+            "Classical"
         }
     }
 }
@@ -67,10 +70,14 @@ pub struct CategoryFilter {
 impl CategoryFilter {
     #[inline]
     pub fn matches(&self, rec: &GameRecord) -> bool {
-        if (rec.flags & self.exclude) != 0 {
+        let mut flags = rec.flags;
+        if flags == CategoryFlags::HUMAN {
+            flags |= CategoryFlags::CLASSICAL;
+        }
+        if (flags & self.exclude) != 0 {
             return false;
         }
-        if self.include != 0 && (rec.flags & self.include) == 0 {
+        if self.include != 0 && (flags & self.include) == 0 {
             return false;
         }
         if self.min_elo > 0 {
@@ -187,14 +194,7 @@ const ENGINE_EVENT_MARKERS: &[&str] = &[
 ];
 
 const ICCF_MARKERS: &[&str] = &[
-    "iccf",
-    "corr",
-    "iecg",
-    "lss ",
-    "email",
-    "e-mail",
-    "corresp",
-    "postal",
+    "iccf", "corr", "iecg", "lss ", "email", "e-mail", "corresp", "postal",
 ];
 
 const BLITZ_MARKERS: &[&str] = &[
@@ -249,13 +249,7 @@ const ONLINE_MARKERS: &[&str] = &[
 const FICS_MARKERS: &[&str] = &["fics", "freechess"];
 
 /// Classify a game into its 1-byte CategoryFlags bitmask from ChessBase/PGN headers.
-pub fn classify_game(
-    white: &str,
-    black: &str,
-    event: &str,
-    site: &str,
-    source: &str,
-) -> u8 {
+pub fn classify_game(white: &str, black: &str, event: &str, site: &str, source: &str) -> u8 {
     let mut flags = 0u8;
 
     let is_fics = contains_any_ci(event, FICS_MARKERS)
@@ -344,5 +338,29 @@ mod tests {
             "ChessBase",
         );
         assert_eq!(classical, CategoryFlags::HUMAN);
+        assert_eq!(CategoryFlags::primary_label(classical), "Classical");
+        let filter = CategoryFilter {
+            include: CategoryFlags::from_name("classical"),
+            ..Default::default()
+        };
+        let mut game = GameRecord {
+            flags: classical,
+            ..Default::default()
+        };
+        assert!(filter.matches(&game));
+        for extra in [
+            CategoryFlags::BLITZ,
+            CategoryFlags::RAPID,
+            CategoryFlags::ICCF,
+            CategoryFlags::ONLINE,
+        ] {
+            game.flags = classical | extra;
+            assert!(!filter.matches(&game));
+            assert!(CategoryFilter {
+                include: CategoryFlags::HUMAN,
+                ..Default::default()
+            }
+            .matches(&game));
+        }
     }
 }

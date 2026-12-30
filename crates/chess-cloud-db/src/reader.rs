@@ -669,6 +669,26 @@ impl DbReader {
         offset: usize,
         limit: usize,
     ) -> BrowseResponse {
+        self.browse_games_with_colors(
+            filter, player_query, white_query, black_query, event_query, eco_query,
+            result_filter, sort_by, offset, limit, false,
+        )
+    }
+
+    pub fn browse_games_with_colors(
+        &self,
+        filter: &CategoryFilter,
+        player_query: Option<&str>,
+        white_query: Option<&str>,
+        black_query: Option<&str>,
+        event_query: Option<&str>,
+        eco_query: Option<&str>,
+        result_filter: Option<&str>,
+        sort_by: Option<&str>,
+        offset: usize,
+        limit: usize,
+        ignore_colors: bool,
+    ) -> BrowseResponse {
         let t0 = std::time::Instant::now();
         let total = self.total_games() as usize;
         let pq = player_query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -735,13 +755,14 @@ impl DbReader {
                             continue;
                         }
                     }
-                    if let Some(ref ids) = wq_ids {
-                        if !ids.contains(&rec.white_id) {
-                            continue;
-                        }
-                    }
-                    if let Some(ref ids) = bq_ids {
-                        if !ids.contains(&rec.black_id) {
+                    if wq_ids.is_some() || bq_ids.is_some() {
+                        let matches_pair = |white, black| {
+                            wq_ids.as_ref().is_none_or(|ids| ids.contains(&white))
+                                && bq_ids.as_ref().is_none_or(|ids| ids.contains(&black))
+                        };
+                        if !(matches_pair(rec.white_id, rec.black_id)
+                            || (ignore_colors && matches_pair(rec.black_id, rec.white_id)))
+                        {
                             continue;
                         }
                     }
@@ -1573,6 +1594,11 @@ mod tests {
             0,
             20,
         );
+        let reversed = |ignore| reader.browse_games_with_colors(
+            &filter, None, None, Some("fischer"), None, None, None, None, 0, 20, ignore,
+        );
+        assert_eq!(reversed(false).matched_games, 0);
+        assert_eq!(reversed(true).matched_games, 1);
         assert_eq!(r_player.matched_games, 1);
         assert!(!r_player.sampled);
         assert_eq!(r_player.games.len(), 1);

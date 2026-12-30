@@ -876,6 +876,7 @@ async fn get_db_lookup(
 #[derive(Debug, Deserialize)]
 struct DbBrowseQuery {
     player: Option<String>,
+    ignore_colors: Option<bool>,
     white: Option<String>,
     black: Option<String>,
     event: Option<String>,
@@ -913,7 +914,7 @@ async fn get_db_browse(
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(80).clamp(1, 200);
     let resp = tokio::task::spawn_blocking(move || {
-        db.browse_games(
+        db.browse_games_with_colors(
             &filter,
             q.player.as_deref(),
             q.white.as_deref(),
@@ -924,6 +925,7 @@ async fn get_db_browse(
             q.sort.as_deref(),
             offset,
             limit,
+            q.ignore_colors.unwrap_or(false),
         )
     })
     .await

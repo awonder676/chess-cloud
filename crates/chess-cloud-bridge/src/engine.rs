@@ -737,7 +737,7 @@ mod tests {
     fn mock_cfg(script: &PathBuf) -> EngineLaunchConfig {
         EngineLaunchConfig {
             id: EngineId::Stockfish,
-            binary: "powershell.exe".to_string(),
+            binary: if cfg!(windows) { "powershell.exe" } else { "pwsh" }.to_string(),
             args: vec![
                 "-NoProfile".to_string(),
                 "-ExecutionPolicy".to_string(),
