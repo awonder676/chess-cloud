@@ -6973,7 +6973,12 @@ function setVastBanner(msg, isError = false, showStopBtn = false) {
   el.hidden = false;
   el.style.borderColor = isError ? '#e06c7588' : '#3b82f666';
   if (showStopBtn) {
-    el.innerHTML = `<span style="margin-right:10px">${escHtml(msg)}</span><button type="button" class="mini-btn" id="vastStopWaitBtn" style="float:right;padding:1px 7px;font-size:11px">Stop Waiting</button>`;
+    const existingText = el.querySelector('#vastBannerMsg');
+    if (existingText && el.querySelector('#vastStopWaitBtn')) {
+      existingText.textContent = msg;
+      return;
+    }
+    el.innerHTML = `<span id="vastBannerMsg" style="margin-right:10px">${escHtml(msg)}</span><button type="button" class="mini-btn" id="vastStopWaitBtn" style="float:right;padding:1px 7px;font-size:11px">Stop Waiting</button>`;
     const btn = $('vastStopWaitBtn');
     if (btn) {
       btn.onclick = () => {

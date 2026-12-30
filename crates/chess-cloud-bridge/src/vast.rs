@@ -88,6 +88,8 @@ impl TunnelState {
         cmd.args([
             "-N",
             "-o",
+            "ConnectTimeout=8",
+            "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
             "ExitOnForwardFailure=yes",
