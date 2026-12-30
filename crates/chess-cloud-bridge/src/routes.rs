@@ -2,6 +2,7 @@ use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::engine_profiles::{self, EngineProfile};
 use crate::import_jobs;
 use crate::mywork;
+use crate::online_sync::{split_simple_pgns, utc_start_seconds, SavedGames};
 use crate::vast;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
@@ -1595,48 +1596,150 @@ struct OnlineImportReq {
     titled_tuesday_only: Option<bool>,
 }
 
-fn extract_pgn_tag(pgn: &str, tag: &str) -> Option<String> {
-    let needle = format!("[{tag} \"");
-    for line in pgn.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix(&needle) {
-            if let Some(val) = rest.strip_suffix("\"]") {
-                return Some(val.to_string());
+/// The newest `max_games` Chess.com games that match the filters, as (pgn, url) pairs.
+/// Saved games count towards the limit, so a re-sync looks at the same recent window
+/// instead of reaching further back each time.
+async fn fetch_chesscom_games(
+    client: &reqwest::Client,
+    user: &str,
+    max_months: usize,
+    max_games: usize,
+    time_class: &str,
+    tt_only: bool,
+) -> Result<(Vec<(String, String)>, Option<String>), String> {
+    let resp = client
+        .get(format!("https://api.chess.com/pub/player/{user}/games/archives"))
+        .send()
+        .await
+        .map_err(|e| format!("Chess.com could not be reached: {e}."))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("Chess.com has no player named '{user}'."));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Chess.com refused the request ({}).", resp.status()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Chess.com sent an unreadable reply: {e}."))?;
+    let mut archives: Vec<String> = body["archives"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    archives.reverse(); // newest month first
+    if max_months > 0 {
+        archives.truncate(max_months);
+    }
+
+    let mut out = Vec::new();
+    let mut failed_months = 0usize;
+    'months: for m_url in archives {
+        let month = match client.get(&m_url).send().await {
+            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        };
+        let Some(games) = month.as_ref().and_then(|m| m["games"].as_array()) else {
+            failed_months += 1;
+            continue;
+        };
+        for g in games.iter().rev() {
+            if out.len() >= max_games {
+                break 'months;
             }
-        }
-        if !t.is_empty() && !t.starts_with('[') {
-            break;
+            let rules = g["rules"].as_str().unwrap_or("chess").to_ascii_lowercase();
+            let variant_tag: Option<&'static str> = match rules.as_str() {
+                "chess" => None,
+                "chess960" => Some("Chess960"),
+                "crazyhouse" => Some("Crazyhouse"),
+                "threecheck" => Some("Three-check"),
+                "kingofthehill" => Some("King of the Hill"),
+                _ => continue,
+            };
+            let tc = g["time_class"].as_str().unwrap_or("").to_ascii_lowercase();
+            let is_variant_filter = matches!(
+                time_class,
+                "crazyhouse" | "atomic" | "antichess" | "threecheck" | "kingofthehill" | "racingkings" | "horde" | "chess960"
+            );
+            if is_variant_filter {
+                if rules != time_class {
+                    continue;
+                }
+            } else if time_class != "all" && tc != time_class {
+                continue;
+            }
+            let Some(raw_pgn) = g["pgn"].as_str() else {
+                continue;
+            };
+            let lower = raw_pgn.to_ascii_lowercase();
+            let is_tt = g["tournament"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("titled-tuesday")
+                || lower.contains("titled-tuesday")
+                || lower.contains("titled tuesday");
+            if tt_only && !is_tt {
+                continue;
+            }
+            let mut pgn = raw_pgn.trim().to_string();
+            if is_tt {
+                pgn = pgn.replacen("[Event \"Live Chess\"]", "[Event \"Titled Tuesday\"]", 1);
+            }
+            if let Some(vtag) = variant_tag {
+                if !pgn.contains("[Variant ") {
+                    pgn = format!("[Variant \"{vtag}\"]\n{pgn}");
+                }
+            }
+            out.push((pgn, g["url"].as_str().unwrap_or("").to_string()));
         }
     }
-    None
+    let warning = (failed_months > 0).then(|| {
+        format!("Chess.com did not return {failed_months} month(s) of games. Sync again to pick them up.")
+    });
+    Ok((out, warning))
 }
 
-fn split_simple_pgns(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut seen_moves = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        let is_hdr = t.starts_with('[') && t.ends_with(']');
-        if is_hdr && seen_moves {
-            let trimmed = cur.trim().to_string();
-            if !trimmed.is_empty() {
-                out.push(trimmed);
-            }
-            cur.clear();
-            seen_moves = false;
-        }
-        if !is_hdr && !t.is_empty() {
-            seen_moves = true;
-        }
-        cur.push_str(line);
-        cur.push('\n');
+/// The newest `max_games` Lichess games that match the filter.
+async fn fetch_lichess_games(
+    client: &reqwest::Client,
+    user: &str,
+    max_games: usize,
+    time_class: &str,
+) -> Result<Vec<String>, String> {
+    let mut url = format!(
+        "https://lichess.org/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false"
+    );
+    if time_class != "all" {
+        let perf = match time_class {
+            "threecheck" => "threeCheck",
+            "kingofthehill" => "kingOfTheHill",
+            "racingkings" => "racingKings",
+            other => other,
+        };
+        url.push_str(&format!("&perfType={perf}"));
     }
-    let trimmed = cur.trim().to_string();
-    if !trimmed.is_empty() {
-        out.push(trimmed);
+    // Lichess streams about 20 games per second, so the time allowed grows with the limit.
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/x-chess-pgn")
+        .timeout(std::time::Duration::from_secs(60 + max_games as u64 / 8))
+        .send()
+        .await
+        .map_err(|e| format!("Lichess could not be reached: {e}."))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("Lichess has no player named '{user}'."));
     }
-    out
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err("Lichess is limiting requests. Wait a minute and sync again.".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Lichess refused the request ({}).", resp.status()));
+    }
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| format!("The Lichess download was interrupted: {e}."))?;
+    Ok(split_simple_pgns(&raw))
 }
 
 async fn post_mywork_import_online(
@@ -1688,27 +1791,19 @@ async fn post_mywork_import_online(
         .to_ascii_lowercase();
     let tt_only = req.titled_tuesday_only.unwrap_or(false);
 
-    // Load existing game URLs from target_path so re-syncing never creates duplicates.
+    // Read what is already saved, so only games missing from the database are added.
+    // An unreadable file must stop the sync: treating it as empty would duplicate every game.
     let root_for_read = state.mywork_dir.clone();
     let path_for_read = target_path.clone();
-    let existing_urls: std::collections::HashSet<String> = tokio::task::spawn_blocking(move || {
-        let mut urls = std::collections::HashSet::new();
-        if let Ok(raw) = mywork::read_pgn(&root_for_read, &path_for_read) {
-            for g in split_simple_pgns(&raw) {
-                if let Some(u) = extract_pgn_tag(&g, "Link")
-                    .or_else(|| extract_pgn_tag(&g, "GameURL"))
-                    .or_else(|| {
-                        extract_pgn_tag(&g, "Site").filter(|s| s.starts_with("http"))
-                    })
-                {
-                    urls.insert(u);
-                }
-            }
+    let mut saved = tokio::task::spawn_blocking(move || -> anyhow::Result<SavedGames> {
+        if !mywork::safe_resolve(&root_for_read, &path_for_read)?.exists() {
+            return Ok(SavedGames::default());
         }
-        urls
+        Ok(SavedGames::from_pgn(&mywork::read_pgn(&root_for_read, &path_for_read)?))
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Could not read {target_path}: {e}")))?;
 
     let client = reqwest::Client::builder()
         .user_agent("TalonChess/1.0 (local desktop chess analysis client)")
@@ -1716,152 +1811,45 @@ async fn post_mywork_import_online(
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let mut collected: Vec<(u64, String, &'static str)> = Vec::new(); // (end_time, pgn, source)
+    let mut collected: Vec<(i64, String, &'static str)> = Vec::new(); // (start, pgn, source)
     let mut skipped_duplicates = 0usize;
-    let mut seen_urls = existing_urls;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut sites_read = 0usize;
 
-    // 1. Chess.com Public API
+    // One site being down must not lose the other site's games.
     if let Some(user) = cc_user {
-        let archives_url = format!("https://api.chess.com/pub/player/{user}/games/archives");
-        let resp = client
-            .get(&archives_url)
-            .send()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Chess.com request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("Chess.com user '{user}' not found ({})", resp.status()),
-            ));
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Chess.com JSON error: {e}")))?;
-        let mut archives: Vec<String> = body["archives"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        archives.reverse(); // newest month first
-        if max_months > 0 && archives.len() > max_months {
-            archives.truncate(max_months);
-        }
-
-        let mut cc_count = 0usize;
-        'months: for m_url in archives {
-            let Ok(m_resp) = client.get(&m_url).send().await else {
-                continue;
-            };
-            if !m_resp.status().is_success() {
-                continue;
-            }
-            let Ok(m_json) = m_resp.json::<serde_json::Value>().await else {
-                continue;
-            };
-            let Some(games) = m_json["games"].as_array() else {
-                continue;
-            };
-            for g in games.iter().rev() {
-                if cc_count >= max_games {
-                    break 'months;
-                }
-                let rules = g["rules"].as_str().unwrap_or("chess").to_ascii_lowercase();
-                let cc_variant_tag: Option<&'static str> = match rules.as_str() {
-                    "chess" => None,
-                    "chess960" => Some("Chess960"),
-                    "crazyhouse" => Some("Crazyhouse"),
-                    "threecheck" => Some("Three-check"),
-                    "kingofthehill" => Some("King of the Hill"),
-                    "bughouse" => continue,
-                    _ => continue,
-                };
-                let tc = g["time_class"].as_str().unwrap_or("").to_ascii_lowercase();
-                let is_variant_filter = matches!(
-                    time_class.as_str(),
-                    "crazyhouse" | "atomic" | "antichess" | "threecheck" | "kingofthehill" | "racingkings" | "horde" | "chess960"
-                );
-                if is_variant_filter {
-                    if rules != time_class {
-                        continue;
-                    }
-                } else if time_class != "all" && tc != time_class {
-                    continue;
-                }
-                let Some(raw_pgn) = g["pgn"].as_str() else {
-                    continue;
-                };
-                let url = g["url"].as_str().unwrap_or("").to_string();
-                let tourn = g["tournament"].as_str().unwrap_or("");
-                let is_tt = tourn.to_ascii_lowercase().contains("titled-tuesday")
-                    || raw_pgn.to_ascii_lowercase().contains("titled-tuesday")
-                    || raw_pgn.to_ascii_lowercase().contains("titled tuesday");
-                if tt_only && !is_tt {
-                    continue;
-                }
-                if !url.is_empty() && !seen_urls.insert(url.clone()) {
-                    skipped_duplicates += 1;
-                    continue;
-                }
-                let mut pgn = raw_pgn.trim().to_string();
-                if is_tt && pgn.contains("[Event \"Live Chess\"]") {
-                    pgn = pgn.replacen("[Event \"Live Chess\"]", "[Event \"Titled Tuesday\"]", 1);
-                }
-                if let Some(vtag) = cc_variant_tag {
-                    if !pgn.contains("[Variant ") {
-                        pgn = format!("[Variant \"{vtag}\"]\n{pgn}");
+        match fetch_chesscom_games(&client, &user, max_months, max_games, &time_class, tt_only).await {
+            Ok((games, warning)) => {
+                sites_read += 1;
+                warnings.extend(warning);
+                for (pgn, url) in games {
+                    if saved.insert_if_new(&pgn, &url) {
+                        collected.push((utc_start_seconds(&pgn).unwrap_or(0), pgn, "chesscom"));
+                    } else {
+                        skipped_duplicates += 1;
                     }
                 }
-                let end_time = g["end_time"].as_u64().unwrap_or(0);
-                collected.push((end_time, pgn, "chesscom"));
-                cc_count += 1;
             }
+            Err(e) => warnings.push(e),
         }
     }
-
-    // 2. Lichess Public API (skipped if Titled Tuesday only)
-    if let Some(user) = li_user {
-        if !tt_only {
-            let mut url = format!(
-                "https://lichess.org/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false"
-            );
-            if time_class != "all" {
-                let li_perf = match time_class.as_str() {
-                    "threecheck" => "threeCheck",
-                    "kingofthehill" => "kingOfTheHill",
-                    "racingkings" => "racingKings",
-                    other => other,
-                };
-                url.push_str(&format!("&perfType={li_perf}"));
-            }
-            let resp = client
-                .get(&url)
-                .header("Accept", "application/x-chess-pgn")
-                .send()
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Lichess request failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("Lichess user '{user}' not found ({})", resp.status()),
-                ));
-            }
-            let raw_pgns = resp
-                .text()
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Lichess read error: {e}")))?;
-            for (i, g) in split_simple_pgns(&raw_pgns).into_iter().rev().enumerate() {
-                let site = extract_pgn_tag(&g, "Site").unwrap_or_default();
-                if site.starts_with("http") && !seen_urls.insert(site) {
-                    skipped_duplicates += 1;
-                    continue;
+    if let Some(user) = li_user.filter(|_| !tt_only) {
+        match fetch_lichess_games(&client, &user, max_games, &time_class).await {
+            Ok(games) => {
+                sites_read += 1;
+                for pgn in games {
+                    if saved.insert_if_new(&pgn, "") {
+                        collected.push((utc_start_seconds(&pgn).unwrap_or(0), pgn, "lichess"));
+                    } else {
+                        skipped_duplicates += 1;
+                    }
                 }
-                collected.push((i as u64, g, "lichess"));
             }
+            Err(e) => warnings.push(e),
         }
+    }
+    if sites_read == 0 && !warnings.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, warnings.join(" ")));
     }
 
     // Sort oldest -> newest so latest games appear at the bottom of the DB
@@ -1891,6 +1879,7 @@ async fn post_mywork_import_online(
         "chesscom_added": chesscom_added,
         "lichess_added": lichess_added,
         "skipped_duplicates": skipped_duplicates,
+        "warnings": warnings,
     })))
 }
 

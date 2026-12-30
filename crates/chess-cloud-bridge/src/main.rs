@@ -2,6 +2,7 @@ mod engine;
 mod engine_profiles;
 mod import_jobs;
 mod mywork;
+mod online_sync;
 mod routes;
 mod vast;
 mod watchdog;
