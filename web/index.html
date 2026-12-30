@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
-<link rel="stylesheet" href="/styles.css">
-<script src="/chess.js" defer></script>
-<script src="/study.js" defer></script>
-<script src="/app.js" defer></script>
+<link rel="stylesheet" href="/styles.css?v=12">
+<script src="/chess.js?v=12" defer></script>
+<script src="/study.js?v=12" defer></script>
+<script src="/app.js?v=12" defer></script>
+<script src="/engines.js?v=12" defer></script>
 </head>
 <body data-board-theme="wood">
 <script>try{var c=JSON.parse(localStorage.getItem('chess_cloud_cfg_v1')||'{}');document.body.dataset.theme=(c.uiTheme==='dark')?'dark':'light';}catch(e){document.body.dataset.theme='light';}</script>
@@ -28,6 +29,7 @@
   <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 5v14M16 5v14"/></symbol>
   <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
   <symbol id="power" viewBox="0 0 24 24"><path d="M12 3v9m5.6-6.6a8 8 0 1 1-11.2 0"/></symbol>
+  <symbol id="cloud" viewBox="0 0 24 24"><path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.7 8.4 4 4 0 0 0 6.5 19z"/></symbol>
   <symbol id="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9 7 7m10 10 2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
 </svg>
 
@@ -73,6 +75,18 @@
   <div id="boardsList" class="boards-list"></div>
   <button type="button" id="addBoardTabBtn" class="board-add-btn" title="Open a new board tab">+ Board</button>
   <div id="boardTopTools" class="board-top-tools">
+    <select id="variantSelect" class="variant-select" title="Chess Variant (supports Lichess &amp; Chess.com variants)">
+      <option value="standard">Standard</option>
+      <option value="crazyhouse">Crazyhouse</option>
+      <option value="atomic">Atomic</option>
+      <option value="antichess">Antichess</option>
+      <option value="threeCheck">Three-Check</option>
+      <option value="kingOfTheHill">King of the Hill</option>
+      <option value="racingKings">Racing Kings</option>
+      <option value="horde">Horde</option>
+      <option value="chess960">Chess960</option>
+    </select>
+    <span id="variantStatusBadge" class="variant-status-badge" hidden></span>
     <span id="notEcoTag" class="not-eco-tag" hidden></span>
     <span id="activeFileBadge" class="file-badge" hidden></span>
     <div class="transp-wrap" id="transpWrap" hidden>
@@ -100,6 +114,7 @@
     </div>
   </div>
   <button type="button" id="tabsOrientBtn" class="tabs-orient-btn" title="Toggle Top Tabs ↔ Left Sidebar Tabs">◧</button>
+  <button type="button" id="tabsCollapseBtn" class="tabs-orient-btn" title="Minimize / Expand Tabs Bar">−</button>
   <div id="boardsBarResizer" class="sidebar-resizer" title="Drag to resize sidebar · double-click to reset"></div>
 </div>
 
@@ -128,7 +143,7 @@
       </div>
 
       <div class="stage" id="boardStage">
-        <!-- Board A Column (Live Board + Twin Engine A box when Comparing) -->
+        <!-- Board A Column (Live Board + Side Crazyhouse Pockets + Twin Engine A box when Comparing) -->
         <div class="board-a-col">
           <div class="cmp-stage-row">
             <div id="meter" aria-hidden="true">
@@ -139,6 +154,10 @@
               <div id="board" aria-label="Chess position"></div>
               <svg id="arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
               <svg id="drawings" viewBox="0 0 800 800" aria-hidden="true"></svg>
+            </div>
+            <div id="zhPocketCol" class="zh-pocket-col" hidden>
+              <div id="zhPocketTop" class="zh-pocket" aria-label="Top player Crazyhouse pocket"></div>
+              <div id="zhPocketBottom" class="zh-pocket" aria-label="Bottom player Crazyhouse pocket"></div>
             </div>
           </div>
           <div class="cmp-kib" id="cmpKibA" hidden>
@@ -152,6 +171,7 @@
         </div>
 
         <div class="board-rail" aria-label="Board tools">
+          <span class="pane-drag-grip rail-drag-grip" data-pane-drag="paneBoard" draggable="true" title="Drag to snap/swap Board pane">⋮⋮</span>
           <span id="turn" class="rail-turn" title="White to move" aria-live="polite"></span>
           <button id="compareToggleBtn" type="button" class="rail-btn" title="Compare Mode: Twin-Board split-CPU dual Stockfish">⇄</button>
           <button id="sandboxToggleBtn" type="button" class="rail-btn" title="Sandbox / What-If Mode: drag pieces freely to test eval without editing notation">✎</button>
@@ -205,7 +225,8 @@
 
     <!-- QUADRANT 3 (Bottom-Left): Reference Opening Tree + MyWork Local Folder DB -->
     <section class="quad q-database panel" id="paneDb" data-mobile-pane="database" aria-label="Database and MyWork">
-      <div class="heading">
+      <div class="heading" title="Drag to snap/swap Database pane">
+        <span class="pane-drag-grip">⋮⋮</span>
         <div class="seg-tabs" role="tablist">
           <button type="button" class="seg-tab active" id="tabRefDb" data-dbtab="ref">Ref DB</button>
           <button type="button" class="seg-tab" id="tabPrep" data-dbtab="prep" title="Prepare against a specific opponent (White or Black)">🎯 Prep</button>
@@ -288,6 +309,10 @@
   <div class="ws-col" id="colRight">
     <!-- QUADRANT 2 (Top-Right): Eval Graph + Nested Notation + Annotations -->
     <section class="quad q-notation panel" id="paneNotation" data-mobile-pane="notation" aria-label="Notation and eval graph">
+      <div class="heading pane-not-heading" title="Drag to snap/swap Notation pane">
+        <span class="pane-drag-grip">⋮⋮</span>
+        <span class="quad-title">Notation</span>
+      </div>
       <div id="gameHeaderBanner" class="game-header-banner" hidden title="Click to edit game info">
         <div class="gh-players" id="ghPlayers"></div>
         <div class="gh-meta" id="ghMeta"></div>
@@ -332,19 +357,43 @@
 
     <div class="splitter splitter-h" id="splitHR" title="Drag to resize · Double-click to reset"></div>
 
-    <!-- QUADRANT 4 (Bottom-Right): Dual Kibitzer Panes (Stockfish + Lc0) -->
-    <section class="quad q-kibitzers panel active-mobile" id="paneKib" data-mobile-pane="kibitzers" aria-label="Dual cloud engines">
-      <div class="kib-toolbar">
+    <!-- QUADRANT 4 (Bottom-Right): Engine Kibitzers & Cloud Engine -->
+    <section class="quad q-kibitzers panel active-mobile" id="paneKib" data-mobile-pane="kibitzers" aria-label="Chess engines">
+      <div class="kib-toolbar" title="Drag to snap/swap Engines pane">
         <div class="title-group">
+          <span class="pane-drag-grip">⋮⋮</span>
           <span class="quad-title">Engines</span>
-          <div class="eng-vis-toggles" title="Switch between Local PC engines and Cloud engines">
-            <button type="button" id="engSrcLocal" class="ptog active">Local</button>
-            <button type="button" id="engSrcCloud" class="ptog">☁ Cloud</button>
+          <div class="eng-menu-wrap" id="engineMenuWrap">
+            <button type="button" id="engineMenuBtn" class="eng-action-btn" title="Load Default Engine, Add Engine Profile, or Create UCI Engine">⚙ Engine ▾</button>
+            <div id="engineMenuDropdown" class="eng-dropdown" hidden role="menu">
+              <button type="button" id="engMenuDefaultBtn" class="eng-dd-item" role="menuitem">
+                <span class="eng-dd-icon">★</span>
+                <span class="eng-dd-body">
+                  <strong>Default Engine</strong>
+                  <small id="engMenuDefaultSub">Load your default engine</small>
+                </span>
+              </button>
+              <button type="button" id="engMenuAddBtn" class="eng-dd-item" role="menuitem">
+                <span class="eng-dd-icon">＋</span>
+                <span class="eng-dd-body">
+                  <strong>Add Engine…</strong>
+                  <small>Choose or manage saved engine profiles</small>
+                </span>
+              </button>
+              <button type="button" id="engMenuCreateBtn" class="eng-dd-item" role="menuitem">
+                <span class="eng-dd-icon">⚙</span>
+                <span class="eng-dd-body">
+                  <strong>Create UCI Engine…</strong>
+                  <small>Browse .exe, NNUE/weights, Hash &amp; Threads</small>
+                </span>
+              </button>
+              <div id="engMenuProfilesSep" class="ctx-sep" hidden></div>
+              <div id="engMenuProfilesList" class="eng-dd-profiles"></div>
+            </div>
           </div>
-          <div class="eng-vis-toggles">
-            <button type="button" id="sfShowToggle" class="ptog active" title="Show or hide Stockfish pane">Stockfish</button>
-            <button type="button" id="lc0ShowToggle" class="ptog active" title="Show or hide Lc0 pane">Lc0</button>
-          </div>
+          <button type="button" id="engCloudBtn" class="eng-action-btn eng-cloud-btn" title="Open Cloud Engine (Vast.ai)">
+            <svg class="eng-cloud-ico"><use href="#cloud"/></svg><span>Cloud</span>
+          </button>
         </div>
         <div class="tools">
           <div class="eng-font-tools" title="Adjust engine lines font size">
@@ -352,8 +401,9 @@
             <button type="button" id="engFontBigger" title="Bigger engine lines">A+</button>
           </div>
           <button type="button" id="cloudTimerChip" class="cloud-timer-chip" hidden title="Cloud auto-shutdown countdown — click to extend or manage">⏱ 60m</button>
-          <button id="analyzeToggleBtn" class="primary-sm" title="Pause or resume active engines">
-            <svg><use href="#pause"/></svg><span id="analyzeToggleText">Running</span>
+          <button type="button" id="analyzeToggleBtn" class="eng-master-toggle on" role="switch" aria-checked="true" title="Turn engine analysis On or Off">
+            <span class="eng-switch on" id="analyzeMasterSwitch" aria-hidden="true"></span>
+            <span id="analyzeToggleText">On</span>
           </button>
           <button type="button" class="pane-close" data-pane-hide="engines" title="Hide Engines pane">✕</button>
         </div>
@@ -368,20 +418,42 @@
         </div>
       </div>
 
+      <!-- Cloud Tab Empty State (centered cloud button to load Vast.ai box) -->
+      <div id="cloudEmptyState" class="eng-empty-state" hidden>
+        <button type="button" id="cloudConnectHeroBtn" class="cloud-hero-btn" title="Rent, start, or connect a Vast.ai cloud engine box">
+          <svg class="cloud-hero-svg"><use href="#cloud"/></svg>
+          <span class="cloud-hero-title">Connect Cloud Engine</span>
+          <span class="cloud-hero-sub">Load a Vast.ai box for high-speed cloud analysis</span>
+        </button>
+        <button type="button" id="cloudBackToLocalBtn" class="eng-back-link">← Back to Local Engines</button>
+      </div>
+
+      <!-- Local Empty State (when user closes all local engine panes) -->
+      <div id="localEmptyState" class="eng-empty-state" hidden>
+        <p class="note" style="margin:0 0 10px">No local engine open.</p>
+        <div class="eng-empty-actions">
+          <button type="button" id="emptyDefaultEngBtn" class="primary-sm">★ Default Engine</button>
+          <button type="button" id="emptyAddEngBtn" class="outline-btn">＋ Add Engine…</button>
+          <button type="button" id="emptyCreateEngBtn" class="outline-btn">⚙ Create UCI Engine…</button>
+        </div>
+      </div>
+
       <div class="dual-engines" id="dualEnginesGrid">
-        <!-- Stockfish CPU Pane -->
+        <!-- Primary UCI / Stockfish Pane -->
         <div class="kib-pane" id="sfPane">
           <div class="kib-head">
-            <button type="button" id="sfRunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Stockfish"></button>
+            <button type="button" id="sfRunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Engine"></button>
             <span id="sfLed" class="led"></span>
-            <strong id="sfName">Stockfish (CPU)</strong>
-            <div class="line-ctrl" style="margin-left:auto" title="Stockfish MultiPV lines">
+            <strong id="sfName">Stockfish</strong>
+            <div class="line-ctrl" style="margin-left:auto" title="MultiPV lines">
               <button id="sfLinesMinus" type="button">−</button>
               <span id="sfMultipvVal">3</span>
               <button id="sfLinesPlus" type="button">+</button>
             </div>
-            <button type="button" id="sfCpuBtn" class="eng-cfg-btn cpu-pill-btn" title="Click to quickly change Stockfish CPU threads">8 CPUs</button>
-            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Stockfish Hash &amp; Advanced Parameters"><svg><use href="#gear"/></svg></button>
+            <button type="button" id="sfCpuBtn" class="eng-cfg-btn cpu-pill-btn" title="Click to quickly change CPU threads">8 CPUs</button>
+            <button type="button" id="sfHashBtn" class="eng-cfg-btn hash-pill-btn" title="Click to quickly change Hash size (MB)">128M</button>
+            <button type="button" id="sfParamsBtn" class="eng-cfg-btn" title="Hash, Threads &amp; Advanced Parameters"><svg><use href="#gear"/></svg></button>
+            <button type="button" id="sfClosePaneBtn" class="eng-pane-x" title="Close this engine pane">✕</button>
           </div>
           <div class="kib-stats">
             <span id="sfScore" class="kib-stat kib-score">0.00</span>
@@ -392,9 +464,9 @@
           <div id="sfLines" class="kib-lines"></div>
         </div>
 
-        <div class="splitter splitter-v" id="splitEng" title="Drag to resize Stockfish / Lc0 · Double-click to reset"></div>
+        <div class="splitter splitter-v" id="splitEng" title="Drag to resize engines · Double-click to reset"></div>
 
-        <!-- Lc0 CUDA GPU Pane -->
+        <!-- Secondary Neural Net / Lc0 Pane -->
         <div class="kib-pane" id="lc0Pane">
           <div class="kib-head">
             <button type="button" id="lc0RunToggle" class="eng-switch on" role="switch" aria-checked="true" title="Start / Stop Lc0"></button>
@@ -407,6 +479,7 @@
               <button id="lc0LinesPlus" type="button">+</button>
             </div>
             <button type="button" id="lc0ParamsBtn" class="eng-cfg-btn" title="Lc0 Threads, Cache &amp; Parameters"><svg><use href="#gear"/></svg>Opts</button>
+            <button type="button" id="lc0ClosePaneBtn" class="eng-pane-x" title="Close this engine pane">✕</button>
           </div>
           <div class="kib-stats">
             <span id="lc0Score" class="kib-stat kib-score">0.00</span>
@@ -432,32 +505,43 @@
 
 <!-- SECOND WINDOW / VIEW: ChessBase-Style Databases Manager -->
 <section id="databasesView" class="db-manager" data-home-layout="A" hidden aria-label="Databases Manager">
-  <aside class="dbm-sidebar">
+  <aside class="dbm-sidebar" id="dbmSidebar">
     <div class="dbm-side-head">
       <span>Library</span>
-      <button type="button" id="dbmNewFolderBtn" title="New folder in MyWork">+ Folder</button>
+      <div style="display:flex;align-items:center;gap:4px">
+        <button type="button" id="dbmNewFolderBtn" title="New folder in MyWork">+ Folder</button>
+        <button type="button" id="dbmSidebarToggleBtn" title="Minimize Library sidebar">‹</button>
+      </div>
     </div>
     <div id="dbmFolderTree" class="dbm-folder-tree"></div>
   </aside>
+  <div id="dbmSidebarResizer" class="dbm-side-resizer" title="Drag to resize Library sidebar · double-click to reset"></div>
 
   <div class="dbm-main">
     <!-- Top: My Databases Home (supports Layouts A, B, C) -->
     <div class="dbm-top">
       <div class="dbm-bar">
-        <strong id="dbmSectionTitle">My Databases</strong>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" id="dbmSidebarExpandBtn" class="outline-btn" hidden title="Expand Library sidebar">› Library</button>
+          <strong id="dbmSectionTitle">My Databases</strong>
+        </div>
         <div class="tools">
-          <div class="seg-tabs dbm-layout-switch" id="dbmLayoutSwitch" title="Switch Home Page Layout (also in Settings)">
-            <button type="button" class="seg-tab active" data-home-opt="A" title="Option A: Dashboard Home (Cards + Quick Prep)">A</button>
-            <button type="button" class="seg-tab" data-home-opt="B" title="Option B: Modern Tiles + Activity Rail">B</button>
-            <button type="button" class="seg-tab" data-home-opt="C" title="Option C: Compact List + Collapsible Preview">C</button>
+          <input id="dbmQuickFilterInput" type="search" class="home-filter-input" placeholder="Filter databases…" autocomplete="off">
+          <button type="button" id="dbmFocusSmallBtn" class="outline-btn" title="Hide small/lesser-used databases (<5 games) to keep the main list clean">✦ Focus</button>
+          <button type="button" id="dbmTogglePrepBtn" class="outline-btn" title="Toggle Prepare Against opponent bar">🎯 Prepare</button>
+          <div class="seg-tabs" id="dbmViewModeToggle" title="Switch between Card Grid and Compact Table">
+            <button type="button" class="seg-tab active" data-am="grid" title="Card Grid">⊞</button>
+            <button type="button" class="seg-tab" data-am="list" title="Compact Table">☰</button>
           </div>
           <button type="button" id="dbmTogglePreviewBtn" class="outline-btn" hidden title="Toggle bottom game preview pane">▾ Preview</button>
+          <button type="button" id="dbmBulkHideBtn" class="outline-btn" hidden title="Hide or unhide checked databases">👁 Hide</button>
+          <button type="button" id="dbmBulkDeleteBtn" class="danger-btn" hidden title="Move checked databases to Recently Deleted (14 days)">🗑 Delete</button>
           <button type="button" id="dbmImportCenterBtn" class="keep-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database">📥 Import</button>
-          <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync Online Games</button>
-          <button type="button" id="dbmAllFilterBtn" title="Search &amp; Filter across All or Selected Databases (Ctrl+F)"><svg><use href="#search"/></svg>Filter (Ctrl+F)</button>
+          <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync</button>
+          <button type="button" id="dbmAllFilterBtn" title="Search &amp; Filter across All or Selected Databases (Ctrl+F)"><svg><use href="#search"/></svg>Search</button>
           <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
-          <button type="button" id="dbmRefreshBtn">↻ Refresh</button>
-          <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Open Board →</button>
+          <button type="button" id="dbmRefreshBtn" title="Refresh databases">↻</button>
+          <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Board →</button>
         </div>
       </div>
 
@@ -468,14 +552,11 @@
         <table class="games-table dbm-table">
           <thead>
             <tr>
-              <th style="width:26px;text-align:center"><input type="checkbox" id="dbmSelectAllDbs" title="Select/deselect all databases for Ctrl+F search"></th>
+              <th style="width:26px;text-align:center"><input type="checkbox" id="dbmSelectAllDbs" title="Select/deselect all databases"></th>
               <th class="sortable-th" data-dbm-sort="name">Title <span class="sort-ind"></span></th>
               <th class="sortable-th" data-dbm-sort="games" style="text-align:right">Games <span class="sort-ind"></span></th>
               <th class="sortable-th" data-dbm-sort="size" style="text-align:right">Size <span class="sort-ind"></span></th>
               <th class="sortable-th" data-dbm-sort="modified" style="text-align:right">Last Edited <span class="sort-ind"></span></th>
-              <th class="sortable-th" data-dbm-sort="created" style="text-align:right">Created <span class="sort-ind"></span></th>
-              <th>Format</th>
-              <th>Path</th>
             </tr>
           </thead>
           <tbody id="dbmDbList"></tbody>
@@ -717,6 +798,86 @@
   </form>
 </dialog>
 
+<!-- Add Engine / Engine Profiles Dialog -->
+<dialog id="addEngineDialog" class="dialog-wide">
+  <div class="dlg-head">
+    <h2>⚙ Engine Profiles</h2>
+    <button type="button" id="aeCreateNewBtn" class="primary-sm">＋ Create UCI Engine…</button>
+  </div>
+  <p class="note" style="margin:4px 0 10px">Select a saved engine profile to load, set your default engine, or edit its executable, NNUE/weights, Hash, and Threads.</p>
+  <div id="aeProfilesList" class="eng-profiles-list"></div>
+  <p id="aeError" class="err-text" role="alert"></p>
+  <footer style="margin-top:12px">
+    <button type="button" data-close>Close</button>
+  </footer>
+</dialog>
+
+<!-- Create / Edit UCI Engine Profile Dialog -->
+<dialog id="createEngineDialog" class="dialog-wide">
+  <form id="createEngineForm">
+    <h2 id="ceTitle">Create UCI Engine</h2>
+    <input type="hidden" id="ceProfileId" value="">
+    <div class="grid-2">
+      <label>Profile Name
+        <input id="ceName" type="text" placeholder="e.g. Stockfish 17 (Custom NNUE)" autocomplete="off">
+      </label>
+      <label>Engine Type
+        <select id="ceSlot">
+          <option value="stockfish">Standard UCI Engine (Stockfish, Dragon, Berserk…)</option>
+          <option value="lc0">Lc0 / Neural Net Engine (Contempt &amp; Weights)</option>
+        </select>
+      </label>
+    </div>
+
+    <label style="margin-top:8px">Engine Executable (<code>.exe</code>)
+      <div class="imp-path-row" style="margin-top:4px">
+        <input id="ceBinary" type="text" placeholder="Select or paste path to UCI engine executable…" autocomplete="off" required>
+        <button type="button" id="ceBrowseBinBtn" class="imp-btn">📁 Browse…</button>
+      </div>
+    </label>
+
+    <label style="margin-top:8px"><span id="ceNnueLabel">NNUE File (<code>EvalFile</code>)</span> <span class="note" style="margin:0">(optional)</span>
+      <div class="imp-path-row" style="margin-top:4px">
+        <input id="ceNnue" type="text" placeholder="Optional: browse to .nnue or .pb.gz weights file…" autocomplete="off">
+        <button type="button" id="ceBrowseNnueBtn" class="imp-btn">📁 Browse…</button>
+      </div>
+    </label>
+
+    <div class="grid-3" style="margin-top:8px">
+      <label>Default Hash (MB)
+        <input id="ceHash" type="number" min="16" max="65536" step="1" value="128">
+      </label>
+      <label>Default Threads (CPUs)
+        <input id="ceThreads" type="number" min="1" max="512" step="1" value="4">
+      </label>
+      <label>Default MultiPV
+        <input id="ceMultiPv" type="number" min="1" max="10" step="1" value="3">
+      </label>
+    </div>
+
+    <label id="ceBackendWrap" hidden style="margin-top:8px">Lc0 Backend <span class="note" style="margin:0">(optional, e.g. cuda-auto, onnx-dml, blas, eigen)</span>
+      <input id="ceBackend" type="text" placeholder="Auto" autocomplete="off">
+    </label>
+
+    <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px">
+      <label style="flex-direction:row;align-items:center;gap:6px;margin:0;cursor:pointer">
+        <input id="ceIsDefault" type="checkbox" style="width:auto;margin:0">
+        <span>Set as Default Engine</span>
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;margin:0;cursor:pointer">
+        <input id="ceLoadNow" type="checkbox" checked style="width:auto;margin:0">
+        <span>Load &amp; activate immediately</span>
+      </label>
+    </div>
+
+    <p id="ceError" class="err-text" role="alert"></p>
+    <footer style="margin-top:12px">
+      <button type="button" data-close>Cancel</button>
+      <button type="submit" class="primary" id="ceSubmitBtn">Save Engine Profile</button>
+    </footer>
+  </form>
+</dialog>
+
 <!-- Engine CPUs & UCI Parameters Dialog -->
 <dialog id="engineParamsDialog" class="dialog-compact">
   <form id="engineParamsForm">
@@ -724,7 +885,7 @@
     <div id="sfParamsFields">
       <div class="grid-2">
         <label>Threads (CPUs)<input id="pSfThreads" type="number" min="1" max="128" value="8"></label>
-        <label>Hash (MB)<input id="pSfHash" type="number" min="16" max="32768" step="64" value="1024"></label>
+        <label>Hash (MB)<input id="pSfHash" type="number" min="16" max="32768" step="1" value="1024"></label>
       </div>
       <div class="grid-2">
         <label>MultiPV Lines<input id="pSfMultiPv" type="number" min="1" max="10" value="3"></label>
@@ -737,7 +898,7 @@
         <label>MultiPV Lines<input id="pLc0MultiPv" type="number" min="1" max="10" value="3"></label>
       </div>
       <div class="grid-2">
-        <label>NNCacheSize<input id="pLc0Cache" type="number" min="10000" max="10000000" step="50000" value="200000"></label>
+        <label>NNCacheSize<input id="pLc0Cache" type="number" min="10000" max="10000000" step="1" value="200000"></label>
         <label>MinibatchSize<input id="pLc0Batch" type="number" min="1" max="1024" value="256"></label>
       </div>
     </div>
@@ -800,10 +961,10 @@
             <option value="closest">Closest (US/CA first)</option>
           </select>
         </label>
-        <label>Min CPUs<input id="vastMinCpus" type="number" min="4" max="384" step="8" value="16"></label>
-        <label>Max $/hr<input id="vastMaxDph" type="number" min="0.05" max="10" step="0.05" value="0.80"></label>
-        <label>Min Down (Mbps)<input id="vastMinDown" type="number" min="0" max="10000" step="100" value="500"></label>
-        <label>Min Disk (MB/s)<input id="vastMinDisk" type="number" min="0" max="20000" step="250" value="1000"></label>
+        <label>Min CPUs<input id="vastMinCpus" type="number" min="1" max="384" step="1" value="16"></label>
+        <label>Max $/hr<input id="vastMaxDph" type="number" min="0.01" max="20" step="any" value="0.80"></label>
+        <label>Min Down (Mbps)<input id="vastMinDown" type="number" min="0" max="10000" step="1" value="500"></label>
+        <label>Min Disk (MB/s)<input id="vastMinDisk" type="number" min="0" max="20000" step="1" value="1000"></label>
         <label class="cbox" style="margin-top:14px"><input id="vastVerified" type="checkbox" checked>Verified</label>
         <button type="button" id="vastRefreshOffersBtn" class="primary-sm" style="margin-left:auto;margin-top:12px">↻ Refresh</button>
       </div>
@@ -1058,6 +1219,10 @@
           <option value="C">Option C — Compact List + Collapsible Preview</option>
         </select>
       </label>
+      <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:2px 0 0;cursor:pointer">
+        <input id="gsRouteSingleGame" type="checkbox" checked style="width:auto;margin-top:2px">
+        <span><b>Route 1-game PGN imports into <code>MyPGNDownloads.pgn</code></b><br><span class="note" style="margin:0">ChessBase-style: single-game downloads append cleanly into one file, while multi-game PGNs stay as their own databases.</span></span>
+      </label>
       <label style="margin:2px 0 0">Default Reference Database <span class="note" style="margin:0">(used by Quick Prep &amp; Prep tab)</span>
         <select id="gsDefaultRefDb"></select>
       </label>
@@ -1100,22 +1265,32 @@
       <label>Target Database Name
         <input id="oiTargetDb" type="text" value="OnlineGames.pgn" placeholder="OnlineGames.pgn" autocomplete="off">
       </label>
-      <label>Time Control
+      <label>Time Control / Variant
         <select id="oiTimeClass">
-          <option value="all">All Time Controls</option>
+          <option value="all">All Games (Standard + Variants)</option>
           <option value="blitz">Blitz</option>
           <option value="rapid">Rapid</option>
           <option value="bullet">Bullet</option>
           <option value="classical">Classical</option>
+          <optgroup label="Variants (Lichess / Chess.com)">
+            <option value="crazyhouse">Crazyhouse</option>
+            <option value="atomic">Atomic</option>
+            <option value="antichess">Antichess</option>
+            <option value="threeCheck">Three-Check</option>
+            <option value="kingOfTheHill">King of the Hill</option>
+            <option value="racingKings">Racing Kings</option>
+            <option value="horde">Horde</option>
+            <option value="chess960">Chess960</option>
+          </optgroup>
         </select>
       </label>
     </div>
     <div class="grid-2">
       <label>Chess.com Months Back (0 = all)
-        <input id="oiMonths" type="number" min="0" max="120" value="6">
+        <input id="oiMonths" type="number" min="0" max="120" step="1" value="6">
       </label>
       <label>Max Games per Site
-        <input id="oiMaxGames" type="number" min="10" max="5000" step="50" value="400">
+        <input id="oiMaxGames" type="number" min="1" max="5000" step="1" value="400">
       </label>
     </div>
     <label style="flex-direction:row;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
@@ -1166,119 +1341,148 @@
 <!-- Integrated ChessBase & PGN Import Center Modal -->
 <dialog id="importCenterDialog">
   <div class="imp-modal">
-    <div class="imp-head">
-      <h2>📥 Import &amp; Migrate Databases</h2>
-      <button type="button" class="pane-close" data-close title="Close">✕</button>
-    </div>
-    <p class="note" style="margin:0 0 8px">Source ChessBase files are opened strictly <b>read-only</b> and are never modified. Existing Talon databases are protected from accidental overwrite.</p>
-
-    <div class="seg-tabs imp-tabs" role="tablist">
-      <button type="button" class="seg-tab active" data-imptab="cbh">ChessBase (.cbh / .2cbh)</button>
-      <button type="button" class="seg-tab" data-imptab="pgn">PGN Files / Folder</button>
-      <button type="button" class="seg-tab" data-imptab="existing">Existing Talon DB / Workspace</button>
-    </div>
-
-    <!-- Tab 1: ChessBase / PGN Scan & Import -->
-    <div id="impScanPanel">
-      <div class="imp-path-row">
-        <input id="impSourceInput" type="text" placeholder="Choose a ChessBase/PGN file or folder, or paste a path…" autocomplete="off">
-        <button type="button" id="impPickFileBtn">📄 File…</button>
-        <button type="button" id="impPickFolderBtn">📁 Folder…</button>
-        <button type="button" id="impScanBtn" class="primary-sm">Scan</button>
-      </div>
-      <div id="impSuggestions" class="imp-suggestions"></div>
-
-      <div id="impDiscoveredWrap" class="imp-table-wrap" hidden>
-        <table class="games-table imp-table">
-          <thead>
-            <tr>
-              <th style="width:26px;text-align:center"><input type="checkbox" id="impSelectAll" checked title="Select / deselect all valid databases"></th>
-              <th>Database</th>
-              <th>Fmt</th>
-              <th style="text-align:right">Games</th>
-              <th style="text-align:right">Size</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody id="impDiscoveredBody"></tbody>
-        </table>
+    <div class="imp-top">
+      <div class="imp-head">
+        <div>
+          <h2>📥 Import Databases</h2>
+          <p class="imp-sub">Read-only on source files — your original ChessBase &amp; PGN files are never modified.</p>
+        </div>
+        <button type="button" class="pane-close" data-close title="Close">✕</button>
       </div>
 
-      <div id="impWorkflowBox" class="imp-workflow-box" hidden>
-        <div class="imp-wf-title">Choose Import Workflow (confirm intended destination):</div>
-        <label class="imp-radio">
-          <input type="radio" name="impWorkflow" value="mywork" checked>
-          <span><b>Personal Repertoires &amp; Games → MyWork (Editable Annotated PGN)</b> — preserves nested folders, variations, comments, NAGs &amp; headers.</span>
-        </label>
-        <label class="imp-radio" id="impRefRadioWrap">
-          <input type="radio" name="impWorkflow" value="refdb">
-          <span><b>Large Reference Database → Fast Binary Zobrist Index</b> — streams directly without huge intermediate PGNs. <span id="impEstSpace" class="note"></span></span>
-        </label>
+      <div class="seg-tabs imp-tabs" role="tablist">
+        <button type="button" class="seg-tab active" data-imptab="megadb">👑 MegaDB / Reference</button>
+        <button type="button" class="seg-tab" data-imptab="personal">📄 Personal PGNs &amp; CBH</button>
+        <button type="button" class="seg-tab" data-imptab="existing">🔗 Existing Talon DB</button>
+      </div>
+    </div>
 
-        <div id="impMyWorkOpts" class="imp-opts-row">
-          <label>Collision Handling
-            <select id="impConflictPolicy">
-              <option value="rename" selected>Safe Rename (never overwrite existing)</option>
-              <option value="skip">Skip Existing</option>
-              <option value="overwrite">Overwrite Existing</option>
-            </select>
-          </label>
-          <label>Subfolder inside MyWork (optional)
-            <input id="impMyWorkSubdir" type="text" placeholder="e.g. ChessBaseImport" autocomplete="off">
-          </label>
-          <label style="flex-direction:row;align-items:center;gap:6px;margin-top:16px">
-            <input id="impPreserveFolders" type="checkbox" checked style="width:auto;margin:0">
-            <span>Preserve folder structure</span>
-          </label>
+    <div class="imp-body">
+      <!-- Tab 1 & 2: MegaDB / Personal Scan & Import -->
+      <div id="impScanPanel">
+        <div id="impMegaBanner" class="imp-mega-banner">
+          <div>
+            <strong>1-Click Mega Database Import</strong>
+            <span>Pick your ChessBase MegaDB (<code>.2cbh</code> / <code>.cbh</code>) or large <code>.pgn</code>. Talon streams it directly into a fast Zobrist opening tree &amp; game index and attaches it automatically (~10–20 min for 10M+ games, one-time).</span>
+          </div>
+          <button type="button" id="impPickMegaBtn" class="primary">👑 Choose MegaDB…</button>
         </div>
 
-        <div id="impRefOpts" class="imp-opts-row" hidden>
-          <label style="flex:1">Reference Index Storage Folder
-            <input id="impRefDestDir" type="text" autocomplete="off">
-          </label>
-          <button type="button" id="impPickRefDestBtn" style="margin-top:16px">📁 Browse…</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Tab 2: Attach Existing Talon Reference DB or Workspace -->
-    <div id="impExistingPanel" hidden>
-      <div class="imp-existing-card">
-        <strong>Attach Existing Talon Reference Database</strong>
-        <p class="note" style="margin:2px 0 8px">Select a folder containing Talon's <code>meta.json</code> index. It attaches immediately with no restart required.</p>
         <div class="imp-path-row">
-          <input id="impAttachRefInput" type="text" placeholder="Path to Talon reference DB folder (contains meta.json)…" autocomplete="off">
-          <button type="button" id="impPickAttachRefBtn">📁 Browse…</button>
-          <button type="button" id="impAttachRefBtn" class="primary-sm">Attach DB</button>
+          <input id="impSourceInput" type="text" placeholder="Choose a file or folder, or paste a path…" autocomplete="off">
+          <button type="button" id="impPickFileBtn" class="imp-btn">📄 File…</button>
+          <button type="button" id="impPickFolderBtn" class="imp-btn">📁 Folder…</button>
+          <button type="button" id="impScanBtn" class="imp-btn imp-btn-accent">Scan</button>
+        </div>
+        <div id="impSuggestions" class="imp-suggestions"></div>
+
+        <div id="impDiscoveredWrap" class="imp-table-wrap" hidden>
+          <table class="games-table imp-table">
+            <thead>
+              <tr>
+                <th style="width:26px;text-align:center"><input type="checkbox" id="impSelectAll" checked title="Select / deselect all valid databases"></th>
+                <th>Database</th>
+                <th>Fmt</th>
+                <th style="text-align:right">Games</th>
+                <th style="text-align:right">Size</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="impDiscoveredBody"></tbody>
+          </table>
+        </div>
+
+        <div id="impWorkflowBox" class="imp-workflow-box" hidden>
+          <div class="imp-wf-title">Import Destination</div>
+          <div class="imp-wf-grid">
+            <label class="imp-wf-card">
+              <input type="radio" name="impWorkflow" value="mywork" checked>
+              <div>
+                <strong>MyWork (Editable PGN)</strong>
+                <span>Best for personal repertoires &amp; studies. Keeps folders, variations, comments &amp; NAGs.</span>
+              </div>
+            </label>
+            <label class="imp-wf-card" id="impRefRadioWrap">
+              <input type="radio" name="impWorkflow" value="refdb">
+              <div>
+                <strong>Reference DB (Fast Zobrist Index)</strong>
+                <span>Best for huge game collections (100k–20M+ games). <em id="impEstSpace"></em></span>
+              </div>
+            </label>
+          </div>
+
+          <div id="impMyWorkOpts" class="imp-opts-row">
+            <label>If file already exists
+              <select id="impConflictPolicy">
+                <option value="rename" selected>Safe Rename (keep both)</option>
+                <option value="skip">Skip Existing</option>
+                <option value="overwrite">Overwrite Existing</option>
+              </select>
+            </label>
+            <label>Subfolder in MyWork (optional)
+              <input id="impMyWorkSubdir" type="text" placeholder="e.g. ChessBaseImport" autocomplete="off">
+            </label>
+            <label class="imp-check-inline">
+              <input id="impPreserveFolders" type="checkbox" checked>
+              <span>Keep subfolders</span>
+            </label>
+            <label class="imp-check-inline" title="Append 1-game PGNs into MyPGNDownloads.pgn instead of creating individual files">
+              <input id="impRouteSingleGame" type="checkbox" checked>
+              <span>1-game PGNs → MyPGNDownloads</span>
+            </label>
+          </div>
+
+          <div id="impRefOpts" class="imp-opts-row" hidden>
+            <label style="flex:1">Reference Index Folder
+              <input id="impRefDestDir" type="text" autocomplete="off">
+            </label>
+            <button type="button" id="impPickRefDestBtn">📁 Browse…</button>
+          </div>
         </div>
       </div>
-      <div class="imp-existing-card">
-        <strong>Open Existing Talon Workspace (MyWork)</strong>
-        <p class="note" style="margin:2px 0 8px">Point Talon at an existing <code>MyWork</code> PGN folder (e.g. on another drive). Saved to <code>desktop_settings.json</code>.</p>
-        <div class="imp-path-row">
-          <input id="impOpenWsInput" type="text" placeholder="Path to existing MyWork or Talon data folder…" autocomplete="off">
-          <button type="button" id="impPickOpenWsBtn">📁 Browse…</button>
-          <button type="button" id="impOpenWsBtn" class="primary-sm">Set Workspace</button>
+
+      <!-- Tab 2: Attach Existing Talon Reference DB or Workspace -->
+      <div id="impExistingPanel" hidden>
+        <div class="imp-existing-card">
+          <strong>Attach Existing Talon Reference DB</strong>
+          <p class="note">Select a folder containing Talon's <code>meta.json</code> index — attaches immediately with no restart.</p>
+          <div class="imp-path-row">
+            <input id="impAttachRefInput" type="text" placeholder="Folder containing meta.json…" autocomplete="off">
+            <button type="button" id="impPickAttachRefBtn">📁 Browse…</button>
+            <button type="button" id="impAttachRefBtn" class="primary-sm">Attach</button>
+          </div>
         </div>
+        <div class="imp-existing-card">
+          <strong>Open Existing MyWork Folder</strong>
+          <p class="note">Point Talon at an existing <code>MyWork</code> PGN folder (saved to <code>desktop_settings.json</code>).</p>
+          <div class="imp-path-row">
+            <input id="impOpenWsInput" type="text" placeholder="Path to MyWork or Talon data folder…" autocomplete="off">
+            <button type="button" id="impPickOpenWsBtn">📁 Browse…</button>
+            <button type="button" id="impOpenWsBtn" class="primary-sm">Set Folder</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Progress & Summary -->
+      <div id="impProgressBox" class="imp-progress-box" hidden>
+        <div class="imp-prog-head">
+          <strong id="impProgTitle">Importing…</strong>
+          <span id="impProgMeta" class="note"></span>
+        </div>
+        <div class="imp-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="impProgFill" class="imp-prog-fill"></div>
+        </div>
+        <div id="impProgCurrent" class="note" style="margin:4px 0;word-break:break-all"></div>
+        <div id="impProgSummary" class="imp-summary-list"></div>
       </div>
     </div>
 
-    <!-- Live Progress & Summary -->
-    <div id="impProgressBox" class="imp-progress-box" hidden>
-      <div class="imp-prog-head">
-        <strong id="impProgTitle">Importing…</strong>
-        <span id="impProgMeta" class="note"></span>
-      </div>
-      <div id="impProgCurrent" class="note" style="margin:4px 0;word-break:break-all"></div>
-      <div id="impProgSummary" class="imp-summary-list"></div>
-    </div>
-
-    <p class="error" id="impError" style="margin:6px 0 0"></p>
-    <footer style="margin-top:10px">
-      <button type="button" id="impCancelJobBtn" hidden>⏹ Cancel Import</button>
-      <button type="button" data-close>Close</button>
+    <div class="imp-foot">
+      <p class="error" id="impError" style="margin:0;flex:1"></p>
+      <button type="button" id="impCancelJobBtn" class="imp-btn" hidden>⏹ Cancel</button>
+      <button type="button" class="imp-btn" data-close>Close</button>
       <button type="button" id="impStartBtn" class="primary" disabled>Start Import</button>
-    </footer>
+    </div>
   </div>
 </dialog>
 

@@ -96,10 +96,16 @@ struct CbhIndexSink<'a> {
     stats: BuildStats,
     last_log: std::time::Instant,
     cancel: Option<&'a AtomicBool>,
+    progress_done: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl<'a> CbhIndexSink<'a> {
-    fn create(out_dir: &Path, max_ply: usize, cancel: Option<&'a AtomicBool>) -> Result<Self> {
+    fn create(
+        out_dir: &Path,
+        max_ply: usize,
+        cancel: Option<&'a AtomicBool>,
+        progress_done: Option<&'a std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
         fs::create_dir_all(out_dir.join("shards"))?;
         let games_writer =
             BufWriter::with_capacity(512 * 1024, File::create(out_dir.join("games.bin"))?);
@@ -127,6 +133,7 @@ impl<'a> CbhIndexSink<'a> {
             stats: BuildStats::default(),
             last_log: std::time::Instant::now(),
             cancel,
+            progress_done,
         })
     }
 
@@ -252,6 +259,9 @@ impl GameSink for CbhIndexSink<'_> {
         }
         self.stats.postings_written += index_plies as u64;
         self.stats.games_indexed += 1;
+        if let Some(p) = self.progress_done {
+            p.fetch_add(1, Ordering::Relaxed);
+        }
         self.next_game_id += 1;
 
         if self.stats.games_indexed % 250_000 == 0
@@ -279,12 +289,28 @@ pub fn build_from_cbh_cancellable(
     opts: &BuildOptions,
     cancel: Option<&AtomicBool>,
 ) -> Result<BuildStats> {
+    build_from_cbh_with_progress(cbh_path, out_dir, opts, cancel, None, None)
+}
+
+/// Cancellable variant of `build_from_cbh` with live atomic progress counters (`progress_done`, `progress_total`).
+pub fn build_from_cbh_with_progress(
+    cbh_path: &Path,
+    out_dir: &Path,
+    opts: &BuildOptions,
+    cancel: Option<&AtomicBool>,
+    progress_done: Option<&std::sync::atomic::AtomicU64>,
+    progress_total: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<BuildStats> {
     let t0 = std::time::Instant::now();
     if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
         return Err(anyhow!("cancelled"));
     }
     let db = Database::open(cbh_path)
         .with_context(|| format!("failed to open ChessBase database {}", cbh_path.display()))?;
+    let expected_total = opts.limit_games.map(|l| l.min(db.records())).unwrap_or(db.records());
+    if let Some(pt) = progress_total {
+        pt.store(expected_total as u64, Ordering::Relaxed);
+    }
     info!(
         path = %cbh_path.display(),
         records = db.records(),
@@ -293,7 +319,7 @@ pub fn build_from_cbh_cancellable(
         "Starting direct CBH index build"
     );
 
-    let mut sink = CbhIndexSink::create(out_dir, opts.max_ply, cancel)?;
+    let mut sink = CbhIndexSink::create(out_dir, opts.max_ply, cancel, progress_done)?;
     if let Some(limit) = opts.limit_games {
         let end = limit.min(db.records());
         for_each_range(&db, 1, end, &mut sink)?;

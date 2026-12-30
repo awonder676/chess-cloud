@@ -1,4 +1,5 @@
 use crate::engine::{EngineLaunchConfig, UciEngine};
+use crate::engine_profiles::{self, EngineProfile};
 use crate::import_jobs;
 use crate::mywork;
 use crate::vast;
@@ -253,6 +254,10 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/import/attach-ref-db", post(post_import_attach_ref_db))
         .route("/api/import/open-workspace", post(post_import_open_workspace))
         .route("/api/desktop-settings", get(get_desktop_settings).post(post_desktop_settings))
+        .route("/api/engines/profiles", get(get_engine_profiles).post(post_engine_profile))
+        .route("/api/engines/profiles/{id}", delete(delete_engine_profile))
+        .route("/api/engines/profiles/{id}/default", post(post_engine_profile_default))
+        .route("/api/engines/profiles/{id}/load", post(post_engine_profile_load))
         .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
         .route("/api/vast/offers", post(post_vast_offers))
         .route("/api/vast/instances", get(get_vast_instances))
@@ -1762,11 +1767,26 @@ async fn post_mywork_import_online(
                 if cc_count >= max_games {
                     break 'months;
                 }
-                if g["rules"].as_str().unwrap_or("chess") != "chess" {
-                    continue;
-                }
+                let rules = g["rules"].as_str().unwrap_or("chess").to_ascii_lowercase();
+                let cc_variant_tag: Option<&'static str> = match rules.as_str() {
+                    "chess" => None,
+                    "chess960" => Some("Chess960"),
+                    "crazyhouse" => Some("Crazyhouse"),
+                    "threecheck" => Some("Three-check"),
+                    "kingofthehill" => Some("King of the Hill"),
+                    "bughouse" => continue,
+                    _ => continue,
+                };
                 let tc = g["time_class"].as_str().unwrap_or("").to_ascii_lowercase();
-                if time_class != "all" && tc != time_class {
+                let is_variant_filter = matches!(
+                    time_class.as_str(),
+                    "crazyhouse" | "atomic" | "antichess" | "threecheck" | "kingofthehill" | "racingkings" | "horde" | "chess960"
+                );
+                if is_variant_filter {
+                    if rules != time_class {
+                        continue;
+                    }
+                } else if time_class != "all" && tc != time_class {
                     continue;
                 }
                 let Some(raw_pgn) = g["pgn"].as_str() else {
@@ -1788,6 +1808,11 @@ async fn post_mywork_import_online(
                 if is_tt && pgn.contains("[Event \"Live Chess\"]") {
                     pgn = pgn.replacen("[Event \"Live Chess\"]", "[Event \"Titled Tuesday\"]", 1);
                 }
+                if let Some(vtag) = cc_variant_tag {
+                    if !pgn.contains("[Variant ") {
+                        pgn = format!("[Variant \"{vtag}\"]\n{pgn}");
+                    }
+                }
                 let end_time = g["end_time"].as_u64().unwrap_or(0);
                 collected.push((end_time, pgn, "chesscom"));
                 cc_count += 1;
@@ -1802,7 +1827,13 @@ async fn post_mywork_import_online(
                 "https://lichess.org/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false"
             );
             if time_class != "all" {
-                url.push_str(&format!("&perfType={time_class}"));
+                let li_perf = match time_class.as_str() {
+                    "threecheck" => "threeCheck",
+                    "kingofthehill" => "kingOfTheHill",
+                    "racingkings" => "racingKings",
+                    other => other,
+                };
+                url.push_str(&format!("&perfType={li_perf}"));
             }
             let resp = client
                 .get(&url)
@@ -2701,6 +2732,304 @@ async fn post_import_open_workspace(
         "ok": true,
         "mywork_dir": resolved.to_string_lossy(),
         "restart_required": true,
+    })))
+}
+
+// --- UCI Engine Profiles API ---
+
+async fn get_engine_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let sf_cfg = state.stockfish.config_snapshot().await;
+    let lc0_cfg = state.lc0.config_snapshot().await;
+    let store = engine_profiles::load_or_seed_store(&state.data_dir, &sf_cfg, &lc0_cfg);
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    Ok(Json(serde_json::json!({
+        "profiles": store.profiles,
+        "active_stockfish_id": store.active_stockfish_id,
+        "active_lc0_id": store.active_lc0_id,
+        "host_cpus": host_cpus,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveEngineProfileReq {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default)]
+    slot: String,
+    binary: String,
+    #[serde(default)]
+    nnue_path: String,
+    #[serde(default = "default_req_hash")]
+    hash_mb: u32,
+    #[serde(default = "default_req_threads")]
+    threads: u32,
+    #[serde(default = "default_req_multipv")]
+    multipv: u32,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    extra_options: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    is_default: bool,
+}
+
+fn default_req_hash() -> u32 { 128 }
+fn default_req_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1) as u32)
+        .unwrap_or(4)
+}
+fn default_req_multipv() -> u32 { 3 }
+
+async fn post_engine_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveEngineProfileReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let binary = req.binary.trim().to_string();
+    if binary.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Engine executable path is required".to_string()));
+    }
+    if !std::path::Path::new(&binary).is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Engine executable not found: {binary}"),
+        ));
+    }
+    let nnue_path = req.nnue_path.trim().to_string();
+    if !nnue_path.is_empty() && !std::path::Path::new(&nnue_path).is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("NNUE / weights file not found: {nnue_path}"),
+        ));
+    }
+
+    let sf_cfg = state.stockfish.config_snapshot().await;
+    let lc0_cfg = state.lc0.config_snapshot().await;
+    let mut store = engine_profiles::load_or_seed_store(&state.data_dir, &sf_cfg, &lc0_cfg);
+
+    let slot = if req.slot.eq_ignore_ascii_case("lc0") {
+        "lc0".to_string()
+    } else {
+        "stockfish".to_string()
+    };
+    let name = if req.name.trim().is_empty() {
+        std::path::Path::new(&binary)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("UCI Engine")
+            .to_string()
+    } else {
+        req.name.trim().to_string()
+    };
+    let id = if req.id.trim().is_empty() {
+        engine_profiles::generate_profile_id(&name)
+    } else {
+        req.id.trim().to_string()
+    };
+
+    let profile = EngineProfile {
+        id: id.clone(),
+        name,
+        slot,
+        binary,
+        nnue_path,
+        hash_mb: req.hash_mb.clamp(16, 65536),
+        threads: req.threads.clamp(1, 512),
+        multipv: req.multipv.clamp(1, 10),
+        backend: req.backend.trim().to_string(),
+        extra_options: req.extra_options,
+        is_default: req.is_default || store.profiles.is_empty(),
+    };
+
+    if profile.is_default {
+        for p in &mut store.profiles {
+            p.is_default = false;
+        }
+    }
+
+    if let Some(existing) = store.profiles.iter_mut().find(|p| p.id == id) {
+        *existing = profile.clone();
+    } else {
+        store.profiles.push(profile.clone());
+    }
+
+    engine_profiles::save_store(&state.data_dir, &store)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profile": profile,
+        "profiles": store.profiles,
+        "active_stockfish_id": store.active_stockfish_id,
+        "active_lc0_id": store.active_lc0_id,
+    })))
+}
+
+async fn delete_engine_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let sf_cfg = state.stockfish.config_snapshot().await;
+    let lc0_cfg = state.lc0.config_snapshot().await;
+    let mut store = engine_profiles::load_or_seed_store(&state.data_dir, &sf_cfg, &lc0_cfg);
+
+    let before = store.profiles.len();
+    let was_default = store.profiles.iter().any(|p| p.id == id && p.is_default);
+    store.profiles.retain(|p| p.id != id);
+    if store.profiles.len() == before {
+        return Err((StatusCode::NOT_FOUND, format!("Engine profile '{id}' not found")));
+    }
+    if was_default {
+        if let Some(first) = store.profiles.first_mut() {
+            first.is_default = true;
+        }
+    }
+    if store.active_stockfish_id.as_deref() == Some(id.as_str()) {
+        store.active_stockfish_id = None;
+    }
+    if store.active_lc0_id.as_deref() == Some(id.as_str()) {
+        store.active_lc0_id = None;
+    }
+
+    engine_profiles::save_store(&state.data_dir, &store)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profiles": store.profiles,
+        "active_stockfish_id": store.active_stockfish_id,
+        "active_lc0_id": store.active_lc0_id,
+    })))
+}
+
+async fn post_engine_profile_default(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let sf_cfg = state.stockfish.config_snapshot().await;
+    let lc0_cfg = state.lc0.config_snapshot().await;
+    let mut store = engine_profiles::load_or_seed_store(&state.data_dir, &sf_cfg, &lc0_cfg);
+
+    if !store.profiles.iter().any(|p| p.id == id) {
+        return Err((StatusCode::NOT_FOUND, format!("Engine profile '{id}' not found")));
+    }
+    for p in &mut store.profiles {
+        p.is_default = p.id == id;
+    }
+    engine_profiles::save_store(&state.data_dir, &store)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profiles": store.profiles,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoadEngineProfileReq {
+    #[serde(default)]
+    start: bool,
+}
+
+async fn post_engine_profile_load(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<LoadEngineProfileReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+
+    let sf_cfg = state.stockfish.config_snapshot().await;
+    let lc0_cfg = state.lc0.config_snapshot().await;
+    let mut store = engine_profiles::load_or_seed_store(&state.data_dir, &sf_cfg, &lc0_cfg);
+
+    let Some(profile) = store.profiles.iter().find(|p| p.id == id).cloned() else {
+        return Err((StatusCode::NOT_FOUND, format!("Engine profile '{id}' not found")));
+    };
+    if !std::path::Path::new(profile.binary.trim()).is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Engine executable not found: {}", profile.binary),
+        ));
+    }
+
+    let launch_cfg = profile
+        .to_launch_config()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let slot_id = profile.normalized_slot();
+    let should_start = body.map(|b| b.0.start).unwrap_or(false);
+
+    let (target_eng, was_running) = match slot_id {
+        EngineId::Lc0 => (state.lc0.clone(), state.lc0.is_running().await),
+        _ => (state.stockfish.clone(), state.stockfish.is_running().await),
+    };
+
+    target_eng.reconfigure(launch_cfg).await;
+
+    match slot_id {
+        EngineId::Lc0 => {
+            *state.alloc_lc0_threads.lock().await = profile.threads.max(1) as u64;
+            store.active_lc0_id = Some(profile.id.clone());
+        }
+        _ => {
+            let t = profile.threads.max(1) as u64;
+            *state.sf_total_threads.lock().await = t;
+            *state.alloc_sf_threads.lock().await = t;
+            store.active_stockfish_id = Some(profile.id.clone());
+        }
+    }
+
+    let _ = engine_profiles::save_store(&state.data_dir, &store);
+
+    if was_running || should_start {
+        let pos = state.current_position.lock().await.clone();
+        let mpv = profile.multipv.clamp(1, 10);
+        let _ = target_eng
+            .start_analysis(
+                pos.fen.as_deref(),
+                &pos.moves,
+                mpv,
+                pos.depth,
+                pos.movetime_ms,
+                pos.search_id,
+            )
+            .await;
+    }
+
+    info!(id = %profile.id, name = %profile.name, slot = %profile.slot, "Loaded UCI engine profile");
+    let status = state.status().await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "profile": profile,
+        "status": status,
+        "active_stockfish_id": store.active_stockfish_id,
+        "active_lc0_id": store.active_lc0_id,
     })))
 }
 

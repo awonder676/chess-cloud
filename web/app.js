@@ -67,9 +67,30 @@ let activeDbFilter = { white: '', black: '', event: '', eco: '', result: 'any', 
 let setupPieces = {};
 let setupTool = 'P'; // piece char or 'erase'
 let startFen = Chess.START_FEN;
+let activeVariant = 'standard';
+let selectedDrop = null; // Crazyhouse pocket piece char ('P'|'N'|'B'|'R'|'Q')
+
+function normVariant(v) {
+  return typeof Chess.normalizeVariant === 'function' ? Chess.normalizeVariant(v) : 'standard';
+}
+function variantStartFen(v) {
+  return typeof Chess.startFenForVariant === 'function' ? Chess.startFenForVariant(v) : Chess.START_FEN;
+}
+function variantDisplayName(v) {
+  return typeof Chess.variantLabel === 'function' ? Chess.variantLabel(v) : 'Standard';
+}
+function variantPgnTag(v) {
+  return typeof Chess.variantPgnLabel === 'function' ? Chess.variantPgnLabel(v) : '';
+}
+function extractPgnVariant(pgnText) {
+  if (typeof Study.extractVariantHeader === 'function') return Study.extractVariantHeader(pgnText || '');
+  const m = String(pgnText || '').match(/\[Variant\s+"([^"]+)"\]/i);
+  return m ? m[1] : '';
+}
+
 let study = new Study();
 let cursor = 0; // index into study.line (0 = start position)
-let chess = new Chess(startFen);
+let chess = new Chess(startFen, activeVariant);
 let flipped = false;
 let selected = null;
 let drag = null;
@@ -193,11 +214,12 @@ let nodeFenCacheStartFen = null;
 
 function resetNodeFenCache() {
   nodeFenCache = new WeakMap();
-  nodeFenCacheStartFen = startFen;
+  nodeFenCacheStartFen = `${activeVariant}|${startFen}`;
 }
 
 function rebuildPosition(prevCursor = -1) {
-  if (nodeFenCacheStartFen !== startFen) {
+  const cacheKey = `${activeVariant}|${startFen}`;
+  if (nodeFenCacheStartFen !== cacheKey) {
     resetNodeFenCache();
   }
   // Fast O(1) single-step forward along current line
@@ -205,7 +227,7 @@ function rebuildPosition(prevCursor = -1) {
     const node = study.line[cursor - 1];
     const cached = nodeFenCache.get(node);
     if (cached) {
-      chess = new Chess(cached);
+      chess = new Chess(cached, activeVariant);
     } else {
       chess.play(node.move);
       nodeFenCache.set(node, chess.fen());
@@ -215,14 +237,14 @@ function rebuildPosition(prevCursor = -1) {
   }
   // Fast O(1) jump/step-back when target node's post-move FEN is already cached
   if (cursor === 0) {
-    chess = new Chess(startFen);
+    chess = new Chess(startFen, activeVariant);
     if (typeof restoreCachedEvalBar === 'function') restoreCachedEvalBar();
     return;
   }
   const targetNode = study.line[cursor - 1];
   const cachedTargetFen = targetNode ? nodeFenCache.get(targetNode) : null;
   if (cachedTargetFen) {
-    chess = new Chess(cachedTargetFen);
+    chess = new Chess(cachedTargetFen, activeVariant);
     if (typeof restoreCachedEvalBar === 'function') restoreCachedEvalBar();
     return;
   }
@@ -231,13 +253,13 @@ function rebuildPosition(prevCursor = -1) {
   for (let i = cursor - 2; i >= 0; i--) {
     const ancFen = nodeFenCache.get(study.line[i]);
     if (ancFen) {
-      chess = new Chess(ancFen);
+      chess = new Chess(ancFen, activeVariant);
       startIdx = i + 1;
       break;
     }
   }
   if (startIdx === 0) {
-    chess = new Chess(startFen);
+    chess = new Chess(startFen, activeVariant);
   }
   for (let i = startIdx; i < cursor && i < study.line.length; i++) {
     chess.play(study.line[i].move);
@@ -275,6 +297,7 @@ function snapshotActiveBoard() {
   const cur = boards.find(b => b.id === activeBoardId);
   if (!cur) return;
   cur.startFen = startFen;
+  cur.variant = activeVariant;
   cur.root = study.root;
   cur.lineMoves = study.line.map(n => n.move);
   cur.cursor = cursor;
@@ -638,6 +661,10 @@ function renderBoardsBar() {
       } else {
         items.push({ label: `✕ Close ${grpName} Tab`, danger: true, action: () => closeDbmTab(isBaza ? 'baza' : `mw:${dbPath}`) });
       }
+      items.push('sep', {
+        label: `👁 Hide ${grpName} Database`,
+        action: () => toggleHideDatabases([isBaza ? 'baza' : dbPath], true),
+      });
       showContextMenu(e, items);
     };
     wrap.append(pill);
@@ -683,7 +710,9 @@ function switchToBoard(id) {
   const target = boards.find(b => b.id === id);
   if (!target) return;
   activeBoardId = target.id;
-  startFen = target.startFen || Chess.START_FEN;
+  activeVariant = normVariant(target.variant || 'standard');
+  startFen = target.startFen || variantStartFen(activeVariant);
+  selectedDrop = null;
   study = new Study(target.root || undefined);
   let node = study.root;
   const path = [];
@@ -734,6 +763,7 @@ function createNewBoardTab(title = null, switchNow = true) {
     id: `b-${Date.now()}-${boardSeq++}`,
     title: title || `Board ${num}`,
     customTitle: false,
+    variant: 'standard',
     startFen: Chess.START_FEN,
     root: { move: null, san: null, children: [] },
     lineMoves: [],
@@ -782,8 +812,7 @@ function forceCloseBoardTab(id) {
     analyzePaused = true;
     analyzePending = false;
     clearTimeout(analyzeDebounce);
-    if ($('analyzeToggleText')) $('analyzeToggleText').textContent = 'Paused';
-    $('analyzeToggleBtn')?.querySelector('use')?.setAttribute('href', '#play');
+    if (typeof updateMasterToggleUi === 'function') updateMasterToggleUi();
     unloadEngineProcess('all');
   }
   if (boards.length <= 1) {
@@ -1346,16 +1375,151 @@ function renderBoard() {
     }
   }
   markSelection();
+  renderVariantUi();
   renderEngineArrows();
   renderShapes();
+}
+
+function renderVariantUi() {
+  const sel = $('variantSelect');
+  if (sel) {
+    if (sel.value !== activeVariant) sel.value = activeVariant;
+    sel.classList.toggle('is-variant', activeVariant !== 'standard');
+  }
+  const badge = $('variantStatusBadge');
+  if (badge) {
+    const res = chess.result();
+    if (activeVariant === 'threeCheck') {
+      badge.textContent = `Checks: +${chess.checks.w} / +${chess.checks.b}${res !== '*' ? ` · ${res}` : ''}`;
+      badge.hidden = false;
+    } else if (activeVariant !== 'standard' && res !== '*') {
+      badge.textContent = `${variantDisplayName(activeVariant)} · ${res}`;
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+  const colEl = $('zhPocketCol');
+  const topEl = $('zhPocketTop');
+  const botEl = $('zhPocketBottom');
+  if (!topEl || !botEl) return;
+  const wasHidden = colEl ? colEl.hidden : topEl.hidden;
+  if (activeVariant !== 'crazyhouse') {
+    if (colEl) colEl.hidden = true;
+    topEl.hidden = true;
+    botEl.hidden = true;
+    selectedDrop = null;
+    if (!wasHidden) fitBoardToPane();
+    return;
+  }
+  if (colEl) colEl.hidden = false;
+  topEl.hidden = false;
+  botEl.hidden = false;
+  if (wasHidden) fitBoardToPane();
+  const topColor = flipped ? 'w' : 'b';
+  const botColor = flipped ? 'b' : 'w';
+  const renderOnePocket = (el, color) => {
+    const isTurn = chess.turn === color && !sandboxMode;
+    el.classList.toggle('active-turn', isTurn);
+    const pk = chess.pockets?.[color] || {};
+    const frag = document.createDocumentFragment();
+    for (const pt of Chess.POCKET_PIECES) {
+      const cnt = pk[pt] || 0;
+      const up = pt.toUpperCase();
+      const pieceChar = color === 'w' ? up : pt;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'zh-piece-btn' + (isTurn && selectedDrop === up ? ' selected' : '');
+      btn.disabled = !isTurn || cnt <= 0;
+      btn.title = cnt > 0
+        ? (isTurn ? `Drop ${up} (${cnt} in pocket) — click or drag onto board` : `${cnt} in pocket`)
+        : `No ${up} in pocket`;
+      btn.innerHTML = glyph(pieceChar) + (cnt > 0 ? `<span class="zh-count">${cnt}</span>` : '');
+      if (isTurn && cnt > 0) {
+        btn.addEventListener('pointerdown', e => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          selected = null;
+          selectedDrop = up;
+          markSelection();
+          renderVariantUi();
+          const startX = e.clientX, startY = e.clientY;
+          let ghost = null;
+          let moved = false;
+          const onMove = ev => {
+            if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 5) {
+              moved = true;
+              ghost = document.createElement('div');
+              ghost.id = 'ghost';
+              const sqEl = $('board')?.querySelector('.square');
+              const sz = sqEl ? sqEl.offsetWidth : 48;
+              ghost.style.width = `${sz}px`;
+              ghost.style.height = `${sz}px`;
+              ghost.innerHTML = glyph(pieceChar);
+              document.body.append(ghost);
+            }
+            if (ghost) {
+              ghost.style.left = `${ev.clientX}px`;
+              ghost.style.top = `${ev.clientY}px`;
+            }
+          };
+          const onUp = ev => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            if (ghost) ghost.remove();
+            if (moved) {
+              const sq = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('#board .square')?.dataset.square;
+              if (sq) attemptSquareChoice(sq);
+              else { selectedDrop = null; markSelection(); renderVariantUi(); }
+            }
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+      }
+      frag.append(btn);
+    }
+    el.replaceChildren(frag);
+  };
+  renderOnePocket(topEl, topColor);
+  renderOnePocket(botEl, botColor);
+}
+
+if ($('variantSelect')) {
+  $('variantSelect').onchange = () => {
+    const nextVar = normVariant($('variantSelect').value);
+    if (nextVar === activeVariant) return;
+    if ((study.line.length > 0 || (study.root?.children?.length || 0) > 0) &&
+        !window.confirm(`Switch this board to ${variantDisplayName(nextVar)}? This resets the current board moves.`)) {
+      $('variantSelect').value = activeVariant;
+      return;
+    }
+    activeVariant = nextVar;
+    startFen = variantStartFen(activeVariant);
+    study = new Study();
+    cursor = 0;
+    selected = null;
+    selectedDrop = null;
+    resetNodeFenCache();
+    rebuildPosition();
+    snapshotActiveBoard();
+    saveLocalStudy();
+    renderAll();
+    scheduleAnalyze();
+    toast(`Variant set to ${variantDisplayName(activeVariant)}`);
+  };
 }
 
 function markSelection() {
   const pieces = chess.piecesMap();
   const legal = chess.legalMap();
-  const targets = selected
-    ? Object.keys(legal).filter(m => m.startsWith(selected)).map(m => m.slice(2, 4))
-    : [];
+  let targets = [];
+  if (selectedDrop && activeVariant === 'crazyhouse') {
+    const prefix = `${selectedDrop}@`;
+    targets = Object.keys(legal).filter(m => m.startsWith(prefix)).map(m => m.slice(2, 4));
+  } else if (selected) {
+    targets = Object.keys(legal).filter(m => m.startsWith(selected)).map(m => m.slice(2, 4));
+  }
   for (const cell of $('board').children) {
     const sq = cell.dataset.square;
     cell.classList.toggle('selected', sq === selected);
@@ -1553,6 +1717,15 @@ function toggleShape(from, to, color) {
 
 function attemptSquareChoice(sq) {
   const legal = chess.legalMap();
+  if (selectedDrop && activeVariant === 'crazyhouse') {
+    const dropUci = `${selectedDrop}@${sq}`;
+    selectedDrop = null;
+    if (legal[dropUci]) {
+      playMove(dropUci);
+      return;
+    }
+    renderVariantUi();
+  }
   if (selected) {
     const choices = Object.keys(legal).filter(m => m.startsWith(selected + sq));
     if (choices.length > 1) {
@@ -1781,7 +1954,7 @@ function renderNotation() {
   if (!study.root.children.length && !study.root.comment) {
     host.innerHTML = '<div class="empty">Play moves on the board, click an opening tree move, or click <b>Import</b> to load a PGN/FEN.</div>';
   } else {
-    const initPly = new Chess(startFen).ply();
+    const initPly = new Chess(startFen, activeVariant).ply();
     const frag = document.createDocumentFragment();
 
     if (study.root.comment) {
@@ -2956,6 +3129,7 @@ function updateConnectionUi(isConnected, label = null) {
   $('connLed').className = 'led ' + (isConnected ? 'ok' : 'err');
   const tag = isCloudMode() ? '☁ Cloud' : 'Local';
   $('connLabel').textContent = label ? `${tag}: ${label}` : (isConnected ? `${tag}: Connected` : `${tag}: Disconnected`);
+  if (typeof window.syncEnginePaneView === 'function') window.syncEnginePaneView();
 }
 
 function renderSessionTimer() {
@@ -3281,7 +3455,10 @@ function buildRichPgnDocument(hdrs) {
   if (hdrs.blackElo) lines.push(`[BlackElo "${hdrs.blackElo}"]`);
   if (hdrs.eco) lines.push(`[ECO "${hdrs.eco}"]`);
   if (hdrs.annotator) lines.push(`[Annotator "${hdrs.annotator}"]`);
-  const isCustomStart = startFen && startFen !== Chess.START_FEN;
+  const variantLabel = variantPgnTag(activeVariant);
+  if (variantLabel) lines.push(`[Variant "${variantLabel}"]`);
+  const defaultStart = variantStartFen(activeVariant);
+  const isCustomStart = startFen && startFen !== defaultStart;
   if (isCustomStart) {
     lines.push('[SetUp "1"]');
     lines.push(`[FEN "${startFen}"]`);
@@ -3296,15 +3473,18 @@ function buildRichPgnDocument(hdrs) {
 // --- PGN Import / Export / Share ---
 function importPgnText(pgnText, fenText, targetCursor = null) {
   activeGameHeaders = extractPgnHeaders(pgnText);
-  const fen = (fenText || '').trim() || Study.extractFenHeader(pgnText) || Chess.START_FEN;
-  const testChess = new Chess(fen); // validates FEN
-  const { study: nextStudy, mainPath } = Study.parsePgn(pgnText || '', Chess, testChess.fen());
+  activeVariant = normVariant(extractPgnVariant(pgnText || ''));
+  const fen = (fenText || '').trim() || Study.extractFenHeader(pgnText) || variantStartFen(activeVariant);
+  const testChess = new Chess(fen, activeVariant); // validates FEN
+  const { study: nextStudy, mainPath } = Study.parsePgn(pgnText || '', Chess, testChess.fen(), activeVariant);
 
   startFen = testChess.fen();
   study = nextStudy;
   study.select(mainPath);
   cursor = targetCursor !== null ? Math.max(0, Math.min(targetCursor, mainPath.length)) : mainPath.length;
   selected = null;
+  selectedDrop = null;
+  resetNodeFenCache();
   rebuildPosition();
   syncShapesFromNode();
   saveLocalStudy();
@@ -3420,7 +3600,8 @@ function fitBoardToPane() {
     const sz = Math.floor(Math.min(maxW, maxH, 540));
     document.documentElement.style.setProperty('--board', `${sz}px`);
   } else {
-    const maxW = Math.max(220, rect.width - 68);
+    const pocketW = activeVariant === 'crazyhouse' ? 52 : 0;
+    const maxW = Math.max(220, rect.width - 68 - pocketW);
     const maxH = Math.max(220, rect.height - 18);
     const sz = Math.floor(Math.min(maxW, maxH, 760));
     document.documentElement.style.setProperty('--board', `${sz}px`);
@@ -3564,8 +3745,8 @@ function initPaneSnapDrag() {
   for (const id of DEFAULT_PANE_ORDER) {
     const pane = $(id);
     if (!pane) continue;
-    const handle = pane.querySelector(':scope > .heading') || pane.querySelector(':scope > .board-top-bar');
-    if (handle) {
+    const handles = pane.querySelectorAll(`:scope > .heading, :scope > .kib-toolbar, :scope > .board-top-bar, [data-pane-drag="${id}"]`);
+    for (const handle of handles) {
       handle.draggable = true;
       handle.addEventListener('dragstart', e => {
         if (e.target.closest('button, input, select, a')) { e.preventDefault(); return; }
@@ -3742,10 +3923,10 @@ $('varMoveDown').onclick = () => {
 };
 
 // --- ChessBase-Style Databases Window Logic ---
-function renderMiniBoard(fen) {
+function renderMiniBoard(fen, variant = 'standard') {
   const el = $('dbmMiniBoard');
   if (!el) return;
-  const c = new Chess(fen || Chess.START_FEN);
+  const c = new Chess(fen || variantStartFen(variant), variant);
   const pieces = c.piecesMap();
   const frag = document.createDocumentFragment();
   for (let r = 8; r >= 1; r--) {
@@ -3794,20 +3975,23 @@ function extractMainlineTokens(pgn) {
 }
 
 let miniStudy = null;
+let miniVariant = 'standard';
 let miniStartFen = Chess.START_FEN;
 let miniPath = []; // array of Study nodes from root to current selection
 let miniNodeBtnMap = new Map();
 
 function loadMiniGame(pgn) {
   try {
-    miniStartFen = Study.extractFenHeader(pgn || '') || Chess.START_FEN;
-    const parsed = Study.parsePgn(pgn || '', Chess, miniStartFen);
+    miniVariant = normVariant(extractPgnVariant(pgn || ''));
+    miniStartFen = Study.extractFenHeader(pgn || '') || variantStartFen(miniVariant);
+    const parsed = Study.parsePgn(pgn || '', Chess, miniStartFen, miniVariant);
     miniStudy = parsed.study;
     miniPath = [];
     renderMiniTree();
     selectMiniPath([]);
   } catch {
     miniStudy = new Study();
+    miniVariant = 'standard';
     miniStartFen = Chess.START_FEN;
     miniPath = [];
     renderMiniTree();
@@ -3817,11 +4001,11 @@ function loadMiniGame(pgn) {
 
 function selectMiniPath(path) {
   miniPath = path.slice();
-  const c = new Chess(miniStartFen);
+  const c = new Chess(miniStartFen, miniVariant);
   for (const node of miniPath) {
     try { c.play(node.move); } catch { break; }
   }
-  renderMiniBoard(c.fen());
+  renderMiniBoard(c.fen(), miniVariant);
   const el = $('dbmMiniNotation');
   if (!el) return;
   const prev = el.querySelector('.mini-mv.active');
@@ -4216,18 +4400,27 @@ function makeTableResizable(tableEl, storageKey) {
     handle.onpointerdown = e => {
       e.preventDefault();
       e.stopPropagation();
+      // Freeze all sibling header widths on drag start so table-layout:fixed doesn't fight back
+      for (const oth of ths) {
+        if (!oth.style.width) {
+          oth.style.width = `${Math.max(26, Math.round(oth.getBoundingClientRect().width))}px`;
+        }
+      }
       handle.setPointerCapture(e.pointerId);
       handle.classList.add('resizing');
       const startX = e.clientX;
       const startW = th.getBoundingClientRect().width;
       const onMove = ev => {
-        const w = Math.max(32, Math.round(startW + (ev.clientX - startX)));
+        const w = Math.max(36, Math.round(startW + (ev.clientX - startX)));
         th.style.width = `${w}px`;
       };
       const onUp = () => {
         handle.classList.remove('resizing');
         tableEl._justResizedUntil = performance.now() + 260;
-        saved[idx] = Math.round(th.getBoundingClientRect().width);
+        ths.forEach((oth, i) => {
+          if (i === 0 && oth.textContent.trim() === '') return;
+          saved[i] = Math.round(oth.getBoundingClientRect().width);
+        });
         writeJSON(storageKey, saved);
         handle.removeEventListener('pointermove', onMove);
         handle.removeEventListener('pointerup', onUp);
@@ -4243,6 +4436,8 @@ function makeTableResizable(tableEl, storageKey) {
 
 makeTableResizable($('dbmPreviewTable'), 'talon.colWidths.dbmPreview');
 makeTableResizable(document.querySelector('.dbm-table'), 'talon.colWidths.dbmList');
+makeTableResizable($('dbmPlayersTable'), 'talon.colWidths.dbmPlayers');
+makeTableResizable(document.querySelector('.imp-table'), 'talon.colWidths.impTable');
 
 // Resizable right preview pane (mini-board + full variation notation)
 (function wireDbmRightSplitter() {
@@ -4778,6 +4973,74 @@ if ($('dbmNewDbBtn')) {
 const dbmSelectedDbs = new Set();
 let dbmAllMyWorkPaths = [];
 
+function toggleHideDatabases(dbKeys, forceHide = null) {
+  const keys = (Array.isArray(dbKeys) ? dbKeys : [dbKeys]).filter(Boolean);
+  if (!keys.length) return;
+  const list = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
+  let hidCount = 0;
+  let unhidCount = 0;
+  for (const k of keys) {
+    const shouldHide = forceHide !== null ? Boolean(forceHide) : !list.has(k);
+    if (shouldHide) {
+      if (!list.has(k)) { list.add(k); hidCount++; }
+      dbmSelectedDbs.delete(k);
+      closeDbmTab(k === 'baza' ? 'baza' : `mw:${k}`);
+    } else {
+      if (list.has(k)) { list.delete(k); unhidCount++; }
+      dbmSelectedDbs.delete(k);
+    }
+  }
+  cfg.hiddenDbs = [...list];
+  writeJSON(STORAGE_CFG, cfg);
+  if (hidCount > 0) {
+    const label = hidCount === 1
+      ? `"${keys[0] === 'baza' ? getRefDbShortLabel() : keys[0].split('/').pop().replace(/\.pgn$/i, '')}"`
+      : `${hidCount} databases`;
+    toast(`Hidden ${label} (view anytime in 👁 Hidden sidebar)`);
+  } else if (unhidCount > 0) {
+    const label = unhidCount === 1
+      ? `"${keys[0] === 'baza' ? getRefDbShortLabel() : keys[0].split('/').pop().replace(/\.pgn$/i, '')}"`
+      : `${unhidCount} databases`;
+    toast(`Unhid ${label}`);
+  }
+  loadDatabasesWindow();
+  renderBoardsBar();
+}
+
+async function trashDatabases(dbKeys, labelOverride = null) {
+  const keys = (Array.isArray(dbKeys) ? dbKeys : [dbKeys]).filter(k => k && k !== 'baza');
+  if (!keys.length) {
+    toast('No MyWork PGN databases selected to delete');
+    return;
+  }
+  if (keys.length > 1) {
+    const desc = labelOverride || `${keys.length} PGN databases`;
+    if (!window.confirm(`Move ${desc} to Recently Deleted (kept 14 days)?`)) return;
+  }
+  let ok = 0;
+  let failed = 0;
+  for (const k of keys) {
+    try {
+      await bridgeFetch('/api/mywork/trash', { method: 'POST', body: JSON.stringify({ path: k }) });
+      closeDbmTab(`mw:${k}`);
+      invalidateMyWorkCache(k);
+      dbmSelectedDbs.delete(k);
+      if (typeof homeSelectedCardKeys !== 'undefined') homeSelectedCardKeys.delete(k);
+      ok++;
+    } catch {
+      failed++;
+    }
+  }
+  if (ok > 0) {
+    toast(`Moved ${ok} database${ok === 1 ? '' : 's'} to Recently Deleted (14d)${failed ? ` · ${failed} failed` : ''}`);
+  } else if (failed > 0) {
+    toast(`Delete failed for ${failed} database${failed === 1 ? '' : 's'}`);
+  }
+  await loadDatabasesWindow();
+  loadMyWorkTree();
+  renderBoardsBar();
+}
+
 let dbPropsTarget = null;
 function openDbPropertiesDialog(dbKey, title, metaStr = '') {
   dbPropsTarget = { dbKey, title };
@@ -4993,11 +5256,28 @@ async function loadDatabasesWindow() {
   };
 
   sideEl.innerHTML = '';
-  const mkGroup = (title) => {
-    const g = document.createElement('div');
-    g.className = 'dbm-side-group';
-    g.textContent = title;
+  const collapsedGroups = (cfg.collapsedSideGroups && typeof cfg.collapsedSideGroups === 'object') ? cfg.collapsedSideGroups : {};
+  const mkGroup = (title, groupKey = null, countBadge = '') => {
+    if (!groupKey) {
+      const g = document.createElement('div');
+      g.className = 'dbm-side-group';
+      g.textContent = title;
+      sideEl.append(g);
+      return false;
+    }
+    const isCollapsed = Boolean(collapsedGroups[groupKey]);
+    const g = document.createElement('button');
+    g.type = 'button';
+    g.className = 'dbm-side-group dbm-side-group-btn';
+    g.title = isCollapsed ? `Expand ${title}` : `Minimize ${title}`;
+    g.innerHTML = `<span class="dbm-side-caret">${isCollapsed ? '▸' : '▾'}</span><span>${escHtml(title)}</span>${countBadge !== '' ? `<span class="dbm-side-group-cnt">${escHtml(String(countBadge))}</span>` : ''}`;
+    g.onclick = () => {
+      cfg.collapsedSideGroups = { ...collapsedGroups, [groupKey]: !isCollapsed };
+      writeJSON(STORAGE_CFG, cfg);
+      loadDatabasesWindow();
+    };
     sideEl.append(g);
+    return isCollapsed;
   };
   const mkSide = (icon, label, filterVal, countText = '', onClickOverride = null, onCtx = null) => {
     const b = document.createElement('button');
@@ -5014,33 +5294,34 @@ async function loadDatabasesWindow() {
   };
 
   // 1. LIBRARY
-  mkGroup('Library');
-  mkSide('📚', 'All Databases', 'baza', mwFiles.length + (hasRefIndex && !hiddenSet.has('baza') ? 1 : 0));
-  mkSide('🕒', 'Recent Games', 'recent-games', recentGames.length);
-  mkSide('🕘', 'Recent Databases', 'recent-dbs', recentDbs.length);
+  if (!mkGroup('Library', 'library')) {
+    mkSide('📚', 'All Databases', 'baza', mwFiles.length + (hasRefIndex && !hiddenSet.has('baza') ? 1 : 0));
+    mkSide('🕒', 'Recent Games', 'recent-games', recentGames.length);
+    mkSide('🕘', 'Recent Databases', 'recent-dbs', recentDbs.length);
+  }
 
   // 2. PINNED (Windows Quick Access / Library pins)
-  mkGroup('Pinned');
-  if (!pinnedList.length) {
-    const hint = document.createElement('div');
-    hint.className = 'dbm-side-hint';
-    hint.textContent = 'Right-click any DB → Pin';
-    sideEl.append(hint);
-  } else {
-    for (const pk of pinnedList) {
-      const lbl = labelForDbKey(pk);
-      mkSide('📌', lbl, `pin:${pk}`, '', () => openDbByKey(pk), e => {
-        showContextMenu(e, [
-          { label: `📂 Open ${lbl}`, action: () => openDbByKey(pk) },
-          { label: `✕ Unpin from Library`, action: () => togglePinDb(pk, lbl) },
-        ]);
-      });
+  if (!mkGroup('Pinned', 'pinned', pinnedList.length || '')) {
+    if (!pinnedList.length) {
+      const hint = document.createElement('div');
+      hint.className = 'dbm-side-hint';
+      hint.textContent = 'Right-click any DB → Pin';
+      sideEl.append(hint);
+    } else {
+      for (const pk of pinnedList) {
+        const lbl = labelForDbKey(pk);
+        mkSide('📌', lbl, `pin:${pk}`, '', () => openDbByKey(pk), e => {
+          showContextMenu(e, [
+            { label: `📂 Open ${lbl}`, action: () => openDbByKey(pk) },
+            { label: `✕ Unpin from Library`, action: () => togglePinDb(pk, lbl) },
+          ]);
+        });
+      }
     }
   }
 
   // 3. RECENT DATABASES (quick jump to last 5 opened)
-  if (recentDbs.length) {
-    mkGroup('Recent Databases');
+  if (recentDbs.length && !mkGroup('Recent Databases', 'recent', recentDbs.length)) {
     for (const rd of recentDbs.slice(0, 5)) {
       const lbl = labelForDbKey(rd.key);
       const isPin = pinnedSet.has(rd.key);
@@ -5053,26 +5334,172 @@ async function loadDatabasesWindow() {
     }
   }
 
-  // 4. FOLDERS (only shown when user actually has subfolders in MyWork)
+  // 4. FOLDERS (collapsible, drag-to-reorder, and hideable)
   if (folders.length) {
-    mkGroup('Folders');
-    for (const f of folders) mkSide('📁', f, `folder:${f}`);
+    const hiddenFoldersSet = new Set(Array.isArray(cfg.hiddenFolders) ? cfg.hiddenFolders : []);
+    const customOrder = Array.isArray(cfg.folderOrder) ? cfg.folderOrder : [];
+    const orderIndex = new Map(customOrder.map((p, idx) => [p, idx]));
+    const orderedFolders = [...folders].sort((a, b) => {
+      const ia = orderIndex.has(a) ? orderIndex.get(a) : Number.MAX_SAFE_INTEGER;
+      const ib = orderIndex.has(b) ? orderIndex.get(b) : Number.MAX_SAFE_INTEGER;
+      return ia !== ib ? ia - ib : a.localeCompare(b);
+    });
+    const visibleFolders = orderedFolders.filter(f => !hiddenFoldersSet.has(f));
+    const hiddenFolders = orderedFolders.filter(f => hiddenFoldersSet.has(f));
+    const foldersCollapsed = Boolean(cfg.foldersCollapsed);
+    const showHiddenFolders = Boolean(cfg.showHiddenFolders);
+
+    const saveFolderOrder = (nextList) => {
+      cfg.folderOrder = nextList;
+      writeJSON(STORAGE_CFG, cfg);
+      loadDatabasesWindow();
+    };
+    const toggleHideFolder = (folderPath, forceHide = null) => {
+      const set = new Set(Array.isArray(cfg.hiddenFolders) ? cfg.hiddenFolders : []);
+      const shouldHide = forceHide !== null ? Boolean(forceHide) : !set.has(folderPath);
+      if (shouldHide) set.add(folderPath);
+      else set.delete(folderPath);
+      cfg.hiddenFolders = [...set];
+      writeJSON(STORAGE_CFG, cfg);
+      if (shouldHide && dbmActiveSource === `folder:${folderPath}`) dbmActiveSource = 'baza';
+      toast(shouldHide ? `Hidden folder "${folderPath}"` : `Unhid folder "${folderPath}"`);
+      loadDatabasesWindow();
+    };
+
+    const g = document.createElement('button');
+    g.type = 'button';
+    g.className = 'dbm-side-group dbm-side-group-btn';
+    g.title = foldersCollapsed ? 'Expand Folders' : 'Minimize Folders';
+    g.innerHTML = `<span class="dbm-side-caret">${foldersCollapsed ? '▸' : '▾'}</span><span>Folders</span><span class="dbm-side-group-cnt">${visibleFolders.length}${hiddenFolders.length ? ` · ${hiddenFolders.length} hidden` : ''}</span>`;
+    g.onclick = () => {
+      cfg.foldersCollapsed = !cfg.foldersCollapsed;
+      writeJSON(STORAGE_CFG, cfg);
+      loadDatabasesWindow();
+    };
+    g.oncontextmenu = e => {
+      const items = [
+        { label: foldersCollapsed ? '▸ Expand Folders' : '▾ Minimize Folders', action: () => { cfg.foldersCollapsed = !cfg.foldersCollapsed; writeJSON(STORAGE_CFG, cfg); loadDatabasesWindow(); } },
+      ];
+      if (hiddenFolders.length) {
+        items.push(
+          { label: showHiddenFolders ? '👁 Hide Hidden Folders' : `👁 Show ${hiddenFolders.length} Hidden Folder${hiddenFolders.length === 1 ? '' : 's'}`, action: () => { cfg.showHiddenFolders = !cfg.showHiddenFolders; writeJSON(STORAGE_CFG, cfg); loadDatabasesWindow(); } },
+          { label: `👁 Unhide All Folders (${hiddenFolders.length})`, action: () => { cfg.hiddenFolders = []; cfg.showHiddenFolders = false; writeJSON(STORAGE_CFG, cfg); loadDatabasesWindow(); toast('Unhid all folders'); } },
+        );
+      }
+      if (customOrder.length) {
+        items.push('sep', { label: '↕ Reset Folder Order (A–Z)', action: () => { cfg.folderOrder = []; writeJSON(STORAGE_CFG, cfg); loadDatabasesWindow(); } });
+      }
+      showContextMenu(e, items);
+    };
+    sideEl.append(g);
+
+    if (!foldersCollapsed) {
+      let draggedFolder = null;
+      const listToShow = showHiddenFolders ? orderedFolders : visibleFolders;
+      for (let idx = 0; idx < listToShow.length; idx++) {
+        const f = listToShow[idx];
+        const isHidFolder = hiddenFoldersSet.has(f);
+        const inFolder = mwFiles.filter(m => m.path.startsWith(`${f}/`)).map(m => m.path);
+        const visibleInFolder = inFolder.filter(p => !hiddenSet.has(p));
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dbm-side-item dbm-side-folder' + (dbmActiveSource === `folder:${f}` ? ' active' : '') + (isHidFolder ? ' is-hidden-folder' : '');
+        btn.draggable = true;
+        btn.title = `${f} (drag to reorder · right-click to hide/delete)`;
+        btn.innerHTML = `<span>${isHidFolder ? '👁' : '📁'}</span><span class="dbm-side-label">${escHtml(f)}</span><span class="dbm-side-count">${inFolder.length}</span>`;
+        btn.onclick = () => {
+          dbmActiveSource = `folder:${f}`;
+          loadDatabasesWindow();
+        };
+        btn.addEventListener('dragstart', e => {
+          draggedFolder = f;
+          btn.classList.add('is-dragging');
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', f);
+        });
+        btn.addEventListener('dragend', () => {
+          draggedFolder = null;
+          btn.classList.remove('is-dragging');
+          for (const el of sideEl.querySelectorAll('.folder-drop-over')) el.classList.remove('folder-drop-over');
+        });
+        btn.addEventListener('dragover', e => {
+          if (!draggedFolder || draggedFolder === f) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          btn.classList.add('folder-drop-over');
+        });
+        btn.addEventListener('dragleave', () => btn.classList.remove('folder-drop-over'));
+        btn.addEventListener('drop', e => {
+          btn.classList.remove('folder-drop-over');
+          if (!draggedFolder || draggedFolder === f) return;
+          e.preventDefault();
+          const next = orderedFolders.filter(x => x !== draggedFolder);
+          const targetIdx = next.indexOf(f);
+          next.splice(targetIdx >= 0 ? targetIdx : next.length, 0, draggedFolder);
+          draggedFolder = null;
+          saveFolderOrder(next);
+        });
+        btn.oncontextmenu = e => {
+          const curIdx = orderedFolders.indexOf(f);
+          const items = [
+            { label: `📂 Open Folder "${f}"`, action: () => { dbmActiveSource = `folder:${f}`; loadDatabasesWindow(); } },
+            { label: isHidFolder ? '👁 Unhide Folder' : '👁 Hide Folder', action: () => toggleHideFolder(f, !isHidFolder) },
+          ];
+          if (curIdx > 0) {
+            items.push({ label: '↑ Move Folder Up', action: () => { const next = [...orderedFolders]; [next[curIdx - 1], next[curIdx]] = [next[curIdx], next[curIdx - 1]]; saveFolderOrder(next); } });
+          }
+          if (curIdx >= 0 && curIdx < orderedFolders.length - 1) {
+            items.push({ label: '↓ Move Folder Down', action: () => { const next = [...orderedFolders]; [next[curIdx + 1], next[curIdx]] = [next[curIdx], next[curIdx + 1]]; saveFolderOrder(next); } });
+          }
+          items.push(
+            'sep',
+            { label: `👁 Hide All DBs in Folder (${visibleInFolder.length})`, action: () => toggleHideDatabases(inFolder, true) },
+            { label: `👁 Unhide All DBs in Folder`, action: () => toggleHideDatabases(inFolder, false) },
+            'sep',
+            { label: `🗑 Delete Folder & ${inFolder.length} PGN${inFolder.length === 1 ? '' : 's'} (Recently Deleted)`, danger: true, action: () => trashDatabases(inFolder, `folder "${f}" (${inFolder.length} PGNs)`) },
+          );
+          showContextMenu(e, items);
+        };
+        sideEl.append(btn);
+      }
+      if (hiddenFolders.length) {
+        const toggleHid = document.createElement('button');
+        toggleHid.type = 'button';
+        toggleHid.className = 'dbm-side-item dbm-side-subtoggle';
+        toggleHid.textContent = showHiddenFolders
+          ? `Hide ${hiddenFolders.length} hidden folder${hiddenFolders.length === 1 ? '' : 's'}`
+          : `Show ${hiddenFolders.length} hidden folder${hiddenFolders.length === 1 ? '' : 's'}…`;
+        toggleHid.onclick = () => {
+          cfg.showHiddenFolders = !cfg.showHiddenFolders;
+          writeJSON(STORAGE_CFG, cfg);
+          loadDatabasesWindow();
+        };
+        sideEl.append(toggleHid);
+      }
+    }
   }
 
   // 5. MORE
-  mkGroup('More');
-  if (hiddenCount > 0 || dbmActiveSource === 'hidden') {
-    mkSide('👁', 'Hidden', 'hidden', hiddenCount);
+  if (!mkGroup('More', 'more')) {
+    if (hiddenCount > 0 || dbmActiveSource === 'hidden') {
+      mkSide('👁', 'Hidden', 'hidden', hiddenCount);
+    }
+    mkSide('🗑', 'Recently Deleted', 'trash', trashItems.length);
   }
-  mkSide('🗑', 'Recently Deleted', 'trash', trashItems.length);
+
+  const showDbmTableOnly = () => {
+    if ($('dbmHomeDashboard')) $('dbmHomeDashboard').innerHTML = '';
+    if ($('dbmListWrap')) $('dbmListWrap').style.display = 'block';
+  };
 
   listEl.innerHTML = '';
 
   // Special view: Recently Opened Games (last 15)
   if (dbmActiveSource === 'recent-games') {
+    showDbmTableOnly();
     if ($('dbmSectionTitle')) $('dbmSectionTitle').textContent = `Recently Opened Games (${recentGames.length})`;
     if (!recentGames.length) {
-      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">No recently opened games yet. Open any game from your databases and the last 15 will appear here.</td></tr>';
+      listEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);padding:14px">No recently opened games yet. Open any game from your databases and the last 15 will appear here.</td></tr>';
       return;
     }
     for (const rg of recentGames) {
@@ -5132,9 +5559,10 @@ async function loadDatabasesWindow() {
 
   // Special view: Recently Deleted (14-day auto-flush trash)
   if (dbmActiveSource === 'trash') {
+    showDbmTableOnly();
     if ($('dbmSectionTitle')) $('dbmSectionTitle').textContent = `Recently Deleted · Auto-flushes after 14 days (${trashItems.length})`;
     if (!trashItems.length) {
-      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">Recently Deleted is empty. Deleted databases are kept here for 14 days before auto-flushing.</td></tr>';
+      listEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);padding:14px">Recently Deleted is empty. Deleted databases are kept here for 14 days before auto-flushing.</td></tr>';
       return;
     }
     for (const item of trashItems) {
@@ -5193,11 +5621,32 @@ async function loadDatabasesWindow() {
   }
   const syncSelectAllCb = () => {
     const allCb = $('dbmSelectAllDbs');
-    if (!allCb) return;
     const boxes = [...listEl.querySelectorAll('.db-select-check')];
     const checked = boxes.filter(b => b.checked).length;
-    allCb.checked = boxes.length > 0 && checked === boxes.length;
-    allCb.indeterminate = checked > 0 && checked < boxes.length;
+    if (allCb) {
+      allCb.checked = boxes.length > 0 && checked === boxes.length;
+      allCb.indeterminate = checked > 0 && checked < boxes.length;
+    }
+    const bulkBtn = $('dbmBulkHideBtn');
+    const canBulk = dbmActiveSource !== 'trash' && dbmActiveSource !== 'recent-games';
+    if (bulkBtn) {
+      const n = dbmSelectedDbs.size;
+      bulkBtn.hidden = !canBulk || n === 0;
+      if (n > 0) {
+        const isHiddenView = dbmActiveSource === 'hidden';
+        bulkBtn.textContent = isHiddenView ? `👁 Unhide (${n})` : `👁 Hide (${n})`;
+        bulkBtn.onclick = () => toggleHideDatabases([...dbmSelectedDbs], !isHiddenView);
+      }
+    }
+    const bulkDelBtn = $('dbmBulkDeleteBtn');
+    if (bulkDelBtn) {
+      const trashable = [...dbmSelectedDbs].filter(k => k !== 'baza');
+      bulkDelBtn.hidden = !canBulk || trashable.length === 0;
+      if (trashable.length > 0) {
+        bulkDelBtn.textContent = `🗑 Delete (${trashable.length})`;
+        bulkDelBtn.onclick = () => trashDatabases(trashable);
+      }
+    }
   };
   if ($('dbmSelectAllDbs')) {
     $('dbmSelectAllDbs').onchange = () => {
@@ -5217,15 +5666,13 @@ async function loadDatabasesWindow() {
     const isHidden = hiddenSet.has(dbKey);
     const isPinned = pinnedSet.has(dbKey);
     const isBaza = dbKey === 'baza';
+    const subFolder = !isBaza && dbKey.includes('/') ? dbKey.slice(0, dbKey.lastIndexOf('/')) : '';
     tr.innerHTML = `
-      <td style="text-align:center;width:26px"><input type="checkbox" class="db-select-check" data-db-key="${escHtml(dbKey)}"${isChecked ? ' checked' : ''} title="Include in Ctrl+F Selected Databases search"></td>
-      <td class="g-player">${renderDbIconHtml(dbKey, title)}${escHtml(title)}${isPinned ? ' <span title="Pinned to Library" style="opacity:0.75;font-size:11px">📌</span>' : ''}</td>
+      <td style="text-align:center;width:26px"><input type="checkbox" class="db-select-check" data-db-key="${escHtml(dbKey)}"${isChecked ? ' checked' : ''} title="Select database"></td>
+      <td class="g-player" title="${escHtml(path)}">${renderDbIconHtml(dbKey, title)}${escHtml(title)}${isPinned ? ' <span title="Pinned to Library" style="opacity:0.75;font-size:11px">📌</span>' : ''}${subFolder ? `<span class="dbm-sub-pill">${escHtml(subFolder)}</span>` : ''}</td>
       <td class="g-elo">${escHtml(gamesStr)}</td>
       <td class="g-elo">${escHtml(sizeStr)}</td>
       <td class="g-yr">${escHtml(modStr)}</td>
-      <td class="g-yr">${escHtml(crtStr)}</td>
-      <td class="g-eco">${escHtml(fmt)}</td>
-      <td class="g-ev" style="max-width:260px">${escHtml(path)}</td>
     `;
     const cb = tr.querySelector('.db-select-check');
     cb.onclick = e => e.stopPropagation();
@@ -5307,8 +5754,9 @@ async function loadDatabasesWindow() {
   };
 
   if (dbmActiveSource === 'recent-dbs') {
+    showDbmTableOnly();
     if (!recentDbs.length) {
-      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">No recently opened databases yet. Double-click any database to open it.</td></tr>';
+      listEl.innerHTML = '<tr><td colspan="5" style="color:var(--muted);padding:14px">No recently opened databases yet. Double-click any database to open it.</td></tr>';
       return;
     }
     for (const rd of recentDbs) {
@@ -5371,7 +5819,7 @@ async function loadDatabasesWindow() {
     autoLoaded = true;
   }
 
-  const filteredMw = mwFiles.filter(f => {
+  const baseMw = mwFiles.filter(f => {
     if (dbmActiveSource === 'hidden') return hiddenSet.has(f.path);
     if (hiddenSet.has(f.path)) return false;
     if (dbmActiveSource === 'ref') return false;
@@ -5380,6 +5828,22 @@ async function loadDatabasesWindow() {
     }
     return true;
   });
+
+  const canFocusFilter = dbmActiveSource === 'baza' && Boolean(cfg.hideSmallDbs);
+  const smallHiddenCount = baseMw.filter(f => !pinnedSet.has(f.path) && (f.games || 0) < 5).length;
+  const filteredMw = (canFocusFilter && smallHiddenCount > 0 && smallHiddenCount < baseMw.length)
+    ? baseMw.filter(f => pinnedSet.has(f.path) || (f.games || 0) >= 5)
+    : baseMw;
+
+  if ($('dbmFocusSmallBtn')) {
+    const btn = $('dbmFocusSmallBtn');
+    const active = Boolean(cfg.hideSmallDbs);
+    btn.classList.toggle('active', active);
+    btn.textContent = active && smallHiddenCount > 0 ? `✦ Focus (${smallHiddenCount} small hidden)` : '✦ Focus';
+  }
+  if ($('dbmTogglePrepBtn')) {
+    $('dbmTogglePrepBtn').classList.toggle('active', Boolean(cfg.showPrepHero));
+  }
 
   filteredMw.sort((a, b) => {
     let cmp = 0;
@@ -5433,6 +5897,7 @@ async function loadDatabasesWindow() {
         fmt: 'ZOBRIST',
         isRef: true,
         isPinned: pinnedSet.has('baza'),
+        isHidden: hiddenSet.has('baza'),
         onOpen: () => openOrFocusDbmTab('baza', null, refTitle),
       });
     }
@@ -5448,6 +5913,7 @@ async function loadDatabasesWindow() {
         fmt: 'PGN',
         isRef: false,
         isPinned: pinnedSet.has(f.path),
+        isHidden: hiddenSet.has(f.path),
         onOpen: () => openOrFocusDbmTab('mywork', f.path, t),
       });
     }
@@ -5650,6 +6116,7 @@ if ($('generalSettingsBtn')) {
     if ($('gsDisableGpu')) $('gsDisableGpu').checked = Boolean(desktopSettingsCache.disable_gpu);
     if ($('gsSfHash')) $('gsSfHash').value = String(desktopSettingsCache.stockfish_hash_mb || 128);
     if ($('gsHomeLayout')) $('gsHomeLayout').value = cfg.homeLayout || 'A';
+    if ($('gsRouteSingleGame')) $('gsRouteSingleGame').checked = cfg.routeSingleGamePgns !== false;
     if ($('gsDefaultRefDb')) {
       await populateDefaultRefDbSelect($('gsDefaultRefDb'), cfg.defaultRefDb || '');
     }
@@ -5670,6 +6137,7 @@ if ($('generalSettingsForm')) {
     };
     cfg.autoUnloadEngine = true;
     cfg.homeLayout = $('gsHomeLayout')?.value || 'A';
+    cfg.routeSingleGamePgns = $('gsRouteSingleGame') ? Boolean($('gsRouteSingleGame').checked) : true;
     cfg.defaultRefDb = $('gsDefaultRefDb')?.value || '';
     cfg.autoSaveLinked = Boolean($('gsAutoSave')?.checked);
     cfg.showOpeningName = Boolean($('gsShowEco')?.checked);
@@ -6557,14 +7025,17 @@ document.addEventListener('contextmenu', e => {
   }
   if (e.target.closest('#paneKib')) {
     showContextMenu(e, [
-      { label: analyzePaused ? '▶ Resume Engines' : '⏸ Pause Engines', action: () => $('analyzeToggleBtn')?.click() },
-      { label: '⚙ Stockfish Parameters', action: () => $('sfParamsBtn')?.click() },
+      { label: analyzePaused ? '▶ Turn Engines On' : '⏸ Turn Engines Off', action: () => $('analyzeToggleBtn')?.click() },
+      { label: '★ Load Default Engine', action: () => $('engMenuDefaultBtn')?.click() },
+      { label: '＋ Add / Manage Engine Profiles…', action: () => $('engMenuAddBtn')?.click() },
+      { label: '⚙ Create UCI Engine…', action: () => $('engMenuCreateBtn')?.click() },
+      { label: '⚙ Engine Parameters', action: () => $('sfParamsBtn')?.click() },
       { label: threatMode ? '⚡ Clear Threat Analysis (X)' : '⚡ Flip Side / Threat Analysis (X)', action: () => toggleThreatMode() },
-    { label: '⊘ Insert Null Move (Ctrl+Alt+0)', action: () => {
-      if (chess.inCheck()) toast('Cannot insert null move while in check');
-      else { playMove('--'); toast('Inserted null move (--)'); }
-    } },
-      { label: isCloudMode() ? '💻 Switch to Local Engines' : '☁ Switch to Cloud Engines', action: () => (isCloudMode() ? $('engSrcLocal') : $('engSrcCloud'))?.click() },
+      { label: '⊘ Insert Null Move (Ctrl+Alt+0)', action: () => {
+        if (chess.inCheck()) toast('Cannot insert null move while in check');
+        else { playMove('--'); toast('Inserted null move (--)'); }
+      } },
+      { label: isCloudMode() ? '💻 Switch to Local Engines' : '☁ Open Cloud Engine (Vast.ai)', action: () => isCloudMode() ? switchToLocalEngines() : $('engCloudBtn')?.click() },
       'sep',
       { label: 'A+ Bigger Engine Font', action: () => $('engFontBigger')?.click() },
       { label: 'A− Smaller Engine Font', action: () => $('engFontSmaller')?.click() },
@@ -7367,12 +7838,12 @@ $('downloadPgnBtn').onclick = () => {
 };
 
 $('addBoardTabBtn').onclick = () => {
-  switchMainView('board');
   createNewBoardTab();
+  switchMainView('board');
 };
 $('newBtn').onclick = () => {
-  switchMainView('board');
   createNewBoardTab();
+  switchMainView('board');
 };
 
 // NAG buttons & comment form
@@ -7397,11 +7868,11 @@ $('commentForm').onsubmit = e => {
   $('commentInput').blur();
 };
 
-// Local vs Cloud engine source 1-click toggle
+// Engine source & master On/Off state helpers
 function syncEngineSourceUi() {
   const cloud = isCloudMode();
-  if ($('engSrcLocal')) $('engSrcLocal').classList.toggle('active', !cloud);
-  if ($('engSrcCloud')) $('engSrcCloud').classList.toggle('active', cloud);
+  if ($('engCloudBtn')) $('engCloudBtn').classList.toggle('active', cloud || Boolean(window._cloudViewOpen));
+  if (typeof window.syncEnginePaneView === 'function') window.syncEnginePaneView();
 }
 syncEngineSourceUi();
 
@@ -7416,43 +7887,46 @@ function stopBridgeAt(baseUrl, unloadLocal = false) {
   }
 }
 
-if ($('engSrcLocal')) {
-  $('engSrcLocal').onclick = () => {
-    if (!isCloudMode()) return;
+function switchToLocalEngines(silent = false) {
+  window._cloudViewOpen = false;
+  if (isCloudMode()) {
     const prevCloud = bridgeBaseUrl();
     stopBridgeAt(prevCloud, false);
     cfg.engineSource = 'local';
     writeJSON(STORAGE_CFG, cfg);
     syncEngineSourceUi();
     connectBridge();
-    toast('Stopped cloud engines → Switched to Local PC');
-  };
-}
-if ($('engSrcCloud')) {
-  $('engSrcCloud').onclick = () => {
-    if (isCloudMode()) return;
-    stopBridgeAt(localBaseUrl(), true);
-    cfg.engineSource = 'cloud';
-    if (!cfg.cloudUrl) cfg.cloudUrl = 'http://127.0.0.1:8788';
-    writeJSON(STORAGE_CFG, cfg);
+    if (!silent) toast('Switched to Local PC engines');
+  } else {
     syncEngineSourceUi();
-    connectBridge();
-    toast(`Stopped & unloaded local engines → Switched to ☁ Cloud (${cfg.cloudUrl})`);
-  };
+  }
 }
+
 // If page opens in Cloud mode, ensure local engines are stopped & unloaded so local CPU/GPU stay at 0%.
 if (isCloudMode()) stopBridgeAt(localBaseUrl(), true);
+
+function updateMasterToggleUi() {
+  const isOn = !analyzePaused && (cfg.sfEnabled !== false || cfg.lc0Enabled !== false);
+  const btn = $('analyzeToggleBtn');
+  const sw = $('analyzeMasterSwitch');
+  const txt = $('analyzeToggleText');
+  if (btn) {
+    btn.classList.toggle('on', isOn);
+    btn.setAttribute('aria-checked', String(isOn));
+  }
+  if (sw) sw.classList.toggle('on', isOn);
+  if (txt) txt.textContent = isOn ? 'On' : 'Off';
+}
 
 // Individual Engine Visibility & Start/Stop Switches
 function syncEngineTogglesUi() {
   const sfOn = cfg.sfEnabled !== false;
   const lc0On = cfg.lc0Enabled !== false;
-  // Auto-expand the running engine to 100% width when the other engine is disabled
-  const sfVis = (cfg.sfVisible !== false) && (sfOn || !lc0On);
-  const lc0Vis = (cfg.lc0Visible !== false) && (lc0On || !sfOn);
+  const sfVis = cfg.sfVisible !== false;
+  const lc0Vis = cfg.lc0Visible !== false;
 
-  $('sfPane').hidden = !sfVis;
-  $('lc0Pane').hidden = !lc0Vis;
+  if ($('sfPane')) $('sfPane').hidden = !sfVis;
+  if ($('lc0Pane')) $('lc0Pane').hidden = !lc0Vis;
   if ($('splitEng')) $('splitEng').hidden = !(sfVis && lc0Vis);
   if (sfVis && lc0Vis) {
     const pct = cfg.splitEng || 50;
@@ -7463,40 +7937,44 @@ function syncEngineTogglesUi() {
   } else if (lc0Vis) {
     $('lc0Pane').style.flex = '1 1 100%';
   }
-  $('sfShowToggle').classList.toggle('active', sfVis && sfOn);
-  $('lc0ShowToggle').classList.toggle('active', lc0Vis && lc0On);
-  $('sfRunToggle').classList.toggle('on', sfOn);
-  $('sfRunToggle').setAttribute('aria-checked', String(sfOn));
-  $('lc0RunToggle').classList.toggle('on', lc0On);
-  $('lc0RunToggle').setAttribute('aria-checked', String(lc0On));
-  if ($('analyzeToggleText')) $('analyzeToggleText').textContent = analyzePaused ? 'Paused' : 'Running';
-  if ($('analyzeToggleBtn')?.querySelector('use')) {
-    $('analyzeToggleBtn').querySelector('use').setAttribute('href', analyzePaused ? '#play' : '#pause');
+  if ($('sfRunToggle')) {
+    $('sfRunToggle').classList.toggle('on', sfOn);
+    $('sfRunToggle').setAttribute('aria-checked', String(sfOn));
   }
+  if ($('lc0RunToggle')) {
+    $('lc0RunToggle').classList.toggle('on', lc0On);
+    $('lc0RunToggle').setAttribute('aria-checked', String(lc0On));
+  }
+  updateMasterToggleUi();
+  if (typeof window.syncEnginePaneView === 'function') window.syncEnginePaneView();
   renderBoardsBar();
 }
 syncEngineTogglesUi();
 
-$('sfShowToggle').onclick = () => {
-  const currentlyActive = (cfg.sfVisible !== false) && (cfg.sfEnabled !== false);
-  cfg.sfVisible = !currentlyActive;
-  cfg.sfEnabled = !currentlyActive;
-  if (cfg.sfEnabled && analyzePaused) analyzePaused = false;
-  writeJSON(STORAGE_CFG, cfg);
-  syncEngineTogglesUi();
-  if (!cfg.sfEnabled) unloadEngineProcess('stockfish');
-  scheduleAnalyze();
-};
-$('lc0ShowToggle').onclick = () => {
-  const currentlyActive = (cfg.lc0Visible !== false) && (cfg.lc0Enabled !== false);
-  cfg.lc0Visible = !currentlyActive;
-  cfg.lc0Enabled = !currentlyActive;
-  if (cfg.lc0Enabled && analyzePaused) analyzePaused = false;
-  writeJSON(STORAGE_CFG, cfg);
-  syncEngineTogglesUi();
-  if (!cfg.lc0Enabled) unloadEngineProcess('lc0');
-  scheduleAnalyze();
-};
+if ($('sfClosePaneBtn')) {
+  $('sfClosePaneBtn').onclick = () => {
+    cfg.sfVisible = false;
+    cfg.sfEnabled = false;
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineTogglesUi();
+    unloadEngineProcess('stockfish');
+    if (typeof compareState !== 'undefined' && compareState.active && typeof exitCompareMode === 'function') {
+      exitCompareMode();
+    }
+    scheduleAnalyze();
+  };
+}
+if ($('lc0ClosePaneBtn')) {
+  $('lc0ClosePaneBtn').onclick = () => {
+    cfg.lc0Visible = false;
+    cfg.lc0Enabled = false;
+    writeJSON(STORAGE_CFG, cfg);
+    syncEngineTogglesUi();
+    unloadEngineProcess('lc0');
+    scheduleAnalyze();
+  };
+}
+
 $('sfRunToggle').onclick = () => {
   cfg.sfEnabled = cfg.sfEnabled === false;
   if (cfg.sfEnabled) cfg.sfVisible = true;
@@ -7509,8 +7987,7 @@ $('sfRunToggle').onclick = () => {
     }
   } else if (analyzePaused) {
     analyzePaused = false;
-    $('analyzeToggleText').textContent = 'Running';
-    $('analyzeToggleBtn').querySelector('use').setAttribute('href', '#pause');
+    updateMasterToggleUi();
   }
   scheduleAnalyze();
 };
@@ -7523,8 +8000,7 @@ $('lc0RunToggle').onclick = () => {
     unloadEngineProcess('lc0');
   } else if (analyzePaused) {
     analyzePaused = false;
-    $('analyzeToggleText').textContent = 'Running';
-    $('analyzeToggleBtn').querySelector('use').setAttribute('href', '#pause');
+    updateMasterToggleUi();
   }
   scheduleAnalyze();
 };
@@ -7664,6 +8140,7 @@ $('engineParamsForm').onsubmit = async e => {
     if (enteredHash !== _engParamsInitialHash || cfg.sfHash) {
       cfg.sfHash = enteredHash;
       options.Hash = String(enteredHash);
+      if (typeof window.updateSfHashBtnLabel === 'function') window.updateSfHashBtnLabel();
     }
     options['Move Overhead'] = String(Number($('pSfOverhead').value) || 10);
     multipv = cfg.sfMultipv;
@@ -7689,16 +8166,26 @@ $('engineParamsForm').onsubmit = async e => {
   }
 };
 $('analyzeToggleBtn').onclick = async () => {
-  analyzePaused = !analyzePaused;
-  $('analyzeToggleText').textContent = analyzePaused ? 'Paused' : 'Running';
-  $('analyzeToggleBtn').querySelector('use').setAttribute('href', analyzePaused ? '#play' : '#pause');
-  renderBoardsBar();
-  if (analyzePaused) {
-    try { await bridgeFetch('/stop', { method: 'POST' }); } catch {}
-    // Unload Lc0 immediately on pause to free 400-800 MB RAM; it reloads lazily on resume.
-    unloadEngineProcess('lc0');
-  } else {
+  const turningOn = analyzePaused || (cfg.sfEnabled === false && cfg.lc0Enabled === false);
+  if (turningOn) {
+    analyzePaused = false;
+    if (cfg.sfEnabled === false && cfg.lc0Enabled === false) {
+      cfg.sfEnabled = true;
+      cfg.sfVisible = true;
+      writeJSON(STORAGE_CFG, cfg);
+      syncEngineTogglesUi();
+    } else {
+      updateMasterToggleUi();
+    }
+    renderBoardsBar();
     scheduleAnalyze();
+  } else {
+    analyzePaused = true;
+    updateMasterToggleUi();
+    renderBoardsBar();
+    try { await bridgeFetch('/stop', { method: 'POST' }); } catch {}
+    // Unload Lc0 immediately on off/pause to free 400-800 MB RAM; it reloads lazily on resume.
+    unloadEngineProcess('lc0');
   }
 };
 
@@ -7788,7 +8275,7 @@ async function requestShutdown() {
       await localApiFetch(`/api/vast/instances/${id}`, { method: 'DELETE' });
       activeVastInstanceMeta = null;
       updateCloudInstanceBar();
-      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      if (isCloudMode()) switchToLocalEngines(true);
       toast(`✕ Destroyed Vast.ai #${id} ($0/hr)`);
       return;
     }
@@ -8105,6 +8592,7 @@ async function connectToVastInstance(inst) {
     cfg.engineSource = 'cloud';
     writeJSON(STORAGE_CFG, cfg);
     activeVastInstanceMeta = { ...inst, tunneled: true };
+    window._cloudViewOpen = true;
     updateCloudInstanceBar();
     syncEngineSourceUi();
     startCloudHealthPoll(cfg.cloudUrl, inst.id, inst);
@@ -8225,7 +8713,7 @@ if ($('cloudQuickDisconnectBtn')) {
     if (activeVastInstanceMeta) activeVastInstanceMeta.tunneled = false;
     activeVastInstanceMeta = null;
     updateCloudInstanceBar();
-    if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+    if (isCloudMode()) switchToLocalEngines(true);
     toast('Disconnected cloud SSH tunnel (switched to Local)');
   };
 }
@@ -8239,7 +8727,7 @@ if ($('cloudQuickStopBtn')) {
       await localApiFetch(`/api/vast/instances/${id}/stop`, { method: 'POST' });
       activeVastInstanceMeta = null;
       updateCloudInstanceBar();
-      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      if (isCloudMode()) switchToLocalEngines(true);
       toast(`⏸ Stopped Vast.ai #${id} (saved container, compute billing paused)`);
     } catch (err) {
       toast(`Stop failed: ${err.message}`);
@@ -8257,7 +8745,7 @@ if ($('cloudQuickDestroyBtn')) {
       await localApiFetch(`/api/vast/instances/${id}`, { method: 'DELETE' });
       activeVastInstanceMeta = null;
       updateCloudInstanceBar();
-      if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+      if (isCloudMode()) switchToLocalEngines(true);
       toast(`✕ Destroyed Vast.ai #${id} ($0/hr)`);
     } catch (err) {
       toast(`Destroy failed: ${err.message}`);
@@ -8340,7 +8828,7 @@ function clearActiveVastIfMatching(instId = null) {
   activeVastInstanceMeta = null;
   updateCloudInstanceBar();
   if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = true;
-  if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+  if (isCloudMode()) switchToLocalEngines(true);
 }
 
 async function loadVastInstances() {
@@ -8536,8 +9024,10 @@ $('connForm').onsubmit = e => {
   if (entered) {
     cfg.cloudUrl = entered;
     cfg.engineSource = 'cloud';
+    window._cloudViewOpen = true;
   } else {
     cfg.engineSource = 'local';
+    window._cloudViewOpen = false;
   }
   cfg.bridgeToken = $('bridgeTokenInput').value.trim();
   writeJSON(STORAGE_CFG, cfg);
@@ -8638,6 +9128,28 @@ document.addEventListener('keydown', e => {
         const activeDbRow = $('dbmDbList')?.querySelector('tr.active-row');
         if (activeDbRow && activeDbRow._onOpen) activeDbRow._onOpen();
       }
+    } else if (e.key === 'Delete' && !isFullDb && dbmActiveSource !== 'trash' && dbmActiveSource !== 'recent-games' && !document.querySelector('dialog[open]')) {
+      const cardKeys = [...homeSelectedCardKeys];
+      const checkedKeys = [...dbmSelectedDbs];
+      let targets = [];
+      if (cardKeys.length) {
+        targets = cardKeys;
+      } else if (checkedKeys.length) {
+        targets = checkedKeys;
+      } else {
+        const activeDbRow = $('dbmDbList')?.querySelector('tr.active-row');
+        const rowKey = activeDbRow?.querySelector('.db-select-check')?.dataset.dbKey;
+        if (rowKey) targets = [rowKey];
+      }
+      if (targets.length) {
+        e.preventDefault();
+        trashDatabases(targets);
+      }
+    } else if (e.key === 'Escape' && !isFullDb && homeSelectedCardKeys.size > 0) {
+      e.preventDefault();
+      homeSelectedCardKeys.clear();
+      for (const c of document.querySelectorAll('.home-db-card.is-selected')) c.classList.remove('is-selected');
+      for (const b of document.querySelectorAll('.home-bulk-bar')) b.hidden = true;
     } else if ((e.key === 'Escape' || e.key === 'Backspace') && isFullDb) {
       e.preventDefault();
       closeDatabaseFullView();
@@ -11037,6 +11549,113 @@ if ($('dbmPlayerSortSelect')) $('dbmPlayerSortSelect').onchange = loadDbmPlayers
 // --- 5. Home Page Layouts A, B, and C ---
 let homeFilterQuery = '';
 let homeLayoutAViewMode = 'grid'; // 'grid' | 'list'
+let homeSelectedCardKeys = new Set();
+let homeShowAllCards = false;
+let homeLastMarqueeEndTs = 0;
+const HOME_CARD_LIMIT = 24;
+
+function attachHomeCardMarquee(gridEl, onSync) {
+  if (!gridEl || gridEl.dataset.marqueeWired) return;
+  gridEl.dataset.marqueeWired = '1';
+  gridEl.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, select, a')) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const baseSelection = additive ? new Set(homeSelectedCardKeys) : new Set();
+    let box = null;
+    let dragging = false;
+
+    const onMove = ev => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) > 6) {
+        dragging = true;
+        box = document.createElement('div');
+        box.className = 'home-marquee-box';
+        document.body.append(box);
+      }
+      if (!dragging || !box) return;
+      ev.preventDefault();
+      const left = Math.min(startX, ev.clientX);
+      const top = Math.min(startY, ev.clientY);
+      const right = Math.max(startX, ev.clientX);
+      const bottom = Math.max(startY, ev.clientY);
+      box.style.left = `${left}px`;
+      box.style.top = `${top}px`;
+      box.style.width = `${right - left}px`;
+      box.style.height = `${bottom - top}px`;
+
+      const next = new Set(baseSelection);
+      for (const card of gridEl.querySelectorAll('.home-db-card[data-db-key]')) {
+        const r = card.getBoundingClientRect();
+        const hit = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+        if (hit) next.add(card.dataset.dbKey);
+      }
+      homeSelectedCardKeys = next;
+      onSync();
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (box) box.remove();
+      if (dragging) {
+        homeLastMarqueeEndTs = Date.now();
+        onSync();
+      } else if (!additive && !e.target.closest('.home-db-card') && homeSelectedCardKeys.size > 0) {
+        homeSelectedCardKeys.clear();
+        onSync();
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+}
+
+function buildHomeBulkBar(getVisibleKeys, onSync) {
+  const bar = document.createElement('div');
+  bar.className = 'home-bulk-bar';
+  bar.hidden = true;
+
+  const update = () => {
+    const n = homeSelectedCardKeys.size;
+    bar.hidden = n === 0;
+    if (n === 0) return;
+    const isHiddenView = dbmActiveSource === 'hidden';
+    const selKeys = [...homeSelectedCardKeys];
+    const trashableCount = selKeys.filter(k => k !== 'baza').length;
+    bar.innerHTML = `
+      <span class="home-bulk-count"><b>${n}</b> selected</span>
+      <button type="button" class="outline-btn" data-bh-hide>${isHiddenView ? `👁 Unhide (${n})` : `👁 Hide (${n})`}</button>
+      ${trashableCount > 0 ? `<button type="button" class="danger-btn" data-bh-del>🗑 Delete (${trashableCount})</button>` : ''}
+      <button type="button" class="outline-btn" data-bh-all>Select Visible</button>
+      <button type="button" class="outline-btn" data-bh-clear>✕ Clear</button>
+    `;
+    bar.querySelector('[data-bh-hide]').onclick = () => {
+      const keys = [...homeSelectedCardKeys];
+      homeSelectedCardKeys.clear();
+      toggleHideDatabases(keys, !isHiddenView);
+    };
+    const delBtn = bar.querySelector('[data-bh-del]');
+    if (delBtn) {
+      delBtn.onclick = () => trashDatabases([...homeSelectedCardKeys]);
+    }
+    bar.querySelector('[data-bh-all]').onclick = () => {
+      for (const k of getVisibleKeys()) homeSelectedCardKeys.add(k);
+      onSync();
+    };
+    bar.querySelector('[data-bh-clear]').onclick = () => {
+      homeSelectedCardKeys.clear();
+      onSync();
+    };
+  };
+
+  bar._update = update;
+  return bar;
+}
 
 function applyHomeLayout(layout) {
   const norm = ['A', 'B', 'C'].includes(layout) ? layout : 'A';
@@ -11050,8 +11669,8 @@ function applyHomeLayout(layout) {
     }
     view.classList.toggle('show-list-mode', norm === 'A' && homeLayoutAViewMode === 'list');
   }
-  for (const b of document.querySelectorAll('#dbmLayoutSwitch .seg-tab')) {
-    b.classList.toggle('active', b.dataset.homeOpt === norm);
+  for (const b of document.querySelectorAll('#dbmViewModeToggle button')) {
+    b.classList.toggle('active', b.dataset.am === homeLayoutAViewMode);
   }
   if ($('dbmTogglePreviewBtn')) {
     $('dbmTogglePreviewBtn').hidden = norm !== 'C';
@@ -11059,12 +11678,35 @@ function applyHomeLayout(layout) {
   }
 }
 
-for (const b of document.querySelectorAll('#dbmLayoutSwitch .seg-tab')) {
+for (const b of document.querySelectorAll('#dbmViewModeToggle button')) {
   b.onclick = () => {
-    cfg.homeLayout = b.dataset.homeOpt;
+    homeLayoutAViewMode = b.dataset.am;
+    applyHomeLayout(cfg.homeLayout || 'A');
+  };
+}
+if ($('dbmFocusSmallBtn')) {
+  $('dbmFocusSmallBtn').onclick = () => {
+    cfg.hideSmallDbs = !cfg.hideSmallDbs;
     writeJSON(STORAGE_CFG, cfg);
-    applyHomeLayout(cfg.homeLayout);
     loadDatabasesWindow();
+  };
+}
+if ($('dbmTogglePrepBtn')) {
+  $('dbmTogglePrepBtn').onclick = () => {
+    cfg.showPrepHero = !cfg.showPrepHero;
+    writeJSON(STORAGE_CFG, cfg);
+    loadDatabasesWindow();
+  };
+}
+if ($('dbmQuickFilterInput')) {
+  $('dbmQuickFilterInput').oninput = () => {
+    homeFilterQuery = $('dbmQuickFilterInput').value;
+    const ql = homeFilterQuery.trim().toLowerCase();
+    for (const tr of document.querySelectorAll('#dbmDbList tr')) {
+      const txt = (tr.textContent || '').toLowerCase();
+      tr.style.display = (!ql || txt.includes(ql)) ? '' : 'none';
+    }
+    if (typeof window.__rerenderHomeGrid === 'function') window.__rerenderHomeGrid();
   };
 }
 
@@ -11072,7 +11714,7 @@ if ($('dbmTogglePreviewBtn')) {
   $('dbmTogglePreviewBtn').onclick = () => {
     cfg.homeCPreviewCollapsed = !(cfg.homeCPreviewCollapsed !== false);
     writeJSON(STORAGE_CFG, cfg);
-applyHomeLayout(cfg.homeLayout || 'A');
+    applyHomeLayout(cfg.homeLayout || 'A');
   };
 }
 
@@ -11082,8 +11724,8 @@ function renderHomeDashboard(ctx) {
   const layout = cfg.homeLayout || 'A';
   applyHomeLayout(layout);
 
-  // For special sidebar views (trash / recent-games), show the classic table directly
-  if (dbmActiveSource === 'trash' || dbmActiveSource === 'recent-games') {
+  // For special sidebar views (trash / recent-games / recent-dbs), show the table directly
+  if (dbmActiveSource === 'trash' || dbmActiveSource === 'recent-games' || dbmActiveSource === 'recent-dbs') {
     dash.innerHTML = '';
     if ($('dbmListWrap')) $('dbmListWrap').style.display = 'block';
     return;
@@ -11138,16 +11780,18 @@ function renderHomeDashboard(ctx) {
     } catch (err) { toast(`Open failed: ${err.message}`); }
   };
 
-  const makeDbCard = db => {
+  const makeDbCard = (db, onSelectionChange = null) => {
     const isDefRef = db.key === defaultRefKey;
     const card = document.createElement('div');
-    card.className = 'home-db-card' + (isDefRef ? ' is-default-ref' : '');
+    card.dataset.dbKey = db.key;
+    card.className = 'home-db-card' + (isDefRef ? ' is-default-ref' : '') + (homeSelectedCardKeys.has(db.key) ? ' is-selected' : '');
     card.innerHTML = `
       <div class="home-dbc-head">
         ${renderDbIconHtml(db.key, db.title)}
         <span class="home-dbc-name" title="${escHtml(db.title)}">${escHtml(db.title)}</span>
         ${isDefRef ? '<span class="home-dbc-badge ref" title="Default Reference Database">★ Ref</span>' : ''}
         ${db.isPinned ? '<span title="Pinned" style="font-size:11px">📌</span>' : ''}
+        <button type="button" class="home-dbc-hide" data-act-hide title="${db.isHidden ? 'Unhide database' : 'Hide database (view later in 👁 Hidden)'}">${db.isHidden ? '👁+' : '👁'}</button>
       </div>
       <div class="home-dbc-meta">
         <span>${escHtml(db.gamesStr)} games</span>
@@ -11159,8 +11803,26 @@ function renderHomeDashboard(ctx) {
         <button type="button" data-act-tree>🌲 Tree</button>
       </div>
     `;
-    card.onclick = () => db.onOpen();
+    card.onclick = e => {
+      if (Date.now() - homeLastMarqueeEndTs < 150) return;
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        if (homeSelectedCardKeys.has(db.key)) homeSelectedCardKeys.delete(db.key);
+        else homeSelectedCardKeys.add(db.key);
+        if (onSelectionChange) onSelectionChange();
+        return;
+      }
+      if (homeSelectedCardKeys.size > 0) {
+        homeSelectedCardKeys.clear();
+        if (onSelectionChange) onSelectionChange();
+      }
+      db.onOpen();
+    };
     card.querySelector('[data-act-open]').onclick = e => { e.stopPropagation(); db.onOpen(); };
+    card.querySelector('[data-act-hide]').onclick = e => {
+      e.stopPropagation();
+      toggleHideDatabases([db.key], !db.isHidden);
+    };
     card.querySelector('[data-act-players]').onclick = e => {
       e.stopPropagation();
       db.onOpen();
@@ -11171,7 +11833,18 @@ function renderHomeDashboard(ctx) {
       openTempRefTreeBoard(db.key, db.title);
     };
     card.oncontextmenu = e => {
-      showContextMenu(e, [
+      const multiSelected = homeSelectedCardKeys.size > 1 && homeSelectedCardKeys.has(db.key);
+      const items = [];
+      if (multiSelected) {
+        const selKeys = [...homeSelectedCardKeys];
+        const isHiddenView = dbmActiveSource === 'hidden';
+        items.push(
+          { label: isHiddenView ? `👁 Unhide ${selKeys.length} Selected Databases` : `👁 Hide ${selKeys.length} Selected Databases`, action: () => { homeSelectedCardKeys.clear(); toggleHideDatabases(selKeys, !isHiddenView); } },
+          { label: `🗑 Delete ${selKeys.filter(k => k !== 'baza').length} Selected PGNs (Recently Deleted)`, danger: true, action: () => trashDatabases(selKeys) },
+          'sep',
+        );
+      }
+      items.push(
         { label: `📂 Open ${db.title}`, action: db.onOpen },
         { label: `👤 Browse Players & Prepare`, action: () => { db.onOpen(); switchDbmSubTab('players'); } },
         { label: isDefRef ? '⭐ Default Reference DB (Active)' : '⭐ Set as Default Reference DB', action: () => {
@@ -11181,7 +11854,17 @@ function renderHomeDashboard(ctx) {
           loadDatabasesWindow();
         } },
         { label: db.isPinned ? '✕ Unpin from Library' : '📌 Pin to Library', action: () => togglePinDb(db.key, db.title) },
-      ]);
+        'sep',
+        { label: '⚙ Properties (Rename & Icon)…', action: () => openDbPropertiesDialog(db.key, db.title, `${db.gamesStr} games · ${db.sizeStr}`) },
+        { label: db.isHidden ? '👁 Unhide Database' : '👁 Hide Database', action: () => toggleHideDatabases([db.key], !db.isHidden) },
+      );
+      if (!db.isRef) {
+        items.push(
+          { label: '⬇ Export .pgn File', action: () => copyOrExportMyWorkDb(db.key, 'export') },
+          { label: '🗑 Move to Recently Deleted (14d)', danger: true, action: () => trashDatabases([db.key]) },
+        );
+      }
+      showContextMenu(e, items);
     };
     return card;
   };
@@ -11259,19 +11942,46 @@ function renderHomeDashboard(ctx) {
 
     const grid2 = document.createElement('div');
     grid2.className = 'home-db-grid';
+    const more2 = document.createElement('div');
+    more2.className = 'home-grid-more';
+    let visKeys2 = [];
+    const syncSel2 = () => {
+      for (const c of grid2.querySelectorAll('.home-db-card[data-db-key]')) {
+        c.classList.toggle('is-selected', homeSelectedCardKeys.has(c.dataset.dbKey));
+      }
+      bulkBar2._update();
+    };
+    const bulkBar2 = buildHomeBulkBar(() => visKeys2, syncSel2);
+    sec2.append(bulkBar2);
     const renderGrid2 = () => {
       const ql = homeFilterQuery.trim().toLowerCase();
       const filtered = ql ? otherDbs.filter(d => d.title.toLowerCase().includes(ql)) : otherDbs;
+      const limit = (!ql && !homeShowAllCards && filtered.length > HOME_CARD_LIMIT) ? HOME_CARD_LIMIT : filtered.length;
+      const slice = filtered.slice(0, limit);
+      visKeys2 = slice.map(d => d.key);
       grid2.innerHTML = '';
       if (!filtered.length) {
         grid2.innerHTML = '<div class="empty">No matching databases.</div>';
+        more2.hidden = true;
+        bulkBar2._update();
         return;
       }
-      for (const d of filtered) grid2.append(makeDbCard(d));
+      for (const d of slice) grid2.append(makeDbCard(d, syncSel2));
+      if (!ql && filtered.length > HOME_CARD_LIMIT) {
+        more2.hidden = false;
+        more2.innerHTML = homeShowAllCards
+          ? `<span class="note">Showing all ${filtered.length} databases</span><button type="button" class="outline-btn" data-toggle-all>Show fewer (${HOME_CARD_LIMIT})</button>`
+          : `<span class="note">Showing ${limit} of ${filtered.length} databases · Drag a dashed box to multi-select</span><button type="button" class="outline-btn" data-toggle-all>Show all ${filtered.length}</button>`;
+        more2.querySelector('[data-toggle-all]').onclick = () => { homeShowAllCards = !homeShowAllCards; renderGrid2(); };
+      } else {
+        more2.hidden = true;
+      }
+      syncSel2();
     };
     fInp.oninput = () => { homeFilterQuery = fInp.value; renderGrid2(); };
+    attachHomeCardMarquee(grid2, syncSel2);
     renderGrid2();
-    sec2.append(grid2);
+    sec2.append(grid2, more2);
     left.append(sec2);
 
     // Right Activity Rail
@@ -11345,131 +12055,140 @@ function renderHomeDashboard(ctx) {
     };
     frag.append(fr);
   }
-  frag.append(buildQuickPrepBar(false));
+  if (cfg.showPrepHero) {
+    frag.append(buildQuickPrepBar(false));
+  }
 
-  // Continue Where You Left Off
-  const recCards = [];
-  for (const rg of ctx.recentGames.slice(0, 4)) {
-    const titleTxt = rg.white && rg.black && (rg.white !== '?' || rg.black !== '?')
-      ? `${rg.white} – ${rg.black}` : (rg.title || 'Game');
-    const src = rg.myworkPath ? rg.myworkPath.replace(/\.pgn$/i, '') : 'Reference';
-    recCards.push({
-      icon: '♟',
-      title: titleTxt,
-      sub: `${src} · ${rg.result || '*'} · ${formatShortDate(rg.ts)}`,
-      action: () => openRecentGame(rg),
-    });
-  }
-  for (const rd of ctx.recentDbs.slice(0, 4)) {
-    recCards.push({
-      icon: rd.key === 'baza' ? '👑' : '📂',
-      title: ctx.labelForDbKey(rd.key),
-      sub: `Opened ${formatShortDate(rd.ts)}`,
-      action: () => ctx.openDbByKey(rd.key),
-    });
-  }
-  if (recCards.length) {
-    const recSec = document.createElement('div');
-    recSec.innerHTML = '<div class="home-sec-head"><span class="home-sec-title">Continue Where You Left Off</span></div>';
-    const strip = document.createElement('div');
-    strip.className = 'home-recent-strip';
-    for (const c of recCards.slice(0, 6)) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'home-recent-card';
-      btn.innerHTML = `
-        <div class="home-rc-top"><span>${c.icon}</span><span class="home-rc-title">${escHtml(c.title)}</span></div>
-        <div class="home-rc-sub">${escHtml(c.sub)}</div>
-      `;
-      btn.onclick = c.action;
-      strip.append(btn);
+  // Optional Continue Where You Left Off (hidden by default since Recent Games/DBs are in sidebar)
+  if (cfg.showRecentStrip) {
+    const recCards = [];
+    for (const rg of ctx.recentGames.slice(0, 4)) {
+      const titleTxt = rg.white && rg.black && (rg.white !== '?' || rg.black !== '?')
+        ? `${rg.white} – ${rg.black}` : (rg.title || 'Game');
+      const src = rg.myworkPath ? rg.myworkPath.replace(/\.pgn$/i, '') : 'Reference';
+      recCards.push({
+        icon: '♟',
+        title: titleTxt,
+        sub: `${src} · ${rg.result || '*'} · ${formatShortDate(rg.ts)}`,
+        action: () => openRecentGame(rg),
+      });
     }
-    recSec.append(strip);
-    frag.append(recSec);
+    for (const rd of ctx.recentDbs.slice(0, 4)) {
+      recCards.push({
+        icon: rd.key === 'baza' ? '👑' : '📂',
+        title: ctx.labelForDbKey(rd.key),
+        sub: `Opened ${formatShortDate(rd.ts)}`,
+        action: () => ctx.openDbByKey(rd.key),
+      });
+    }
+    if (recCards.length) {
+      const recSec = document.createElement('div');
+      recSec.innerHTML = '<div class="home-sec-head"><span class="home-sec-title">Continue Where You Left Off</span></div>';
+      const strip = document.createElement('div');
+      strip.className = 'home-recent-strip';
+      for (const c of recCards.slice(0, 6)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'home-recent-card';
+        btn.innerHTML = `
+          <div class="home-rc-top"><span>${c.icon}</span><span class="home-rc-title">${escHtml(c.title)}</span></div>
+          <div class="home-rc-sub">${escHtml(c.sub)}</div>
+        `;
+        btn.onclick = c.action;
+        strip.append(btn);
+      }
+      recSec.append(strip);
+      frag.append(recSec);
+    }
   }
 
-  // My Databases Grid / List section
+  // My Databases Grid (controls are merged into the single main toolbar above)
   const dbSec = document.createElement('div');
   dbSec.className = 'home-dbs-grid-sec';
-  const head = document.createElement('div');
-  head.className = 'home-sec-head';
-  head.innerHTML = `<span class="home-sec-title">My Databases (${ctx.dbs.length})</span>`;
-  const tools = document.createElement('div');
-  tools.className = 'home-sec-tools';
-
-  const fInp = document.createElement('input');
-  fInp.type = 'search';
-  fInp.className = 'home-filter-input';
-  fInp.placeholder = 'Filter databases…';
-  fInp.value = homeFilterQuery;
-
-  const modeToggle = document.createElement('div');
-  modeToggle.className = 'seg-tabs';
-  modeToggle.innerHTML = `
-    <button type="button" class="seg-tab${homeLayoutAViewMode === 'grid' ? ' active' : ''}" data-am="grid" title="Card Grid">⊞</button>
-    <button type="button" class="seg-tab${homeLayoutAViewMode === 'list' ? ' active' : ''}" data-am="list" title="Dense Table">☰</button>
-  `;
-  for (const b of modeToggle.querySelectorAll('button')) {
-    b.onclick = () => {
-      homeLayoutAViewMode = b.dataset.am;
-      applyHomeLayout('A');
-      for (const x of modeToggle.querySelectorAll('button')) x.classList.toggle('active', x === b);
-    };
-  }
-  tools.append(fInp, modeToggle);
-  head.append(tools);
-  dbSec.append(head);
 
   const grid = document.createElement('div');
   grid.className = 'home-db-grid';
+  const moreRow = document.createElement('div');
+  moreRow.className = 'home-grid-more';
+  let visKeysA = [];
+  const syncSelA = () => {
+    for (const c of grid.querySelectorAll('.home-db-card[data-db-key]')) {
+      c.classList.toggle('is-selected', homeSelectedCardKeys.has(c.dataset.dbKey));
+    }
+    bulkBarA._update();
+  };
+  const bulkBarA = buildHomeBulkBar(() => visKeysA, syncSelA);
+  dbSec.append(bulkBarA);
+
   const renderGrid = () => {
     const ql = homeFilterQuery.trim().toLowerCase();
     const filtered = ql ? ctx.dbs.filter(d => d.title.toLowerCase().includes(ql)) : ctx.dbs;
+    const limit = (!ql && !homeShowAllCards && filtered.length > HOME_CARD_LIMIT) ? HOME_CARD_LIMIT : filtered.length;
+    const slice = filtered.slice(0, limit);
+    visKeysA = slice.map(d => d.key);
     grid.innerHTML = '';
     if (!filtered.length) {
-      grid.innerHTML = '<div class="empty">No matching databases. Click "+ New DB" or "☁ Sync Online Games" to get started.</div>';
+      grid.innerHTML = '<div class="empty">No matching databases. Click "+ New DB" or "☁ Sync" to get started.</div>';
+      moreRow.hidden = true;
+      bulkBarA._update();
       return;
     }
-    for (const d of filtered) grid.append(makeDbCard(d));
-  };
-  fInp.oninput = () => {
-    homeFilterQuery = fInp.value;
-    renderGrid();
-    const ql = homeFilterQuery.trim().toLowerCase();
-    for (const tr of document.querySelectorAll('#dbmDbList tr')) {
-      const txt = (tr.textContent || '').toLowerCase();
-      tr.style.display = (!ql || txt.includes(ql)) ? '' : 'none';
+    for (const d of slice) grid.append(makeDbCard(d, syncSelA));
+    if (!ql && filtered.length > HOME_CARD_LIMIT) {
+      moreRow.hidden = false;
+      moreRow.innerHTML = homeShowAllCards
+        ? `<span class="note">Showing all ${filtered.length} databases</span><button type="button" class="outline-btn" data-toggle-all>Show fewer (${HOME_CARD_LIMIT})</button>`
+        : `<span class="note">Showing ${limit} of ${filtered.length} databases · Drag a dashed box to multi-select</span><button type="button" class="outline-btn" data-toggle-all>Show all ${filtered.length}</button>`;
+      moreRow.querySelector('[data-toggle-all]').onclick = () => { homeShowAllCards = !homeShowAllCards; renderGrid(); };
+    } else {
+      moreRow.hidden = true;
     }
+    syncSelA();
   };
+  window.__rerenderHomeGrid = renderGrid;
+  attachHomeCardMarquee(grid, syncSelA);
   renderGrid();
-  dbSec.append(grid);
+  dbSec.append(grid, moreRow);
   frag.append(dbSec);
 
   dash.replaceChildren(frag);
 }
 
 // --- Phase 3A: Integrated ChessBase & PGN Import Center ---
-let impActiveTab = 'cbh';
+let impActiveTab = 'megadb';
 let impDiscoveredItems = [];
 let impSelectedSet = new Set();
 let impActiveJobId = null;
 let impPollTimer = null;
 
 function setImportTab(tab) {
-  impActiveTab = tab;
+  const norm = tab === 'cbh' || tab === 'pgn' ? 'personal' : (tab || 'megadb');
+  impActiveTab = norm;
   for (const b of document.querySelectorAll('.imp-tabs [data-imptab]')) {
-    b.classList.toggle('active', b.dataset.imptab === tab);
+    b.classList.toggle('active', b.dataset.imptab === norm);
   }
-  const isExisting = tab === 'existing';
+  const isExisting = norm === 'existing';
+  const isMega = norm === 'megadb';
   if ($('impScanPanel')) $('impScanPanel').hidden = isExisting;
   if ($('impExistingPanel')) $('impExistingPanel').hidden = !isExisting;
-  if ($('impStartBtn')) $('impStartBtn').hidden = isExisting;
+  if ($('impMegaBanner')) $('impMegaBanner').hidden = !isMega;
+  if ($('impStartBtn')) {
+    $('impStartBtn').hidden = isExisting;
+    $('impStartBtn').textContent = isMega ? '👑 Build Reference DB' : 'Start Import';
+  }
+  const wfRadio = document.querySelector(`input[name="impWorkflow"][value="${isMega ? 'refdb' : 'mywork'}"]`);
+  if (wfRadio) wfRadio.checked = true;
   if ($('impError')) $('impError').textContent = '';
   renderImportDiscoveredTable();
 }
 
 function updateImportWorkflowUi() {
-  const wf = document.querySelector('input[name="impWorkflow"]:checked')?.value || 'mywork';
+  const isMega = impActiveTab === 'megadb';
+  const wf = isMega ? 'refdb' : (document.querySelector('input[name="impWorkflow"]:checked')?.value || 'mywork');
+  const grid = document.querySelector('#impWorkflowBox .imp-wf-grid');
+  const title = document.querySelector('#impWorkflowBox .imp-wf-title');
+  if (grid) grid.hidden = isMega;
+  if (title) title.textContent = isMega ? 'Reference Database Destination' : 'Import Destination';
   if ($('impMyWorkOpts')) $('impMyWorkOpts').hidden = (wf !== 'mywork');
   if ($('impRefOpts')) $('impRefOpts').hidden = (wf !== 'refdb');
   const selected = impDiscoveredItems.filter(it => impSelectedSet.has(it.path));
@@ -11488,9 +12207,10 @@ function renderImportDiscoveredTable() {
   const wfBox = $('impWorkflowBox');
   if (!wrap || !body || !wfBox) return;
 
-  const filtered = impDiscoveredItems.filter(it =>
-    impActiveTab === 'cbh' ? (it.format === 'cbh' || it.format === '2cbh') : it.format === 'pgn'
-  );
+  const filtered = [...impDiscoveredItems];
+  if (impActiveTab === 'megadb') {
+    filtered.sort((a, b) => (b.size_bytes || 0) - (a.size_bytes || 0));
+  }
   if (!filtered.length) {
     wrap.hidden = true;
     wfBox.hidden = true;
@@ -11507,7 +12227,7 @@ function renderImportDiscoveredTable() {
     const badgeCls = valid ? 'imp-badge-ok' : (it.status === 'incomplete' ? 'imp-badge-warn' : 'imp-badge-err');
     const badgeTxt = valid ? '✓ Valid' : (it.status === 'incomplete' ? '⚠ Incomplete' : '✕ Corrupt');
     const gamesTxt = it.game_count != null ? it.game_count.toLocaleString() : '—';
-    const recNote = it.recommended_mode === 'reference_index' ? ' · Large (Ref DB rec.)' : '';
+    const recNote = it.recommended_mode === 'reference_index' ? ' · Mega / Ref DB' : '';
     tr.innerHTML = `
       <td style="text-align:center"><input type="checkbox" class="imp-row-cb" ${valid && impSelectedSet.has(it.path) ? 'checked' : ''} ${valid ? '' : 'disabled'}></td>
       <td title="${escHtml(it.path)}"><b>${escHtml(it.name)}</b> <span class="note">${escHtml(it.relative_path)}${escHtml(recNote)}</span></td>
@@ -11519,9 +12239,15 @@ function renderImportDiscoveredTable() {
     const cb = tr.querySelector('.imp-row-cb');
     if (cb && valid) {
       cb.onchange = () => {
-        if (cb.checked) impSelectedSet.add(it.path);
-        else impSelectedSet.delete(it.path);
-        updateImportWorkflowUi();
+        if (cb.checked) {
+          if (impActiveTab === 'megadb' && (it.format === 'cbh' || it.format === '2cbh')) {
+            impSelectedSet.clear();
+          }
+          impSelectedSet.add(it.path);
+        } else {
+          impSelectedSet.delete(it.path);
+        }
+        renderImportDiscoveredTable();
       };
     }
     frag.append(tr);
@@ -11540,13 +12266,15 @@ async function scanImportPath(rawPath) {
       body: JSON.stringify({ path: p }),
     });
     impDiscoveredItems = res.items || [];
-    impSelectedSet = new Set(impDiscoveredItems.filter(it => it.status === 'valid').map(it => it.path));
-    // Auto-select tab matching discovered format if current tab has 0 matches
-    const hasCbh = impDiscoveredItems.some(it => it.format === 'cbh' || it.format === '2cbh');
-    const hasPgn = impDiscoveredItems.some(it => it.format === 'pgn');
-    if (impActiveTab === 'cbh' && !hasCbh && hasPgn) setImportTab('pgn');
-    else if (impActiveTab === 'pgn' && !hasPgn && hasCbh) setImportTab('cbh');
-    else renderImportDiscoveredTable();
+    const validItems = impDiscoveredItems.filter(it => it.status === 'valid');
+    if (impActiveTab === 'megadb' && validItems.length > 1) {
+      // Auto-select the largest database (typically Mega Database) for 1-click Reference DB build
+      const largest = [...validItems].sort((a, b) => (b.size_bytes || 0) - (a.size_bytes || 0))[0];
+      impSelectedSet = new Set([largest.path]);
+    } else {
+      impSelectedSet = new Set(validItems.map(it => it.path));
+    }
+    renderImportDiscoveredTable();
     if (!impDiscoveredItems.length && $('impError')) {
       $('impError').textContent = 'No .cbh, .2cbh, or .pgn databases were found in that location.';
     }
@@ -11555,10 +12283,11 @@ async function scanImportPath(rawPath) {
   }
 }
 
-async function openImportCenter(initialTab = 'cbh') {
+async function openImportCenter(initialTab = 'megadb') {
   const dlg = $('importCenterDialog');
   if (!dlg) return;
   if ($('impError')) $('impError').textContent = '';
+  if ($('impRouteSingleGame')) $('impRouteSingleGame').checked = (cfg.routeSingleGamePgns !== false);
   setImportTab(initialTab);
   try {
     const info = await localApiFetch('/api/import/suggestions');
@@ -11591,6 +12320,38 @@ async function openImportCenter(initialTab = 'cbh') {
   if (!dlg.open) dlg.showModal();
 }
 
+function updateImportProgressBar(snap) {
+  const fill = $('impProgFill');
+  if (!fill || !snap) return;
+  const pct = typeof snap.progress_pct === 'number' ? Math.max(0, Math.min(100, snap.progress_pct)) : 0;
+  fill.classList.remove('indeterminate', 'done', 'cancelled', 'failed');
+  if (snap.status === 'completed') {
+    fill.style.width = '100%';
+    fill.classList.add('done');
+  } else if (snap.status === 'cancelled') {
+    fill.style.width = `${Math.max(pct, 5)}%`;
+    fill.classList.add('cancelled');
+  } else if (snap.status === 'failed') {
+    fill.style.width = `${Math.max(pct, 5)}%`;
+    fill.classList.add('failed');
+  } else if (pct <= 0.5 && !(snap.progress_total > 0)) {
+    fill.classList.add('indeterminate');
+  } else {
+    fill.style.width = `${Math.max(pct, 2)}%`;
+  }
+  const track = fill.parentElement;
+  if (track) track.setAttribute('aria-valuenow', String(Math.round(snap.status === 'completed' ? 100 : pct)));
+}
+
+function formatEtaShort(secs) {
+  if (!Number.isFinite(secs) || secs <= 0) return '';
+  const s = Math.round(secs);
+  if (s < 60) return `~${s}s left`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `~${m}m ${rem}s left`;
+}
+
 function pollImportJob(jobId) {
   clearTimeout(impPollTimer);
   impPollTimer = setTimeout(async () => {
@@ -11598,9 +12359,13 @@ function pollImportJob(jobId) {
       const snap = await localApiFetch(`/api/import/job/${encodeURIComponent(jobId)}`);
       if ($('impProgressBox')) $('impProgressBox').hidden = false;
       const done = snap.status !== 'running';
+      updateImportProgressBar(snap);
+      const pct = typeof snap.progress_pct === 'number' ? Math.round(snap.progress_pct) : 0;
       if ($('impProgTitle')) {
         $('impProgTitle').textContent = snap.status === 'running'
-          ? `Importing (${snap.completed_files} / ${snap.total_files})…`
+          ? (snap.progress_total > 0
+              ? `Building Index · ${pct}%`
+              : `Importing (${snap.completed_files} / ${snap.total_files})…`)
           : snap.status === 'completed'
             ? `✓ Import Complete (${snap.games_imported.toLocaleString()} games)`
             : snap.status === 'cancelled'
@@ -11608,7 +12373,15 @@ function pollImportJob(jobId) {
               : '✕ Import Failed';
       }
       if ($('impProgMeta')) {
-        $('impProgMeta').textContent = `${snap.elapsed_secs.toFixed(1)}s · ${snap.games_imported.toLocaleString()} imported · ${snap.games_skipped.toLocaleString()} skipped`;
+        let etaStr = '';
+        if (!done && snap.progress_pct > 1 && snap.progress_pct < 95 && snap.elapsed_secs > 1.5) {
+          const totalEst = snap.elapsed_secs / (snap.progress_pct / 100);
+          etaStr = ` · ${formatEtaShort(totalEst - snap.elapsed_secs)}`;
+        }
+        const countStr = snap.progress_total > 0
+          ? `${(snap.progress_done || 0).toLocaleString()} / ${snap.progress_total.toLocaleString()} games`
+          : `${snap.games_imported.toLocaleString()} imported`;
+        $('impProgMeta').textContent = `${snap.elapsed_secs.toFixed(1)}s · ${countStr}${etaStr}`;
       }
       if ($('impProgCurrent')) {
         $('impProgCurrent').textContent = snap.current_item ? `Processing: ${snap.current_item}` : '';
@@ -11647,7 +12420,7 @@ function pollImportJob(jobId) {
   }, 500);
 }
 
-if ($('dbmImportCenterBtn')) $('dbmImportCenterBtn').onclick = () => openImportCenter('cbh');
+if ($('dbmImportCenterBtn')) $('dbmImportCenterBtn').onclick = () => openImportCenter('megadb');
 for (const b of document.querySelectorAll('.imp-tabs [data-imptab]')) {
   b.onclick = () => setImportTab(b.dataset.imptab);
 }
@@ -11657,9 +12430,7 @@ for (const r of document.querySelectorAll('input[name="impWorkflow"]')) {
 if ($('impSelectAll')) {
   $('impSelectAll').onchange = () => {
     const want = $('impSelectAll').checked;
-    const filtered = impDiscoveredItems.filter(it =>
-      it.status === 'valid' && (impActiveTab === 'cbh' ? (it.format === 'cbh' || it.format === '2cbh') : it.format === 'pgn')
-    );
+    const filtered = impDiscoveredItems.filter(it => it.status === 'valid');
     for (const it of filtered) {
       if (want) impSelectedSet.add(it.path);
       else impSelectedSet.delete(it.path);
@@ -11668,29 +12439,31 @@ if ($('impSelectAll')) {
   };
 }
 if ($('impScanBtn')) $('impScanBtn').onclick = () => scanImportPath($('impSourceInput')?.value);
-if ($('impPickFileBtn')) {
-  $('impPickFileBtn').onclick = async () => {
-    try {
-      const mode = impActiveTab === 'cbh' ? 'cbh_file' : 'pgn_files';
-      const res = await localApiFetch('/api/import/pick', { method: 'POST', body: JSON.stringify({ mode }) });
-      if (res.paths?.length) {
-        if ($('impSourceInput')) $('impSourceInput').value = res.paths[0];
-        if (res.paths.length === 1) {
-          await scanImportPath(res.paths[0]);
-        } else {
-          // Multi-file selection: scan each picked file
-          const all = [];
-          for (const p of res.paths) {
-            const s = await localApiFetch('/api/import/scan', { method: 'POST', body: JSON.stringify({ path: p }) });
-            for (const it of (s.items || [])) all.push(it);
-          }
-          impDiscoveredItems = all;
-          impSelectedSet = new Set(all.filter(it => it.status === 'valid').map(it => it.path));
-          renderImportDiscoveredTable();
+const triggerImportFilePicker = async (pickerMode) => {
+  try {
+    const res = await localApiFetch('/api/import/pick', { method: 'POST', body: JSON.stringify({ mode: pickerMode }) });
+    if (res.paths?.length) {
+      if ($('impSourceInput')) $('impSourceInput').value = res.paths[0];
+      if (res.paths.length === 1) {
+        await scanImportPath(res.paths[0]);
+      } else {
+        const all = [];
+        for (const p of res.paths) {
+          const s = await localApiFetch('/api/import/scan', { method: 'POST', body: JSON.stringify({ path: p }) });
+          for (const it of (s.items || [])) all.push(it);
         }
+        impDiscoveredItems = all;
+        impSelectedSet = new Set(all.filter(it => it.status === 'valid').map(it => it.path));
+        renderImportDiscoveredTable();
       }
-    } catch (err) { if ($('impError')) $('impError').textContent = err.message; }
-  };
+    }
+  } catch (err) { if ($('impError')) $('impError').textContent = err.message; }
+};
+if ($('impPickMegaBtn')) {
+  $('impPickMegaBtn').onclick = () => triggerImportFilePicker('cbh_file');
+}
+if ($('impPickFileBtn')) {
+  $('impPickFileBtn').onclick = () => triggerImportFilePicker(impActiveTab === 'megadb' ? 'cbh_file' : 'pgn_files');
 }
 if ($('impPickFolderBtn')) {
   $('impPickFolderBtn').onclick = async () => {
@@ -11753,13 +12526,13 @@ if ($('impOpenWsBtn')) {
 }
 if ($('impStartBtn')) {
   $('impStartBtn').onclick = async () => {
-    const wf = document.querySelector('input[name="impWorkflow"]:checked')?.value || 'mywork';
-    const selected = impDiscoveredItems.filter(it =>
-      impSelectedSet.has(it.path) && (impActiveTab === 'cbh' ? (it.format === 'cbh' || it.format === '2cbh') : it.format === 'pgn')
-    );
+    const isMega = impActiveTab === 'megadb';
+    const wf = isMega ? 'refdb' : (document.querySelector('input[name="impWorkflow"]:checked')?.value || 'mywork');
+    const selected = impDiscoveredItems.filter(it => impSelectedSet.has(it.path));
     if (!selected.length) return;
     if ($('impError')) $('impError').textContent = '';
-    const mode = wf === 'refdb' ? 'build_ref_db' : (impActiveTab === 'cbh' ? 'cbh_to_mywork' : 'pgn_to_mywork');
+    const allCbh = selected.every(it => it.format === 'cbh' || it.format === '2cbh');
+    const mode = wf === 'refdb' ? 'build_ref_db' : (allCbh ? 'cbh_to_mywork' : 'pgn_to_mywork');
     const dest_dir = wf === 'refdb'
       ? ($('impRefDestDir')?.value || '').trim()
       : ($('impMyWorkSubdir')?.value || '').trim();
@@ -11772,6 +12545,7 @@ if ($('impStartBtn')) {
           conflict_policy: $('impConflictPolicy')?.value || 'rename',
           dest_dir: dest_dir || null,
           preserve_folders: Boolean($('impPreserveFolders')?.checked),
+          route_single_game_pgns: $('impRouteSingleGame') ? Boolean($('impRouteSingleGame').checked) : (cfg.routeSingleGamePgns !== false),
         }),
       });
       impActiveJobId = snap.id;
@@ -11793,6 +12567,87 @@ if ($('impCancelJobBtn')) {
 }
 
 applyHomeLayout(cfg.homeLayout || 'A');
+
+// --- Library Sidebar Minimize + Drag-Resize & Tabs Bar Minimize ---
+(function wireSidebarAndTabsControls() {
+  const side = $('dbmSidebar');
+  const resizer = $('dbmSidebarResizer');
+  const toggleBtn = $('dbmSidebarToggleBtn');
+  const expandBtn = $('dbmSidebarExpandBtn');
+
+  const applyDbmSidebar = () => {
+    const collapsed = Boolean(cfg.dbmSidebarCollapsed);
+    if (side) {
+      side.classList.toggle('collapsed', collapsed);
+      if (!collapsed && cfg.dbmSidebarW) side.style.width = `${cfg.dbmSidebarW}px`;
+    }
+    if (resizer) resizer.classList.toggle('collapsed', collapsed);
+    if (expandBtn) expandBtn.hidden = !collapsed;
+  };
+  applyDbmSidebar();
+
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      cfg.dbmSidebarCollapsed = true;
+      writeJSON(STORAGE_CFG, cfg);
+      applyDbmSidebar();
+    };
+  }
+  if (expandBtn) {
+    expandBtn.onclick = () => {
+      cfg.dbmSidebarCollapsed = false;
+      writeJSON(STORAGE_CFG, cfg);
+      applyDbmSidebar();
+    };
+  }
+  if (resizer && side) {
+    resizer.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = side.getBoundingClientRect().width;
+      resizer.classList.add('dragging');
+      const onMove = ev => {
+        const w = Math.max(150, Math.min(420, Math.round(startW + (ev.clientX - startX))));
+        side.style.width = `${w}px`;
+        cfg.dbmSidebarW = w;
+      };
+      const onUp = () => {
+        resizer.classList.remove('dragging');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        writeJSON(STORAGE_CFG, cfg);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+    resizer.addEventListener('dblclick', () => {
+      delete cfg.dbmSidebarW;
+      side.style.width = '';
+      writeJSON(STORAGE_CFG, cfg);
+    });
+  }
+
+  const tabsCollapseBtn = $('tabsCollapseBtn');
+  const boardsBar = $('boardsBar');
+  const applyTabsCollapsed = () => {
+    const col = Boolean(cfg.tabsBarCollapsed);
+    if (boardsBar) boardsBar.classList.toggle('collapsed-bar', col);
+    if (tabsCollapseBtn) {
+      tabsCollapseBtn.textContent = col ? '+' : '−';
+      tabsCollapseBtn.title = col ? 'Expand Tabs Bar' : 'Minimize Tabs Bar';
+    }
+    if (typeof fitBoardToPane === 'function') fitBoardToPane();
+  };
+  applyTabsCollapsed();
+  if (tabsCollapseBtn) {
+    tabsCollapseBtn.onclick = () => {
+      cfg.tabsBarCollapsed = !cfg.tabsBarCollapsed;
+      writeJSON(STORAGE_CFG, cfg);
+      applyTabsCollapsed();
+    };
+  }
+})();
 
 // --- Boot (open on Databases scene by default, like ChessBase) ---
 restoreLocalStudy();

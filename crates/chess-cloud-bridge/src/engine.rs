@@ -39,7 +39,7 @@ struct RunningEngine {
 /// - `last_error` -> independent leaf lock
 pub struct UciEngine {
     id: EngineId,
-    cfg: EngineLaunchConfig,
+    cfg: Arc<Mutex<EngineLaunchConfig>>,
     events: broadcast::Sender<BridgeEvent>,
     inner: Arc<Mutex<Option<RunningEngine>>>,
     lifecycle_lock: Arc<Mutex<()>>,
@@ -83,7 +83,7 @@ impl UciEngine {
         };
         Self {
             id,
-            cfg,
+            cfg: Arc::new(Mutex::new(cfg)),
             events,
             inner: Arc::new(Mutex::new(None)),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -125,7 +125,8 @@ impl UciEngine {
         if self.inner.lock().await.is_some() {
             return Ok(());
         }
-        if self.cfg.binary.trim().is_empty() {
+        let cfg_snapshot = self.cfg.lock().await.clone();
+        if cfg_snapshot.binary.trim().is_empty() {
             return Err(anyhow!("{} engine binary not configured", self.id));
         }
 
@@ -134,13 +135,17 @@ impl UciEngine {
         if self.inner.lock().await.is_some() {
             return Ok(());
         }
+        let cfg_snapshot = self.cfg.lock().await.clone();
+        if cfg_snapshot.binary.trim().is_empty() {
+            return Err(anyhow!("{} engine binary not configured", self.id));
+        }
 
         let start_epoch = self.unload_epoch.load(Ordering::SeqCst);
         let proc_seq = self.process_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let pending_contempt = self.pending_contempt.lock().await.clone();
 
         match Self::start_process(
-            &self.cfg,
+            &cfg_snapshot,
             proc_seq,
             pending_contempt.as_ref(),
             self.handshake_timeout,
@@ -172,7 +177,7 @@ impl UciEngine {
                 Ok(())
             }
             Err(err) => {
-                warn!(id = %self.id, binary = %self.cfg.binary, error = %err, "UCI engine unavailable");
+                warn!(id = %self.id, binary = %cfg_snapshot.binary, error = %err, "UCI engine unavailable");
                 *self.last_error.lock().await = Some(err.to_string());
                 Err(err)
             }
@@ -423,7 +428,7 @@ impl UciEngine {
                 last_error: err,
             },
             None => {
-                let configured = !self.cfg.binary.trim().is_empty();
+                let configured = !self.cfg.lock().await.binary.trim().is_empty();
                 EngineState {
                     id: self.id,
                     name: if configured {
@@ -691,6 +696,25 @@ impl UciEngine {
     /// The next `start_analysis` call transparently re-spawns it on demand.
     pub async fn unload(&self) {
         self.terminate_engine(true).await;
+    }
+
+    /// Snapshot of the current launch configuration.
+    pub async fn config_snapshot(&self) -> EngineLaunchConfig {
+        self.cfg.lock().await.clone()
+    }
+
+    /// Hot-reconfigure this engine slot with a new binary and initial UCI options.
+    /// Cleanly terminates any running process so the next `start_analysis` (or `ensure_started`)
+    /// spawns the newly configured engine without restarting Talon.
+    pub async fn reconfigure(&self, new_cfg: EngineLaunchConfig) {
+        self.terminate_engine(true).await;
+        let is_empty = new_cfg.binary.trim().is_empty();
+        *self.cfg.lock().await = new_cfg;
+        *self.last_error.lock().await = if is_empty {
+            Some("not configured".to_string())
+        } else {
+            None
+        };
     }
 }
 

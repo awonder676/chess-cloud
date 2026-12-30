@@ -1,4 +1,5 @@
 mod engine;
+mod engine_profiles;
 mod import_jobs;
 mod mywork;
 mod routes;
@@ -273,6 +274,31 @@ async fn main() -> Result<()> {
     let instance_token = env::var("TALON_INSTANCE_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
+
+    // If the user has saved custom UCI engine profiles on local desktop, apply active profiles lazily.
+    if lazy_engines {
+        let sf_snap = stockfish.config_snapshot().await;
+        let lc0_snap = lc0.config_snapshot().await;
+        let store = engine_profiles::load_or_seed_store(&data_dir, &sf_snap, &lc0_snap);
+        if let Some(ref active_id) = store.active_stockfish_id {
+            if let Some(p) = store.profiles.iter().find(|p| &p.id == active_id) {
+                if std::path::Path::new(p.binary.trim()).is_file() {
+                    if let Ok(cfg) = p.to_launch_config() {
+                        stockfish.reconfigure(cfg).await;
+                    }
+                }
+            }
+        }
+        if let Some(ref active_id) = store.active_lc0_id {
+            if let Some(p) = store.profiles.iter().find(|p| &p.id == active_id) {
+                if std::path::Path::new(p.binary.trim()).is_file() {
+                    if let Ok(cfg) = p.to_launch_config() {
+                        lc0.reconfigure(cfg).await;
+                    }
+                }
+            }
+        }
+    }
 
     let state = AppState {
         started_at: Utc::now(),

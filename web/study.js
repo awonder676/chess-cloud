@@ -277,10 +277,16 @@ class Study {
     return m ? m[1] : '';
   }
 
+  static extractVariantHeader(text) {
+    const m = text.match(/\[Variant\s+"([^"]+)"\]/i);
+    return m ? m[1] : '';
+  }
+
   /**
-   * Full PGN parser preserving nested variations, {comments}, $N NAGs, and [%cal]/[%csl] arrows & squares.
+   * Full PGN parser preserving nested variations, {comments}, $N NAGs, [%cal]/[%csl] arrows & squares,
+   * and Lichess/Chess.com [Variant "..."] rules (including Crazyhouse drops).
    */
-  static parsePgn(text, ChessClass, startFen) {
+  static parsePgn(text, ChessClass, startFen, variantOverride = null) {
     const study = new Study();
     // Isolate ONLY the first game if a multi-game PGN is passed so comments/arrows from other games never leak in
     const rawLines = (text || '').replace(/\r\n?/g, '\n').split('\n');
@@ -294,7 +300,14 @@ class Study {
       firstGameLines.push(line);
     }
     const singleGameText = firstGameLines.join('\n');
-    const fen = startFen || Study.extractFenHeader(singleGameText) || ChessClass.START_FEN;
+    const rawVariant = variantOverride || Study.extractVariantHeader(singleGameText) || 'standard';
+    const variant = typeof ChessClass.normalizeVariant === 'function'
+      ? ChessClass.normalizeVariant(rawVariant)
+      : 'standard';
+    const defaultStartFen = typeof ChessClass.startFenForVariant === 'function'
+      ? ChessClass.startFenForVariant(variant)
+      : ChessClass.START_FEN;
+    const fen = startFen || Study.extractFenHeader(singleGameText) || defaultStartFen;
 
     // Strip header tag lines outside of {...} comments
     let body = singleGameText.replace(/^\[[A-Za-z0-9_]+\s+"(?:\\.|[^"\\])*"\]\s*$/gm, '');
@@ -356,7 +369,7 @@ class Study {
     }
 
     let curNode = study.root;
-    let curBoard = new ChessClass(fen);
+    let curBoard = new ChessClass(fen, variant);
     let prevNode = study.root;
     let prevFen = curBoard.fen();
     const stack = [];
@@ -367,13 +380,13 @@ class Study {
       if (tok.type === 'paren' && tok.value === '(') {
         stack.push({ curNode, curFen: curBoard.fen(), prevNode, prevFen, inMain });
         curNode = prevNode;
-        curBoard = new ChessClass(prevFen);
+        curBoard = new ChessClass(prevFen, variant);
         inMain = false;
       } else if (tok.type === 'paren' && tok.value === ')') {
         const saved = stack.pop();
         if (saved) {
           curNode = saved.curNode;
-          curBoard = new ChessClass(saved.curFen);
+          curBoard = new ChessClass(saved.curFen, variant);
           prevNode = saved.prevNode;
           prevFen = saved.prevFen;
           inMain = saved.inMain;

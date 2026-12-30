@@ -6,8 +6,8 @@ pub mod reader;
 pub mod twic;
 
 pub use builder::{
-    build_from_cbh, build_from_cbh_cancellable, export_cbh_to_pgn, import_pgn_file,
-    import_pgn_file_cancellable, import_pgn_reader, import_pgn_reader_cancellable,
+    build_from_cbh, build_from_cbh_cancellable, build_from_cbh_with_progress, export_cbh_to_pgn,
+    import_pgn_file, import_pgn_file_cancellable, import_pgn_reader, import_pgn_reader_cancellable,
     retag_categories, BuildOptions, BuildStats, ImportStats,
 };
 pub use categories::{classify_game, CategoryFilter, CategoryFlags};

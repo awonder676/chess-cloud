@@ -323,6 +323,99 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(cur.dirty === false, 'Newly loaded adjacent game should start clean');
   });
 
+  // TEST 7: Clicking + Board with 0 open boards creates exactly 1 board (not 2)
+  await test('addBoardTabBtn creates exactly 1 board when starting from 0 boards', async () => {
+    boards = [];
+    activeBoardId = null;
+    $('addBoardTabBtn').click();
+    assert(boards.length === 1, `Expected 1 board, got ${boards.length}`);
+  });
+
+  // TEST 8: Hash size and Max Games inputs pass HTML5 validation for standard values
+  await test('Engine hash and online sync numeric inputs pass HTML5 step validation', async () => {
+    const checks = [
+      ['pSfHash', '1024'],
+      ['pSfHash', '256'],
+      ['oiMaxGames', '400'],
+      ['oiMaxGames', '100'],
+      ['pLc0Cache', '200000'],
+      ['vastMinCpus', '16'],
+    ];
+    for (const [id, val] of checks) {
+      const el = $(id);
+      assert(el, `Missing input #${id}`);
+      el.value = val;
+      assert(el.checkValidity(), `Expected #${id}=${val} to be valid`);
+    }
+  });
+
+  // TEST 9: Crazyhouse captures to pocket, pocket drops, and PGN parsing
+  await test('Crazyhouse supports pocket captures, drops, and PGN parsing', async () => {
+    const zh = new Chess(null, 'crazyhouse');
+    zh.play('e4'); zh.play('d5'); zh.play('exd5');
+    assert(zh.pockets.w.p === 1, `Expected 1 white pawn in pocket, got ${zh.pockets.w.p}`);
+    zh.play('Qxd5');
+    assert(zh.pockets.b.p === 1, `Expected 1 black pawn in pocket, got ${zh.pockets.b.p}`);
+    const dropRes = zh.play('P@c4');
+    assert(dropRes.uci === 'P@c4', `Expected P@c4, got ${dropRes.uci}`);
+    assert(zh.pockets.w.p === 0, 'White pawn pocket should decrement after drop');
+    assert(zh.piecesMap().c4 === 'P', 'Dropped pawn should appear on c4');
+    const parsed = Study.parsePgn('[Variant "Crazyhouse"]\n\n1. e4 d5 2. exd5 Qxd5 3. P@c4 *', Chess);
+    assert(parsed.mainPath.length === 5 && parsed.mainPath[4].move === 'P@c4', 'Study.parsePgn should parse Crazyhouse drop');
+  });
+
+  // TEST 10: Atomic, Antichess, Three-Check, KotH, Racing Kings, and Horde rules
+  await test('Lichess variants enforce Atomic, Antichess, Three-Check, KotH, Racing Kings, and Horde rules', async () => {
+    // Atomic: Nf3 f6 Ne5 fxe5? -> e5 explodes f6 pawn stays, e5 empty; test direct king explosion win
+    const atom = new Chess('4k3/4p3/8/8/8/5N2/8/4K3 w - - 0 1', 'atomic');
+    atom.play('Ng5'); atom.play('e6');
+    const winAtom = new Chess('3rk3/4p3/8/8/8/8/8/3RK3 w - - 0 1', 'atomic');
+    winAtom.play('Rxd8');
+    assert(winAtom.result() === '1-0', `Atomic king explosion should win, got ${winAtom.result()}`);
+
+    // Antichess: mandatory capture & king promotion
+    const anti = new Chess('8/4P3/8/8/3p4/4P3/8/8 w - - 0 1', 'antichess');
+    const antiLegal = anti.legalMoves().map(m => m.uci);
+    assert(antiLegal.length === 1 && antiLegal[0] === 'e3d4', `Antichess must force capture e3d4, got ${antiLegal.join(',')}`);
+    const antiPromo = new Chess('8/4P3/8/8/8/8/8/8 w - - 0 1', 'antichess');
+    assert(antiPromo.legalMoves().some(m => m.uci === 'e7e8k'), 'Antichess should allow pawn promotion to King');
+
+    // Three-Check: 3rd check wins immediately
+    const tc = new Chess('4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1 +2+0', 'threeCheck');
+    tc.play('Qe6');
+    assert(tc.checks.w === 3 && tc.result() === '1-0', `Three-Check 3rd check should win, got checks=${tc.checks.w} res=${tc.result()}`);
+
+    // King of the Hill: king to e4 wins
+    const koth = new Chess('4k3/8/8/8/8/4K3/8/8 w - - 0 1', 'kingOfTheHill');
+    koth.play('Ke4');
+    assert(koth.result() === '1-0', `KotH center king should win, got ${koth.result()}`);
+
+    // Racing Kings: checks are illegal
+    const rk = new Chess('4k3/8/8/8/8/8/4R3/4K3 w - - 0 1', 'racingKings');
+    assert(!rk.legalMoves().some(m => m.uci === 'e2e7'), 'Racing Kings must disallow giving check');
+
+    // Horde: rank-1 white pawn can double-push
+    const horde = new Chess(null, 'horde');
+    assert(horde.legalMoves().some(m => m.uci === 'e1e3') === false, 'Blocked e1 pawn cannot jump over e2');
+    const hordeOpen = new Chess('4k3/8/8/8/8/8/8/4P3 w - - 0 1', 'horde');
+    assert(hordeOpen.legalMoves().some(m => m.uci === 'e1e3'), 'Horde rank-1 pawn should allow double-push');
+  });
+
+  // TEST 11: Import progress bar renders running %, indeterminate, and 100% done state
+  await test('Import Center progress bar renders live %, indeterminate, and completed states', async () => {
+    const fill = $('impProgFill');
+    assert(fill, 'Missing #impProgFill');
+    updateImportProgressBar({ status: 'running', progress_pct: 48, progress_done: 4800000, progress_total: 10000000 });
+    assert(fill.style.width === '48%', `Expected 48% width, got ${fill.style.width}`);
+    assert(!fill.classList.contains('indeterminate'), 'Determinate progress should not be indeterminate');
+
+    updateImportProgressBar({ status: 'running', progress_pct: 0, progress_done: 0, progress_total: 0 });
+    assert(fill.classList.contains('indeterminate'), 'Zero-total running job should show indeterminate shimmer');
+
+    updateImportProgressBar({ status: 'completed', progress_pct: 100, progress_done: 25, progress_total: 25 });
+    assert(fill.style.width === '100%' && fill.classList.contains('done'), 'Completed job should show 100% green bar');
+  });
+
   const pre = document.createElement('pre');
   pre.id = 'phase8-test-results';
   pre.textContent = JSON.stringify({ results });
@@ -334,10 +427,10 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
 $webUri = 'file:///' + ($webDir -replace '\\', '/') + '/'
 $baseTag = "<base href=`"$webUri`">"
 $testHtml = $indexHtml -replace '<head>', ("<head>`n  " + $baseTag + "`n" + $preScript)
-$testHtml = $testHtml -replace 'href="/styles\.css"', 'href="styles.css"'
-$testHtml = $testHtml -replace 'src="/chess\.js"', 'src="chess.js"'
-$testHtml = $testHtml -replace 'src="/study\.js"', 'src="study.js"'
-$testHtml = $testHtml -replace 'src="/app\.js"', 'src="app.js"'
+$testHtml = $testHtml -replace 'href="/styles\.css(?:\?[^"]*)?"', 'href="styles.css"'
+$testHtml = $testHtml -replace 'src="/chess\.js(?:\?[^"]*)?"', 'src="chess.js"'
+$testHtml = $testHtml -replace 'src="/study\.js(?:\?[^"]*)?"', 'src="study.js"'
+$testHtml = $testHtml -replace 'src="/app\.js(?:\?[^"]*)?"', 'src="app.js"'
 $testHtml = $testHtml -replace '</body>', ($postScript + "`n</body>")
 
 $tmpHtml = Join-Path ([System.IO.Path]::GetTempPath()) ("talon_p8_test_" + [System.Diagnostics.Process]::GetCurrentProcess().Id + ".html")

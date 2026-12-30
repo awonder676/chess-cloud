@@ -1,7 +1,7 @@
 use crate::mywork::MyWorkIndex;
 use anyhow::{anyhow, Result};
 use chess_cloud_db::{
-    build_from_cbh_cancellable, export_cbh_to_pgn_safe, import_pgn_file_cancellable,
+    build_from_cbh_with_progress, export_cbh_to_pgn_safe, import_pgn_file_cancellable,
     import_pgn_to_mywork_safe, BuildOptions, ConflictPolicy, DbReader, MigrationItemReport,
 };
 use serde::{Deserialize, Serialize};
@@ -34,10 +34,31 @@ pub struct StartImportReq {
     /// Whether to preserve relative folder structure under MyWork (default true).
     #[serde(default = "default_true")]
     pub preserve_folders: bool,
+    /// When true (default), single-game PGN imports are appended into MyPGNDownloads.pgn
+    /// (ChessBase-style) while multi-game PGNs stay as their own database files.
+    #[serde(default = "default_true")]
+    pub route_single_game_pgns: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn count_pgn_games_up_to_two(path: &Path) -> usize {
+    let Ok(f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let reader = std::io::BufReader::new(f);
+    let mut count = 0usize;
+    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
+        if line.trim_start().starts_with("[Event ") {
+            count += 1;
+            if count >= 2 {
+                break;
+            }
+        }
+    }
+    count
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +72,9 @@ pub struct ImportJobSnapshot {
     pub current_item: Option<String>,
     pub games_imported: u64,
     pub games_skipped: u64,
+    pub progress_done: u64,
+    pub progress_total: u64,
+    pub progress_pct: f64,
     pub elapsed_secs: f64,
     pub results: Vec<MigrationItemReport>,
     pub warnings: Vec<String>,
@@ -61,6 +85,8 @@ pub struct ImportJobSnapshot {
 struct JobEntry {
     started_at: Instant,
     cancel: Arc<AtomicBool>,
+    progress_done: Arc<AtomicU64>,
+    progress_total: Arc<AtomicU64>,
     snapshot: ImportJobSnapshot,
 }
 
@@ -120,8 +146,29 @@ impl ImportJobManager {
     pub fn get_snapshot(&self, id: &str) -> Option<ImportJobSnapshot> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.jobs.get_mut(id)?;
+        let done = entry.progress_done.load(Ordering::Relaxed);
+        let total = entry.progress_total.load(Ordering::Relaxed);
         if entry.snapshot.status == "running" {
             entry.snapshot.elapsed_secs = entry.started_at.elapsed().as_secs_f64();
+            entry.snapshot.progress_done = done;
+            entry.snapshot.progress_total = total;
+            if total > 0 {
+                // Cap ingestion phase at 95% so the bar doesn't stall at 100% during shard compaction
+                entry.snapshot.progress_pct = ((done as f64 / total as f64) * 95.0).clamp(0.0, 95.0);
+                if done > entry.snapshot.games_imported {
+                    entry.snapshot.games_imported = done;
+                }
+            } else if entry.snapshot.total_files > 0 {
+                entry.snapshot.progress_pct =
+                    ((entry.snapshot.completed_files as f64 / entry.snapshot.total_files as f64) * 100.0)
+                        .clamp(0.0, 99.0);
+            }
+        } else if entry.snapshot.status == "completed" {
+            entry.snapshot.progress_pct = 100.0;
+            if total > 0 {
+                entry.snapshot.progress_done = total;
+                entry.snapshot.progress_total = total;
+            }
         }
         Some(entry.snapshot.clone())
     }
@@ -171,6 +218,8 @@ impl ImportJobManager {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("imp-{seq}");
         let cancel = Arc::new(AtomicBool::new(false));
+        let progress_done = Arc::new(AtomicU64::new(0));
+        let progress_total = Arc::new(AtomicU64::new(0));
         let snapshot = ImportJobSnapshot {
             id: id.clone(),
             mode: req.mode.clone(),
@@ -180,6 +229,9 @@ impl ImportJobManager {
             current_item: req.items.first().map(|i| i.source_path.clone()),
             games_imported: 0,
             games_skipped: 0,
+            progress_done: 0,
+            progress_total: 0,
+            progress_pct: 0.0,
             elapsed_secs: 0.0,
             results: Vec::new(),
             warnings: Vec::new(),
@@ -207,6 +259,8 @@ impl ImportJobManager {
                 JobEntry {
                     started_at: Instant::now(),
                     cancel: Arc::clone(&cancel),
+                    progress_done: Arc::clone(&progress_done),
+                    progress_total: Arc::clone(&progress_total),
                     snapshot: snapshot.clone(),
                 },
             );
@@ -239,6 +293,8 @@ impl ImportJobManager {
                 mywork_index,
                 db_slot,
                 cancel,
+                progress_done,
+                progress_total,
             );
         });
 
@@ -255,6 +311,8 @@ impl ImportJobManager {
         mywork_index: Arc<MyWorkIndex>,
         db_slot: Arc<RwLock<Option<Arc<DbReader>>>>,
         cancel: Arc<AtomicBool>,
+        progress_done: Arc<AtomicU64>,
+        progress_total: Arc<AtomicU64>,
     ) {
         let mode = req.mode.as_str();
         let mut ref_attached = false;
@@ -336,7 +394,14 @@ impl ImportJobManager {
                             threads,
                             limit_games: None,
                         };
-                        match build_from_cbh_cancellable(&src, &work_dir, &opts, Some(cancel.as_ref())) {
+                        match build_from_cbh_with_progress(
+                            &src,
+                            &work_dir,
+                            &opts,
+                            Some(cancel.as_ref()),
+                            Some(progress_done.as_ref()),
+                            Some(progress_total.as_ref()),
+                        ) {
                             Ok(stats) => {
                                 any_ok = true;
                                 MigrationItemReport {
@@ -520,6 +585,55 @@ impl ImportJobManager {
 
                 let rep = if mode == "cbh_to_mywork" {
                     export_cbh_to_pgn_safe(&src, &desired_out, req.conflict_policy, &cancel)
+                } else if req.route_single_game_pgns && count_pgn_games_up_to_two(&src) <= 1 {
+                    let t0 = Instant::now();
+                    match std::fs::read_to_string(&src) {
+                        Ok(raw_pgn) if !raw_pgn.trim().is_empty() => {
+                            let target_rel = "MyPGNDownloads.pgn";
+                            match crate::mywork::append_pgn(&mywork_dir, target_rel, raw_pgn.trim()) {
+                                Ok(_) => MigrationItemReport {
+                                    source: src.to_string_lossy().into_owned(),
+                                    output_path: Some(mywork_dir.join(target_rel).to_string_lossy().into_owned()),
+                                    status: "ok".to_string(),
+                                    games_imported: 1,
+                                    games_skipped: 0,
+                                    elapsed_secs: t0.elapsed().as_secs_f64(),
+                                    warnings: vec!["Routed 1-game PGN to MyPGNDownloads.pgn".to_string()],
+                                    error: None,
+                                },
+                                Err(err) => MigrationItemReport {
+                                    source: src.to_string_lossy().into_owned(),
+                                    output_path: None,
+                                    status: "failed".to_string(),
+                                    games_imported: 0,
+                                    games_skipped: 0,
+                                    elapsed_secs: t0.elapsed().as_secs_f64(),
+                                    warnings: vec![],
+                                    error: Some(err.to_string()),
+                                },
+                            }
+                        }
+                        Ok(_) => MigrationItemReport {
+                            source: src.to_string_lossy().into_owned(),
+                            output_path: None,
+                            status: "skipped".to_string(),
+                            games_imported: 0,
+                            games_skipped: 1,
+                            elapsed_secs: t0.elapsed().as_secs_f64(),
+                            warnings: vec!["Empty PGN file".to_string()],
+                            error: None,
+                        },
+                        Err(err) => MigrationItemReport {
+                            source: src.to_string_lossy().into_owned(),
+                            output_path: None,
+                            status: "failed".to_string(),
+                            games_imported: 0,
+                            games_skipped: 0,
+                            elapsed_secs: t0.elapsed().as_secs_f64(),
+                            warnings: vec![],
+                            error: Some(err.to_string()),
+                        },
+                    }
                 } else {
                     import_pgn_to_mywork_safe(&src, &desired_out, req.conflict_policy, &cancel)
                 };
@@ -642,6 +756,22 @@ $d.Filter = 'PGN Files (*.pgn)|*.pgn|All Files (*.*)|*.*'
 $d.Multiselect = $true
 if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { Write-Output $_ } }
 "#,
+            "engine_exe" => r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select UCI Engine Executable'
+$d.Filter = 'UCI Engine Executables (*.exe)|*.exe|All Files (*.*)|*.*'
+$d.Multiselect = $false
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }
+"#,
+            "nnue_file" => r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select NNUE / Neural Network Weights File'
+$d.Filter = 'NNUE & Weights (*.nnue;*.pb.gz;*.pb;*.bin)|*.nnue;*.pb.gz;*.pb;*.bin|All Files (*.*)|*.*'
+$d.Multiselect = $false
+if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }
+"#,
             _ => r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -710,6 +840,7 @@ mod tests {
             dest_dir: Some(root.join("db").to_string_lossy().into_owned()),
             preserve_folders: false,
             conflict_policy: ConflictPolicy::Rename,
+            route_single_game_pgns: false,
         };
 
         let err = mgr
@@ -750,6 +881,7 @@ mod tests {
             dest_dir: Some(db_dir.to_string_lossy().into_owned()),
             preserve_folders: false,
             conflict_policy: ConflictPolicy::Rename,
+            route_single_game_pgns: false,
         };
         let snap1 = mgr
             .start_job(req1, mw_dir.clone(), root.clone(), mw_idx.clone(), db_slot.clone())
@@ -808,6 +940,9 @@ mod tests {
                             current_item: None,
                             games_imported: 0,
                             games_skipped: 0,
+                            progress_done: 0,
+                            progress_total: 0,
+                            progress_pct: 100.0,
                             elapsed_secs: 0.0,
                             warnings: Vec::new(),
                             errors: Vec::new(),
@@ -815,6 +950,8 @@ mod tests {
                             ref_db_attached: false,
                         },
                         cancel: Arc::new(AtomicBool::new(false)),
+                        progress_done: Arc::new(AtomicU64::new(0)),
+                        progress_total: Arc::new(AtomicU64::new(0)),
                         started_at: Instant::now(),
                     },
                 );
@@ -836,6 +973,7 @@ mod tests {
             dest_dir: None,
             preserve_folders: false,
             conflict_policy: ConflictPolicy::Rename,
+            route_single_game_pgns: true,
         };
         let snap = mgr_arc
             .start_job(
@@ -876,6 +1014,9 @@ mod tests {
                         current_item: None,
                         games_imported: 0,
                         games_skipped: 0,
+                        progress_done: 0,
+                        progress_total: 0,
+                        progress_pct: 0.0,
                         elapsed_secs: 0.0,
                         warnings: Vec::new(),
                         errors: Vec::new(),
@@ -883,6 +1024,8 @@ mod tests {
                         ref_db_attached: false,
                     },
                     cancel: Arc::new(AtomicBool::new(false)),
+                    progress_done: Arc::new(AtomicU64::new(0)),
+                    progress_total: Arc::new(AtomicU64::new(0)),
                     started_at: Instant::now(),
                 },
             );
@@ -898,5 +1041,73 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("already running"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn megadb_progress_bar_and_cleanup() {
+        let root = temp_dir("megadb_prog_test");
+        let mw_dir = root.join("MyWork");
+        let db_dir = root.join("db");
+        std::fs::create_dir_all(&mw_dir).unwrap();
+
+        // Generate a small 25-game temporary PGN file (distinct openings so none are deduplicated)
+        let pgn_path = root.join("mini_mega_test.pgn");
+        let mut pgn_buf = String::new();
+        let opens = [
+            "1. e4 e5", "1. e4 c5", "1. e4 e6", "1. e4 c6", "1. e4 d5",
+            "1. d4 d5", "1. d4 Nf6", "1. d4 f5", "1. d4 e6", "1. d4 c5",
+            "1. c4 e5", "1. c4 Nf6", "1. c4 c5", "1. c4 e6", "1. c4 f5",
+            "1. Nf3 d5", "1. Nf3 Nf6", "1. Nf3 c5", "1. Nf3 f5", "1. Nf3 b6",
+            "1. f4 d5", "1. b3 e5", "1. g3 d5", "1. Nc3 d5", "1. e3 e5",
+        ];
+        for (idx, line) in opens.iter().enumerate() {
+            let i = idx + 1;
+            pgn_buf.push_str(&format!(
+                "[Event \"MiniMega {i}\"]\n[Date \"2025.01.{i:02}\"]\n[White \"PlayerW{i}\"]\n[Black \"PlayerB{i}\"]\n[Result \"1-0\"]\n\n{line} 1-0\n\n"
+            ));
+        }
+        std::fs::write(&pgn_path, pgn_buf).unwrap();
+
+        let mgr = Arc::new(ImportJobManager::new());
+        let mw_idx = Arc::new(MyWorkIndex::new());
+        let db_slot: Arc<RwLock<Option<Arc<DbReader>>>> = Arc::new(RwLock::new(None));
+
+        let req = StartImportReq {
+            mode: "build_ref_db".to_string(),
+            items: vec![ImportItemInput {
+                source_path: pgn_path.to_string_lossy().into_owned(),
+                relative_path: None,
+            }],
+            dest_dir: Some(db_dir.to_string_lossy().into_owned()),
+            preserve_folders: false,
+            conflict_policy: ConflictPolicy::Overwrite,
+            route_single_game_pgns: false,
+        };
+        let snap = mgr
+            .start_job(req, mw_dir, root.clone(), mw_idx, db_slot.clone())
+            .unwrap();
+
+        let mut final_snap = snap;
+        for _ in 0..200 {
+            if let Some(s) = mgr.get_snapshot(&final_snap.id) {
+                final_snap = s;
+                if final_snap.status != "running" {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(final_snap.status, "completed", "errors: {:?}", final_snap.errors);
+        assert_eq!(final_snap.games_imported, 25);
+        assert_eq!(final_snap.progress_pct, 100.0);
+        assert!(final_snap.ref_db_attached);
+
+        // Release mmap handle before destroying the temporary test DB on Windows
+        if let Ok(mut g) = db_slot.write() {
+            *g = None;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists(), "temporary test directory should be destroyed");
     }
 }
