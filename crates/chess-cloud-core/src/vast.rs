@@ -121,6 +121,8 @@ pub struct VastInstance {
     #[serde(default)]
     pub intended_status: Option<String>,
     #[serde(default)]
+    pub status_msg: Option<String>,
+    #[serde(default)]
     pub gpu_name: String,
     #[serde(default)]
     pub num_gpus: u32,

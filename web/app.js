@@ -6840,13 +6840,19 @@ let vastHealthTickTimer = null;
 let vastBootStartedAt = 0;
 
 function stopVastPollTimers() {
-  if (vastPollTimer) { clearInterval(vastPollTimer); vastPollTimer = null; }
+  if (vastPollTimer) { clearTimeout(vastPollTimer); vastPollTimer = null; }
   if (vastPollTickTimer) { clearInterval(vastPollTickTimer); vastPollTickTimer = null; }
 }
 
 function stopVastHealthPoll() {
-  if (vastHealthTimer) { clearInterval(vastHealthTimer); vastHealthTimer = null; }
+  if (vastHealthTimer) { clearTimeout(vastHealthTimer); vastHealthTimer = null; }
   if (vastHealthTickTimer) { clearInterval(vastHealthTickTimer); vastHealthTickTimer = null; }
+}
+
+function stopAllVastBootTimers() {
+  stopVastPollTimers();
+  stopVastHealthPoll();
+  vastBootStartedAt = 0;
 }
 
 function isTransientSshBootError(msg) {
@@ -6877,18 +6883,27 @@ function startCloudHealthPoll(cloudUrl, instId, instMeta = null) {
   if (!vastBootStartedAt) vastBootStartedAt = Date.now();
   let statusPrefix = `⏳ Tunnel open → waiting for cloud Stockfish on ${cloudUrl}…`;
   let lastReconnectAt = Date.now();
+  let stopped = false;
 
   const renderTick = () => {
     const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
-    setVastBanner(`${statusPrefix} (${elapsed}s)`);
+    setVastBanner(`${statusPrefix} (${elapsed}s)`, false, true);
   };
   renderTick();
   vastHealthTickTimer = setInterval(renderTick, 1000);
 
+  const scheduleNext = (elapsed) => {
+    if (stopped) return;
+    const delayMs = elapsed < 45 ? 4000 : elapsed < 105 ? 6000 : 10000;
+    vastHealthTimer = setTimeout(check, delayMs);
+  };
+
   const check = async () => {
+    if (stopped) return;
     const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
     const st = await probeCloudBridgeReady(cloudUrl, instId);
     if (st && st.stockfish) {
+      stopped = true;
       stopVastHealthPoll();
       const sfName = st.stockfish.name || 'Stockfish';
       setVastBanner(`✅ Cloud Engine READY in ${elapsed}s — ${sfName} (${cloudUrl})`);
@@ -6897,25 +6912,27 @@ function startCloudHealthPoll(cloudUrl, instId, instMeta = null) {
       vastBootStartedAt = 0;
       return;
     }
-    // Check local SSH tunnel health: auto-retry every 5s on transient boot errors (e.g. sshd still starting),
-    // and only fail immediately on real auth/key errors.
+    // Zero Vast.ai API calls here — only check local SSH tunnel & auto-retry transient boot errors
     try {
       const ts = await localApiFetch('/api/vast/tunnel/status');
       const retryable = isTransientSshBootError(ts.last_error) || (!ts.running && !ts.last_error);
       if (ts.last_error && !retryable) {
+        stopped = true;
         stopVastHealthPoll();
         setVastBanner(`❌ SSH tunnel error: ${ts.last_error}`, true);
         return;
       }
       if (!ts.running) {
-        if (elapsed >= 120) {
+        if (elapsed >= 180) {
+          stopped = true;
           stopVastHealthPoll();
           setVastBanner(`❌ Cloud SSH did not become ready after ${elapsed}s${ts.last_error ? `: ${ts.last_error}` : ''}`, true);
           return;
         }
-        statusPrefix = `⏳ Instance #${instId || ''} booting SSH & engines (retrying every 5s)…`;
+        statusPrefix = `⏳ Instance #${instId || ''} booting SSH & engines (auto-retrying)…`;
         const target = instMeta || activeVastInstanceMeta;
-        if (target && target.ssh_host && target.ssh_port && Date.now() - lastReconnectAt >= 4500) {
+        const retryGapMs = elapsed < 45 ? 4500 : 7500;
+        if (target && target.ssh_host && target.ssh_port && Date.now() - lastReconnectAt >= retryGapMs) {
           lastReconnectAt = Date.now();
           await localApiFetch('/api/vast/tunnel/connect', {
             method: 'POST',
@@ -6927,13 +6944,14 @@ function startCloudHealthPoll(cloudUrl, instId, instMeta = null) {
             }),
           }).catch(() => {});
         }
+        scheduleNext(elapsed);
         return;
       }
       statusPrefix = `⏳ Tunnel open → waiting for cloud Stockfish on ${cloudUrl}…`;
     } catch {}
+    scheduleNext(elapsed);
   };
   check();
-  vastHealthTimer = setInterval(check, 5000);
 }
 
 async function localApiFetch(path, opts = {}) {
@@ -6948,13 +6966,24 @@ async function localApiFetch(path, opts = {}) {
   return res.json();
 }
 
-function setVastBanner(msg, isError = false) {
+function setVastBanner(msg, isError = false, showStopBtn = false) {
   const el = $('vastBanner');
   if (!el) return;
   if (!msg) { el.hidden = true; el.textContent = ''; return; }
   el.hidden = false;
-  el.textContent = msg;
   el.style.borderColor = isError ? '#e06c7588' : '#3b82f666';
+  if (showStopBtn) {
+    el.innerHTML = `<span style="margin-right:10px">${escHtml(msg)}</span><button type="button" class="mini-btn" id="vastStopWaitBtn" style="float:right;padding:1px 7px;font-size:11px">Stop Waiting</button>`;
+    const btn = $('vastStopWaitBtn');
+    if (btn) {
+      btn.onclick = () => {
+        stopAllVastBootTimers();
+        setVastBanner('Stopped waiting. You can Connect or Destroy this instance from My Instances.');
+      };
+    }
+  } else {
+    el.textContent = msg;
+  }
 }
 
 function setConnTab(t) {
@@ -7038,42 +7067,57 @@ async function connectToVastInstance(inst) {
 function pollUntilInstanceRunning(contractId) {
   stopVastPollTimers();
   vastBootStartedAt = Date.now();
-  let tries = 0;
+  let stopped = false;
   let lastStatusText = `Provisioning instance #${contractId}… (you can keep analyzing locally)`;
 
   const renderTick = () => {
     const elapsed = Math.max(0, Math.round((Date.now() - vastBootStartedAt) / 1000));
-    setVastBanner(`⏳ ${lastStatusText} (${elapsed}s)`);
+    setVastBanner(`⏳ ${lastStatusText} (${elapsed}s)`, false, true);
   };
   renderTick();
   vastPollTickTimer = setInterval(renderTick, 1000);
 
+  const scheduleNext = (elapsed) => {
+    if (stopped) return;
+    // Stepped backoff: 6s (0-60s) -> 10s (60-120s) -> 15s (120-300s) to avoid Vast.ai 429 rate limits
+    const delayMs = elapsed < 60 ? 6000 : elapsed < 120 ? 10000 : 15000;
+    vastPollTimer = setTimeout(pollOnce, delayMs);
+  };
+
   const pollOnce = async () => {
-    tries++;
+    if (stopped) return;
     const elapsed = Math.max(1, Math.round((Date.now() - vastBootStartedAt) / 1000));
-    if (tries > 36) {
+    if (elapsed >= 300) {
+      stopped = true;
       stopVastPollTimers();
-      setVastBanner(`Timed out waiting for #${contractId} (${elapsed}s). Check My Instances.`, true);
+      setVastBanner(`Timed out waiting for #${contractId} (${elapsed}s). Check My Instances to Connect or Destroy.`, true);
       return;
     }
     try {
       const data = await localApiFetch('/api/vast/instances');
       const inst = (data.instances || []).find(x => x.id === contractId);
-      if (!inst) return;
+      if (!inst) {
+        scheduleNext(elapsed);
+        return;
+      }
       const st = (inst.actual_status || inst.intended_status || 'loading').toLowerCase();
-      lastStatusText = `Instance #${contractId}: ${st} · ${inst.gpu_name}, ${Math.round(inst.cpu_cores_effective)} CPUs`;
+      const rawMsg = (inst.status_msg || '').replace(/\s+/g, ' ').trim();
+      const shortMsg = rawMsg ? ` — ${rawMsg.length > 75 ? rawMsg.slice(0, 72) + '…' : rawMsg}` : '';
+      lastStatusText = `Instance #${contractId}: ${st} · ${inst.gpu_name}, ${Math.round(inst.cpu_cores_effective)} CPUs${shortMsg}`;
       renderTick();
       if (st === 'running' && inst.ssh_host && inst.ssh_port) {
+        stopped = true;
         stopVastPollTimers();
         await connectToVastInstance(inst);
         loadVastInstances();
+        return;
       }
     } catch {
-      // Silently ignore transient 429 / network hiccups and retry on next 5s tick
+      // Silently ignore transient 429 / network hiccups and retry on next stepped backoff tick
     }
+    scheduleNext(elapsed);
   };
-  // Poll Vast.ai API every 5 seconds to stay well below rate limits
-  vastPollTimer = setInterval(pollOnce, 5000);
+  scheduleNext(0);
 }
 
 let activeVastInstanceMeta = null; // { id, gpu_name, dph_total, geolocation, ssh_host, ssh_port }
