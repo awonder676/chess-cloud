@@ -86,6 +86,8 @@ $webAllowlist = @(
   "styles.css",
   "chess.js",
   "study.js",
+  "engines.js",
+  "dossier.js",
   "icon.svg",
   "logo.png",
   "pieces.svg",
@@ -95,6 +97,14 @@ foreach ($f in $webAllowlist) {
   $src = Join-Path $RepoRoot "web\$f"
   if (-not (Test-Path $src)) { throw "Required web asset missing: $src" }
   Copy-Item $src (Join-Path $stageDir "web\$f")
+}
+# Every file index.html loads must be staged, or the packaged app cannot start.
+$indexHtml = Get-Content (Join-Path $RepoRoot "web\index.html") -Raw
+foreach ($m in [regex]::Matches($indexHtml, '(?:src|href)\s*=\s*["'']?/([^"''\s>?#]+)')) {
+  $ref = $m.Groups[1].Value
+  if (-not (Test-Path (Join-Path $stageDir "web\$ref"))) {
+    throw "web/index.html loads '$ref', but it is not in the release allowlist."
+  }
 }
 $pieceFiles = Get-ChildItem (Join-Path $RepoRoot "web\pieces") -Filter "*.svg" -File
 if ($pieceFiles.Count -lt 12) {

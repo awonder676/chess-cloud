@@ -6,13 +6,18 @@
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
 <link rel="stylesheet" href="/styles.css?v=12">
-<script src="/chess.js?v=12" defer></script>
-<script src="/study.js?v=12" defer></script>
-<script src="/app.js?v=12" defer></script>
-<script src="/engines.js?v=12" defer></script>
+<link rel="preload" as="script" href="/chess.js?v=12">
+<link rel="preload" as="script" href="/study.js?v=12">
+<link rel="preload" as="script" href="/app.js?v=14">
+<link rel="preload" as="script" href="/engines.js?v=12">
 </head>
 <body data-board-theme="wood">
-<script>try{var c=JSON.parse(localStorage.getItem('chess_cloud_cfg_v1')||'{}');document.body.dataset.theme=(c.uiTheme==='dark')?'dark':'light';}catch(e){document.body.dataset.theme='light';}</script>
+<script>
+try {
+  const saved = JSON.parse(localStorage.getItem('chess-cloud-cfg-v1') || '{}');
+  document.body.dataset.theme = saved.uiTheme === 'light' ? 'light' : 'dark';
+} catch { document.body.dataset.theme = 'dark'; }
+</script>
 <svg class="library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <symbol id="flip" viewBox="0 0 24 24"><path d="M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6"/></symbol>
   <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
@@ -247,7 +252,7 @@
       <div id="refDbView" class="tab-view">
         <div class="db-filters" id="dbFilters">
           <button type="button" class="chip elite-chip active" id="eliteToggle" title="Filter games with average rating ≥ 2400">★ Elite ≥2400</button>
-          <button type="button" class="chip active" data-cat="human" title="Click to toggle include / exclude">Human</button>
+          <button type="button" class="chip active" data-cat="classical" title="Human games without a speed, correspondence or online tag. Click to toggle include / exclude">Classical</button>
           <button type="button" class="chip excluded" data-cat="engine">Engine</button>
           <button type="button" class="chip excluded" data-cat="blitz">Blitz</button>
           <button type="button" class="chip active" data-cat="rapid">Rapid</button>
@@ -526,7 +531,8 @@
           <strong id="dbmSectionTitle">My Databases</strong>
         </div>
         <div class="tools">
-          <input id="dbmQuickFilterInput" type="search" class="home-filter-input" placeholder="Filter databases…" autocomplete="off">
+          <input id="dbmQuickFilterInput" type="search" class="home-filter-input" placeholder="Find a database or player…" autocomplete="off">
+          <button type="button" id="findPlayerGames" hidden></button>
           <button type="button" id="dbmFocusSmallBtn" class="outline-btn" title="Hide small/lesser-used databases (<5 games) to keep the main list clean">✦ Focus</button>
           <button type="button" id="dbmTogglePrepBtn" class="outline-btn" title="Toggle Prepare Against opponent bar">🎯 Prepare</button>
           <div class="seg-tabs" id="dbmViewModeToggle" title="Switch between Card Grid and Compact Table">
@@ -538,7 +544,7 @@
           <button type="button" id="dbmBulkDeleteBtn" class="danger-btn" hidden title="Move checked databases to Recently Deleted (14 days)">🗑 Delete</button>
           <button type="button" id="dbmImportCenterBtn" class="keep-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database">📥 Import</button>
           <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync</button>
-          <button type="button" id="dbmAllFilterBtn" title="Search &amp; Filter across All or Selected Databases (Ctrl+F)"><svg><use href="#search"/></svg>Search</button>
+          <button type="button" id="dbmAllFilterBtn" title="Find games (Ctrl+F)"><svg><use href="#search"/></svg>Find games</button>
           <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
           <button type="button" id="dbmRefreshBtn" title="Refresh databases">↻</button>
           <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Board →</button>
@@ -546,7 +552,7 @@
       </div>
 
       <!-- Smart Home Dashboard (rendered for Layouts A, B, and compact strip for C) -->
-      <div id="dbmHomeDashboard" class="dbm-home-dash"></div>
+      <div id="dbmHomeDashboard" class="dbm-home-dash"><span role="status">Loading databases…</span></div>
 
       <div class="dbm-list-wrap" id="dbmListWrap">
         <table class="games-table dbm-table">
@@ -712,15 +718,17 @@
 <dialog id="filterDialog" class="dialog-compact">
   <form id="filterForm">
     <div class="dlg-head">
-      <h2>Search &amp; Filter (Ctrl+F)</h2>
+      <h2>Find games</h2>
       <div class="seg-tabs">
         <button type="button" class="seg-tab active" data-ftab="fields">Game Data</button>
         <button type="button" class="seg-tab" data-ftab="position">Position / FEN</button>
       </div>
     </div>
 
-    <label style="margin-top:6px">Search Scope
-      <select id="fScopeSelect"></select>
+    <label style="margin-top:6px">Search in
+      <input id="fScopeInput" type="search" list="fScopeOptions" autocomplete="off" required placeholder="Type a database name…">
+      <datalist id="fScopeOptions"></datalist>
+      <select id="fScopeSelect" hidden></select>
     </label>
 
     <div id="fTabFields">
@@ -728,6 +736,8 @@
         <label>White<input id="fWhite" type="text" placeholder="e.g. Carlsen"></label>
         <label>Black<input id="fBlack" type="text" placeholder="e.g. Caruana"></label>
       </div>
+      <label class="cbox"><input type="checkbox" id="fIgnoreColors"> Ignore colors <span>One player in either color, or both players in either order</span></label>
+      <details id="fMore"><summary>More filters</summary>
       <div class="grid-3">
         <label>Event<input id="fEvent" type="text" placeholder="Tata Steel"></label>
         <label>ECO<input id="fEco" type="text" maxlength="3" placeholder="B90"></label>
@@ -741,7 +751,7 @@
         </label>
       </div>
       <div class="grid-4">
-        <label>Min Elo<input id="fMinElo" type="number" min="0" max="3800" step="50" value="2400"></label>
+        <label>Min Elo<input id="fMinElo" type="number" min="0" max="3800" step="1" value="0"></label>
         <label>Min Yr<input id="fMinYear" type="number" min="1400" max="2030" placeholder="2018"></label>
         <label>Max Yr<input id="fMaxYear" type="number" min="1400" max="2030" placeholder="2026"></label>
         <label>Sort By
@@ -753,6 +763,7 @@
           </select>
         </label>
       </div>
+      </details>
     </div>
 
     <div id="fTabPosition" hidden>
@@ -791,9 +802,9 @@
 
     <p id="filterError" class="err-text" role="alert"></p>
     <footer style="margin-top:10px">
-      <button type="button" id="fResetBtn" style="margin-right:auto;border:1px solid var(--line)">Reset</button>
+      <button type="button" id="fResetBtn" style="margin-right:auto;border:1px solid var(--line)">Clear</button>
       <button type="button" data-close>Cancel</button>
-      <button type="submit" class="primary">Search</button>
+      <button type="submit" class="primary">Find games</button>
     </footer>
   </form>
 </dialog>
@@ -1212,11 +1223,11 @@
       </label>
 
       <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Databases &amp; Prepare Against</div>
-      <label style="margin:2px 0 0">Databases Home Layout
+      <label style="margin:2px 0 0">Database layout
         <select id="gsHomeLayout">
-          <option value="A">Option A — Dashboard Home (Cards + Quick Prep)</option>
-          <option value="B">Option B — Modern Tiles + Right Activity Rail</option>
-          <option value="C">Option C — Compact List + Collapsible Preview</option>
+          <option value="A">A — Detailed · folders, cards and quick prep</option>
+          <option value="B">B — Compact · quick access and pins</option>
+          <option value="C">C — Table with collapsible preview</option>
         </select>
       </label>
       <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:2px 0 0;cursor:pointer">
@@ -1487,5 +1498,46 @@
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
-</body>
+<script>
+// The desktop preview already covers boot. Only standalone pages need a shell frame.
+window.talonReady = new Promise((resolve, reject) => {
+  let home = true;
+  try { home = (sessionStorage.getItem('chessCloudActiveView') || 'databases') === 'databases'; } catch {}
+  const start = () => {
+    const scripts = document.querySelectorAll('link[rel="preload"][as="script"]');
+    for (const link of scripts) {
+      const script = document.createElement('script');
+      script.async = false; // Chess, Study, app, then engine controls, in order.
+      script.src = link.href;
+      script.onerror = () => reject(new Error('Could not load ' + link.href));
+      if (link === scripts[scripts.length - 1]) script.onload = resolve;
+      document.head.appendChild(script);
+    }
+  };
+  if (!home) return start();
+  document.body.inert = true;
+  for (const id of ['workspace', 'paneToggles', 'boardTopTools']) document.getElementById(id).hidden = true;
+  document.getElementById('databasesView').hidden = false;
+  try {
+    const settings = JSON.parse(localStorage.getItem('chess-cloud-cfg-v1') || '{}');
+    document.getElementById('databasesView').dataset.homeLayout = settings.homeLayout || 'A';
+  } catch {}
+  if (window.__talonNativeStartup) return start();
+  // A minimized WebView may suspend animation frames. Whichever fires first owns boot.
+  const frame = requestAnimationFrame(() => {
+    clearTimeout(fallback);
+    setTimeout(start, 0);
+  });
+  const fallback = setTimeout(() => {
+    cancelAnimationFrame(frame);
+    start();
+  }, 100);
+});
+window.talonReady.then(() => { document.body.inert = false; }, error => {
+  document.body.textContent = 'Talon could not load its interface. Please reopen the application.';
+  document.body.inert = false;
+  console.error(error);
+});
+</script>
+<script src=/dossier.js></script></body>
 </html>

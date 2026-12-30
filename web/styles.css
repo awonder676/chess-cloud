@@ -1804,25 +1804,40 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 }
 .home-dbc-actions button:hover { color: var(--ice); border-color: var(--accent); background: var(--accent-soft); }
 
-/* Layout B: 2-Column Tiles + Right Activity Rail */
-.home-b-split {
-  display: grid; grid-template-columns: 1fr 290px; gap: 14px; align-items: start;
-}
-@media (max-width: 980px) {
-  .home-b-split { grid-template-columns: 1fr; }
-}
-.home-b-left { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.home-b-rail {
-  display: flex; flex-direction: column; gap: 12px; padding: 12px; border-radius: 9px;
-  background: var(--panel); border: 1px solid var(--line);
-}
-.home-rail-list { display: flex; flex-direction: column; gap: 4px; }
-.home-rail-item {
-  display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 6px;
-  text-align: left; font-size: 12px; color: var(--ice); background: transparent;
-}
-.home-rail-item:hover { background: var(--lift); }
-.home-rail-item .sub { font-size: 10.5px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+/* Compact database library */
+#databasesView[data-home-layout="B"]:not(.db-opened) :is(#dbmSidebar,#dbmSidebarResizer,#dbmSidebarExpandBtn,#dbmViewModeToggle,#dbmFocusSmallBtn){display:none}
+#databasesView[data-home-layout="B"] .dbm-home-dash { padding: 16px max(14px, (100% - 1060px)/2); }
+.library-tabs { display:flex; gap:4px; margin-bottom:10px; }
+.library-tabs button { color:var(--muted); border:1px solid transparent; background:none; }
+.library-tabs button.active { color:var(--ice); border-color:var(--line); background:var(--accent-soft); }
+.library-table { width:100%; border-collapse:collapse; table-layout:fixed; }
+.library-table :is(th,td) { padding:6px 10px; border-bottom:1px solid var(--line); text-align:left; }
+.library-table th { color:var(--muted); font-size:12px; background:var(--panel); }
+.library-table th:first-child { width:44px; }
+.library-table th:nth-child(n+3) { width:16%; }
+.library-table :is(td,th):nth-child(4) { text-align:right; font-variant-numeric:tabular-nums; }
+.library-table tbody tr { cursor:pointer; }
+.library-table tbody tr:hover { background:var(--accent-soft); }
+.library-table button { padding:3px; color:inherit; background:none; border:none; text-align:left; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.library-table td:first-child button { color:var(--gold); font-size:16px; }
+.library-table small { display:block; color:var(--muted); overflow-wrap:anywhere; }
+.library-count { margin:12px 0; color:var(--muted); }
+#findPlayerGames { color:var(--mint); }
+#filterDialog { width:min(94vw,550px); padding:20px; }
+#filterDialog h2 { font-size:18px; }
+#filterDialog label { margin-top:12px; }
+#filterDialog :is(input,select) { border-radius:5px; padding:8px; }
+#filterDialog .cbox { display:flex; align-items:center; gap:7px; cursor:pointer; }
+#filterDialog .cbox input { width:auto; margin:0; }
+#filterDialog details { border-block:1px solid var(--line); padding:10px 0; margin:14px 0; }
+#filterDialog summary { cursor:pointer; color:var(--muted); font-weight:600; }
+#filterDialog #fScopeInput { width:100%; }
+#filterDialog #fScopeSelect { display:none; }
+#filterDialog #filterError:empty { display:none; }
+#filterDialog footer { display:flex; gap:8px; justify-content:flex-end; }
+#filterDialog :is(#fWhite,#fBlack) { font-size:15px; }
+#filterDialog #fTabFields > .grid-2 label { font-weight:600; color:var(--ice); }
+
 
 /* Layout C Compact Strip */
 .home-c-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -1849,14 +1864,13 @@ body[data-theme="light"] .prep-chips-bar { background: #f8f9fb; }
 body[data-theme="light"] .prep-chip { background: #dbeafe; border-color: #93c5fd; color: #1e3a8a; }
 body[data-theme="light"] .home-recent-card,
 body[data-theme="light"] .home-db-card,
-body[data-theme="light"] .home-b-rail,
 body[data-theme="light"] .home-c-pill { background: #ffffff; border-color: #d1d5db; color: #111827; }
 body[data-theme="light"] .home-recent-card:hover,
 body[data-theme="light"] .home-db-card:hover { background: #f8fafc; border-color: #2563eb; }
 body[data-theme="light"] .home-dbc-name,
 body[data-theme="light"] .home-rc-top,
 body[data-theme="light"] .home-qp-title,
-body[data-theme="light"] .home-rail-item { color: #111827; }
+body[data-theme="light"] .library-table { color: #111827; }
 body[data-theme="light"] .home-dbc-actions button,
 body[data-theme="light"] .home-qp-btn,
 body[data-theme="light"] .dbm-players-wrap .prep-mini-btn { background: #f3f4f6; border-color: #cbd2dc; color: #1f2937; }

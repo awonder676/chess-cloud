@@ -133,8 +133,47 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     }
   }
 
-  // Wait briefly for initial DOM setup
-  await new Promise(r => setTimeout(r, 100));
+  await window.talonReady;
+  await test('Startup binds the library and board controls before accepting input', () => {
+    assert(!document.body.inert, 'Startup left controls locked');
+    assert(!$('databasesView').hidden && $('workspace').hidden, 'Expected the home page first');
+    assert(typeof $('dbmOpenBoardBtn').onclick === 'function', 'Board navigation missing');
+    assert(typeof window.Chess === 'function' || typeof Chess === 'function', 'Chess missing');
+  });
+
+  await test('A late library refresh cannot overwrite a newer one or reopen a hidden home page', async () => {
+    const original = window.fetch;
+    const pending = [];
+    window.fetch = (url, options) => {
+      if (String(url).endsWith('/api/mywork/tree')) {
+        return new Promise(resolve => pending.push(name => resolve(new Response(JSON.stringify({
+          nodes: [{ kind: 'file', name, path: name, games: 10 }]
+        })))));
+      }
+      return original(url, options);
+    };
+    try {
+      const first = loadDatabasesWindow();
+      const second = loadDatabasesWindow();
+      assert(pending.length === 2, 'Library requests were not started');
+      pending[1]('latest.pgn');
+      await second;
+      assert($('dbmHomeDashboard').textContent.includes('latest'), 'New library missing');
+      pending[0]('stale.pgn');
+      await first;
+      assert(!$('dbmHomeDashboard').textContent.includes('stale'), 'Older result replaced the library');
+      const late = loadDatabasesWindow();
+      $('dbmOpenBoardBtn').click();
+      pending[2]('hidden.pgn');
+      await late;
+      assert($('databasesView').hidden && !$('workspace').hidden, 'Board lost focus');
+      assert($('board').children.length === 64, 'Board squares missing');
+      assert(!$('dbmHomeDashboard').textContent.includes('hidden.pgn'), 'Hidden library updated');
+    } finally {
+      window.fetch = original;
+      switchMainView('databases');
+    }
+  });
 
   // TEST 1: openGameInTab with explicit non-first index #5 preserves index 5 & fingerprint on save
   await test('openGameInTab preserves non-first gameIndex #5 and saves to index 5', async () => {
@@ -331,6 +370,17 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(boards.length === 1, `Expected 1 board, got ${boards.length}`);
   });
 
+  await test('Ctrl+N opens one board and consumes repeated presses', async () => {
+    const previous = activeBoardId;
+    const count = boards.length;
+    for (const repeat of [false, true]) {
+      const event = new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, repeat, cancelable: true, bubbles: true });
+      $('addBoardTabBtn').dispatchEvent(event);
+      assert(event.defaultPrevented, 'Ctrl+N reached the browser default');
+    }
+    assert(boards.length === count + 1 && activeBoardId !== previous, 'Expected one new active board');
+  });
+
   // TEST 8: Hash size and Max Games inputs pass HTML5 validation for standard values
   await test('Engine hash and online sync numeric inputs pass HTML5 step validation', async () => {
     const checks = [
@@ -428,9 +478,7 @@ $webUri = 'file:///' + ($webDir -replace '\\', '/') + '/'
 $baseTag = "<base href=`"$webUri`">"
 $testHtml = $indexHtml -replace '<head>', ("<head>`n  " + $baseTag + "`n" + $preScript)
 $testHtml = $testHtml -replace 'href="/styles\.css(?:\?[^"]*)?"', 'href="styles.css"'
-$testHtml = $testHtml -replace 'src="/chess\.js(?:\?[^"]*)?"', 'src="chess.js"'
-$testHtml = $testHtml -replace 'src="/study\.js(?:\?[^"]*)?"', 'src="study.js"'
-$testHtml = $testHtml -replace 'src="/app\.js(?:\?[^"]*)?"', 'src="app.js"'
+$testHtml = $testHtml -replace 'href="/(chess|study|app|engines)\.js(?:\?[^"]*)?"', 'href="$1.js"'
 $testHtml = $testHtml -replace '</body>', ($postScript + "`n</body>")
 
 $tmpHtml = Join-Path ([System.IO.Path]::GetTempPath()) ("talon_p8_test_" + [System.Diagnostics.Process]::GetCurrentProcess().Id + ".html")
@@ -441,13 +489,13 @@ $errFile = [System.IO.Path]::GetTempFileName()
 New-Item -ItemType Directory -Path $tmpProfile -Force | Out-Null
 
 try {
-    $url = 'file:///' + ($tmpHtml -replace '\\', '/')
+    $url = ([uri]$tmpHtml).AbsoluteUri
     $argsList = @(
         '--headless=new',
         '--disable-gpu',
         '--no-sandbox',
         '--allow-file-access-from-files',
-        "--user-data-dir=$tmpProfile",
+        "--user-data-dir=`"$tmpProfile`"",
         '--dump-dom',
         '--virtual-time-budget=3000',
         $url

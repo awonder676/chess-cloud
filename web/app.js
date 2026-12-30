@@ -124,9 +124,9 @@ let engineMeta = { stockfish: {}, lc0: {} };
 let timerTick = null;
 let timerState = { enabled: false, remaining_seconds: null, warning_active: false };
 
-// --- Database Filter State (Default: Elite ≥2400, Human/Rapid/ICCF, Online & Blitz & Engine off, FICS always removed) ---
+// --- Database Filter State (Default: Elite ≥2400, Classical/Rapid/ICCF, Online & Blitz & Engine off, FICS always removed) ---
 let dbFilters = {
-  human: 'include',
+  classical: 'include',
   engine: 'exclude',
   blitz: 'exclude',
   rapid: 'include',
@@ -3818,6 +3818,7 @@ for (const b of document.querySelectorAll('.pane-close[data-pane-hide]')) {
 
 // --- Top-Level View Switcher (Board vs ChessBase-style Databases Window) ---
 function switchMainView(view, skipDbListReload = false) {
+  let libraryLoad;
   const isDb = view === 'databases';
   try { sessionStorage.setItem('chessCloudActiveView', isDb ? 'databases' : 'board'); } catch {}
   $('workspace').hidden = isDb;
@@ -3827,7 +3828,7 @@ function switchMainView(view, skipDbListReload = false) {
   if ($('viewBoardBtn')) $('viewBoardBtn').classList.toggle('active', !isDb);
   if ($('viewDbBtn')) $('viewDbBtn').classList.toggle('active', isDb);
   if (isDb) {
-    if (!skipDbListReload) loadDatabasesWindow();
+    if (!skipDbListReload) libraryLoad = loadDatabasesWindow();
   } else {
     if (!boards.length) {
       createNewBoardTab('Board 1', true);
@@ -3841,6 +3842,7 @@ function switchMainView(view, skipDbListReload = false) {
     applySplits();
   }
   renderBoardsBar();
+  return libraryLoad;
 }
 if ($('viewBoardBtn')) $('viewBoardBtn').onclick = () => switchMainView('board');
 if ($('viewDbBtn')) $('viewDbBtn').onclick = () => {
@@ -5186,21 +5188,19 @@ function togglePinDb(dbKey, title) {
   loadDatabasesWindow();
 }
 
+let dbmLoadGeneration = 0;
 async function loadDatabasesWindow() {
-  renderMiniBoard(Chess.START_FEN);
   const sideEl = $('dbmFolderTree');
   const listEl = $('dbmDbList');
-  let refCount = 0;
-  try {
-    const st = await bridgeFetch('/api/db/status');
-    refCount = st.total_games || 0;
-  } catch {}
-
-  let mwNodes = [];
-  try {
-    const mw = await bridgeFetch('/api/mywork/tree');
-    mwNodes = mw.nodes || [];
-  } catch {}
+  const request = ++dbmLoadGeneration;
+  const [status, tree] = await Promise.all([
+    bridgeFetch('/api/db/status').catch(() => null),
+    bridgeFetch('/api/mywork/tree').catch(() => null),
+  ]);
+  if (request !== dbmLoadGeneration || $('databasesView').hidden) return;
+  renderMiniBoard(Chess.START_FEN);
+  const refCount = status?.total_games || 0;
+  const mwNodes = tree?.nodes || [];
 
   const mwFiles = [];
   const folders = [];
@@ -5227,6 +5227,7 @@ async function loadDatabasesWindow() {
     const tr = await bridgeFetch('/api/mywork/trash');
     trashItems = tr.items || [];
   } catch {}
+  if (request !== dbmLoadGeneration || $('databasesView').hidden) return;
   const hasRefIndex = refCount > 0;
   const refTitle = getRefDbLabel(refCount);
   if (cachedDbCatalog) {
@@ -5829,7 +5830,7 @@ async function loadDatabasesWindow() {
     return true;
   });
 
-  const canFocusFilter = dbmActiveSource === 'baza' && Boolean(cfg.hideSmallDbs);
+  const canFocusFilter = cfg.homeLayout !== 'B' && dbmActiveSource === 'baza' && Boolean(cfg.hideSmallDbs);
   const smallHiddenCount = baseMw.filter(f => !pinnedSet.has(f.path) && (f.games || 0) < 5).length;
   const filteredMw = (canFocusFilter && smallHiddenCount > 0 && smallHiddenCount < baseMw.length)
     ? baseMw.filter(f => pinnedSet.has(f.path) || (f.games || 0) >= 5)
@@ -5906,8 +5907,8 @@ async function loadDatabasesWindow() {
       dashDbs.push({
         key: f.path,
         title: t,
-        games: f.games || 1,
-        gamesStr: (f.games || 1).toLocaleString(),
+        games: f.games ?? 0,
+        gamesStr: (f.games ?? 0).toLocaleString(),
         sizeStr: formatBytesShort(f.size_bytes),
         modStr: formatShortDate(f.modified_ms),
         fmt: 'PGN',
@@ -5930,6 +5931,8 @@ async function loadDatabasesWindow() {
       openDbByKey,
       labelForDbKey,
     });
+    // A library without a reference index legitimately has no DB status.
+    return Boolean(tree);
   }
 }
 
@@ -5953,6 +5956,7 @@ async function loadBazaPreview() {
       sort: activeDbFilter.sort || 'relevance',
     });
     if (player) q.set('player', player);
+    if (activeDbFilter.ignoreColors) q.set('ignore_colors', 'true');
     if (activeDbFilter.white) q.set('white', activeDbFilter.white);
     if (activeDbFilter.black) q.set('black', activeDbFilter.black);
     if (ev) q.set('event', ev);
@@ -6542,34 +6546,34 @@ function renderSetupBoard() {
 }
 
 function populateFilterScopes() {
-  const sel = $('fScopeSelect');
-  if (!sel) return;
-  const isDbOpened = $('databasesView')?.classList.contains('db-opened') && mainView === 'databases';
-  const opts = [];
+  const opened = !$('databasesView').hidden && $('databasesView').classList.contains('db-opened');
   const hasRef = Boolean(cachedDbCatalog?.hasRefIndex);
-  const refLbl = getRefDbLabel();
-  if (isDbOpened && dbmCurrentMyWorkPath) {
-    opts.push({ value: 'current', label: `This DB: ${dbmCurrentMyWorkPath}` });
-    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
-    if (hasRef) opts.push({ value: 'baza', label: refLbl });
-  } else if (isDbOpened && !dbmCurrentMyWorkPath) {
-    if (hasRef) opts.push({ value: 'baza', label: `This DB: ${refLbl}` });
-    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
-  } else {
-    if (dbmSelectedDbs.size > 0) {
-      opts.push({ value: 'selected', label: `Selected Databases (${dbmSelectedDbs.size} checked)` });
-    }
-    opts.push({ value: 'all', label: hasRef ? `All Databases (${getRefDbShortLabel()} + MyWork)` : 'All Databases (MyWork)' });
-    opts.push({ value: 'all-mywork', label: `All MyWork PGNs (${dbmAllMyWorkPaths.length || 'all'})` });
-    if (hasRef) opts.push({ value: 'baza', label: refLbl });
+  const opts = [new Option('My Work (' + dbmAllMyWorkPaths.length + ' PGNs)', 'all-mywork')];
+  if (hasRef) {
+    opts.push(new Option('Reference · ' + getRefDbLabel(), 'baza'));
+    opts.push(new Option('All databases including reference', 'all'));
   }
-  sel.innerHTML = opts.map(o => `<option value="${escHtml(o.value)}">${escHtml(o.label)}</option>`).join('');
-  sel.value = opts[0].value;
+  if (dbmSelectedDbs.size) opts.push(new Option('Selected databases (' + dbmSelectedDbs.size + ')', 'selected'));
+  for (const path of dbmAllMyWorkPaths) opts.push(new Option(path, 'path:' + path));
+  const selected = opened ? (dbmCurrentMyWorkPath ? 'path:' + dbmCurrentMyWorkPath : 'baza')
+    : dbmSelectedDbs.size ? 'selected' : 'all-mywork';
+  const select = $('fScopeSelect');
+  select.replaceChildren(...opts);
+  select.value = opts.some(o => o.value === selected) ? selected : 'all-mywork';
+  $('fScopeOptions').replaceChildren(...opts.map(o => new Option(o.text, o.text)));
+  $('fScopeInput').value = select.selectedOptions[0].text;
 }
 
+$('fScopeInput').onfocus = e => e.target.select();
+$('fScopeInput').oninput = e => e.target.setCustomValidity('');
+
 function matchesGameDataFilter(g, f) {
-  if (f.white && !String(g.white || '').toLowerCase().includes(f.white.toLowerCase())) return false;
-  if (f.black && !String(g.black || '').toLowerCase().includes(f.black.toLowerCase())) return false;
+  const white = String(g.white || '').toLowerCase();
+  const black = String(g.black || '').toLowerCase();
+  const first = f.white.toLowerCase();
+  const second = f.black.toLowerCase();
+  const direct = white.includes(first) && black.includes(second);
+  if (!direct && !(f.ignoreColors && black.includes(first) && white.includes(second))) return false;
   if (f.event && !String(g.event || '').toLowerCase().includes(f.event.toLowerCase())) return false;
   if (f.eco && !String(g.eco || '').toUpperCase().startsWith(f.eco.toUpperCase())) return false;
   if (f.result && f.result !== 'any' && String(g.result || '') !== f.result) return false;
@@ -6584,30 +6588,42 @@ function matchesGameDataFilter(g, f) {
   return true;
 }
 
-async function fetchMyWorkGamesForPath(relPath) {
+async function fetchMyWorkGamesForPath(relPath, signal) {
   if (myWorkGamesCache.has(relPath)) return myWorkGamesCache.get(relPath);
-  const data = await bridgeFetch(`/api/mywork/games?path=${encodeURIComponent(relPath)}`);
+  const data = await bridgeFetch(`/api/mywork/games?path=${encodeURIComponent(relPath)}`, { signal });
   const games = data.games || [];
   putMyWorkGamesCache(relPath, games);
   return games;
 }
 
-function openFilterDialog() {
+async function openFilterDialog(player = '') {
+  if (typeof player !== 'string') player = '';
+  if ($('filterDialog').open) return;
   $('filterError').textContent = '';
+  $('fScopeInput').setCustomValidity('');
+  if ($('databasesView').hidden || (!cachedDbCatalog.fetchedAt && !dbmAllMyWorkPaths.length)) {
+    const catalog = await fetchDbCatalog();
+    if ($('filterDialog').open) return;
+    dbmAllMyWorkPaths = catalog.mwFiles.map(file => file.path);
+  }
   populateFilterScopes();
-  $('fWhite').value = activeDbFilter.white || '';
-  $('fBlack').value = activeDbFilter.black || '';
-  $('fEvent').value = activeDbFilter.event || '';
-  $('fEco').value = activeDbFilter.eco || '';
-  const isMyWorkScope = ['current', 'all-mywork', 'selected'].includes($('fScopeSelect')?.value) && (dbmCurrentMyWorkPath || !dbmSelectedDbs.has('baza'));
-  $('fMinElo').value = isMyWorkScope ? 0 : (activeDbFilter.minElo || 0);
-  $('fMinYear').value = activeDbFilter.minYear || '';
-  $('fMaxYear').value = activeDbFilter.maxYear || '';
-  $('fResult').value = activeDbFilter.result || 'any';
+  $('fWhite').value = player || activeDbFilter.white || '';
+  $('fIgnoreColors').checked = !!player || !!activeDbFilter.ignoreColors;
+  $('fBlack').value = player ? '' : activeDbFilter.black || '';
+  $('fEvent').value = player ? '' : activeDbFilter.event || '';
+  $('fEco').value = player ? '' : activeDbFilter.eco || '';
+  $('fMinElo').value = 0;
+  $('fMinYear').value = player ? '' : activeDbFilter.minYear || '';
+  $('fMaxYear').value = player ? '' : activeDbFilter.maxYear || '';
+  $('fResult').value = player ? 'any' : activeDbFilter.result || 'any';
   $('fSort').value = activeDbFilter.sort || 'relevance';
   renderSetupPalette();
   loadSetupFromFen(chess.fen());
+  document.querySelector('[data-ftab="fields"]').click();
+  $('fMore').open = Boolean($('fEvent').value || $('fEco').value || $('fMinYear').value || $('fMaxYear').value || $('fResult').value !== 'any');
   $('filterDialog').showModal();
+  $('fWhite').focus();
+  $('fWhite').select();
 }
 
 $('dbmFilterModalBtn').onclick = openFilterDialog;
@@ -6651,167 +6667,187 @@ $('fClearBoardBtn').onclick = () => {
   renderSetupBoard();
 };
 $('fResetBtn').onclick = () => {
-  activeDbFilter = { white: '', black: '', event: '', eco: '', result: 'any', minElo: 2400, minYear: 0, maxYear: 0, sort: 'relevance' };
-  $('dbmSearchPlayer').value = '';
-  $('dbmSearchEvent').value = '';
-  $('dbmEliteBtn').classList.add('active');
-  $('filterDialog').close();
-  if (dbmCurrentMyWorkPath) filterAndRenderMyWorkGames(true);
-  else loadBazaPreview();
+  $('filterForm').reset();
+  $('fMore').open = false;
+  $('fMinElo').value = 0;
+  $('filterError').textContent = '';
+  populateFilterScopes();
+  $('fScopeInput').setCustomValidity('');
+  $('fWhite').focus();
 };
 
 $('filterForm').onsubmit = async e => {
   e.preventDefault();
   $('filterError').textContent = '';
   const isPos = !$('fTabPosition').hidden;
-  const scope = $('fScopeSelect')?.value || (dbmCurrentMyWorkPath ? 'current' : 'baza');
-  const openResultsPane = (title, rows, singleMwPath = null) => {
-    $('filterDialog').close();
-    switchMainView('databases');
-    $('databasesView')?.classList.add('db-opened');
-    if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
-    $('dbmPreviewTitle').textContent = title;
-    renderPreviewGamesRows(rows, singleMwPath, true);
-  };
+  const input = $('fScopeInput');
+  const term = input.value.trim().toLowerCase();
+  const options = [...$('fScopeSelect').options];
+  const found = options.find(o => o.text.toLowerCase() === term);
+  const matches = options.filter(o => o.text.toLowerCase().includes(term));
+  const choice = found || (matches.length === 1 && matches[0]);
+  if (!choice) {
+    input.setCustomValidity('Choose a database or a search scope from the list.');
+    input.reportValidity();
+    return;
+  }
+  const scope = choice.value;
+  const singlePath = scope.startsWith('path:') ? scope.slice(5) : null;
+  const dialog = $('filterDialog');
+  const submit = dialog.querySelector('[type="submit"]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  const request = new AbortController();
+  dialog.onclose = () => request.abort();
+  const status = $('filterError');
+  try {
+    const selectedKeys = new Set(dbmSelectedDbs);
+    const wantBaza = scope === 'baza' || scope === 'all' || (scope === 'selected' && selectedKeys.has('baza'));
+    const mwPaths = singlePath ? [singlePath] : scope === 'baza' ? [] : scope === 'selected'
+      ? [...selectedKeys].filter(k => k !== 'baza')
+      : dbmAllMyWorkPaths.slice();
+    if (!mwPaths.length && !wantBaza) {
+      status.textContent = 'No PGNs in this scope. Choose another database or import a PGN.';
+      return;
+    }
+    const openResultsPane = (title, rows, singleMwPath = null) => {
+      if (request.signal.aborted || !dialog.open) return;
+      $('filterDialog').close();
+      ++dbmPreviewSeq;
+      switchMainView('databases', true);
+      $('dbmSearchPlayer').value = '';
+      $('dbmSearchEvent').value = '';
+      dbmCurrentMyWorkPath = singleMwPath;
+      dbmCurrentMyWorkGames = singleMwPath ? myWorkGamesCache.get(singleMwPath) || [] : [];
+      openDatabaseFullView();
+      $('dbmPreviewTitle').textContent = title;
+      renderPreviewGamesRows(rows, singleMwPath, true);
+    };
 
-  if (isPos) {
-    const fen = $('fFenInput').value.trim();
-    if (!fen) { $('filterError').textContent = 'Enter a FEN or set up a position.'; return; }
-    try {
-      const wantBaza = scope === 'baza' || scope === 'all' || (scope === 'selected' && dbmSelectedDbs.has('baza'));
-      const wantMyWork = scope === 'current' || scope === 'all-mywork' || scope === 'all'
-        || (scope === 'selected' && [...dbmSelectedDbs].some(k => k !== 'baza'));
+    if (isPos) {
+      const fen = $('fFenInput').value.trim();
+      if (!fen) { $('filterError').textContent = 'Enter a FEN or set up a position.'; return; }
+      try {
 
-      const rows = [];
-      let totalBaza = 0;
-      let bazaMs = 0;
+        const rows = [];
+        let totalBaza = 0;
+        let bazaMs = 0;
 
-      if (wantMyWork) {
-        const data = await bridgeFetch(`/api/mywork/search?fen=${encodeURIComponent(fen)}`);
-        let hits = data.hits || [];
-        if (scope === 'current' && dbmCurrentMyWorkPath) {
-          hits = hits.filter(h => h.path === dbmCurrentMyWorkPath);
-        } else if (scope === 'selected') {
-          hits = hits.filter(h => dbmSelectedDbs.has(h.path));
+        if (mwPaths.length) {
+          const q = new URLSearchParams({ fen });
+          if (singlePath) q.set('path', singlePath);
+          const data = await bridgeFetch('/api/mywork/search?' + q, { signal: request.signal });
+          for (const h of data.hits || []) {
+            if (scope === 'selected' && !selectedKeys.has(h.path)) continue;
+            rows.push({
+              index: h.game_index,
+              white: h.white || h.name,
+              black: h.black || (h.next_move ? `→ ${h.next_move}` : ''),
+              white_elo: 0,
+              black_elo: 0,
+              result: '*',
+              moves: Math.ceil((h.ply || 0) / 2),
+              eco: '',
+              event: singlePath ? `#${(h.game_index || 0) + 1}` : `${h.path} (#${(h.game_index || 0) + 1})`,
+              year: '',
+              _myworkPath: h.path,
+            });
+          }
         }
-        for (const h of hits) {
-          rows.push({
-            index: h.game_index,
-            white: h.white || h.name,
-            black: h.black || (h.next_move ? `→ ${h.next_move}` : ''),
-            white_elo: 0,
-            black_elo: 0,
-            result: '*',
-            moves: Math.ceil((h.ply || 0) / 2),
-            eco: '',
-            event: scope === 'current' ? `#${(h.game_index || 0) + 1}` : `${h.path} (#${(h.game_index || 0) + 1})`,
-            year: '',
-            _myworkPath: h.path,
+
+        if (wantBaza) {
+          const q = new URLSearchParams({
+            fen,
+            min_elo: String(Number($('fMinElo').value) || 0),
+            exclude: 'fics',
+            limit: '80',
           });
+          const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`, { signal: request.signal });
+          totalBaza = data.matched_games || 0;
+          bazaMs = data.elapsed_ms || 0;
+          for (const g of (data.games || [])) rows.push(g);
+        }
+
+        if (request.signal.aborted || !dialog.open) return;
+        const scopeLabel = choice.text;
+        const extra = wantBaza ? ` · ${getRefDbShortLabel()} ${totalBaza.toLocaleString()} (${bazaMs.toFixed(1)}ms)` : '';
+        openResultsPane(`Position Search [${scopeLabel}]: ${rows.length.toLocaleString()} game${rows.length === 1 ? '' : 's'}${extra}`, rows, singlePath);
+        toast(`Found ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'} in ${scopeLabel}`);
+      } catch (err) {
+        if (!request.signal.aborted) status.textContent = err.message;
+      }
+      return;
+    }
+
+    const filter = {
+      ignoreColors: $('fIgnoreColors').checked,
+      white: $('fWhite').value.trim(),
+      black: $('fBlack').value.trim(),
+      event: $('fEvent').value.trim(),
+      eco: $('fEco').value.trim().toUpperCase(),
+      result: $('fResult').value,
+      minElo: Number($('fMinElo').value) || 0,
+      minYear: Number($('fMinYear').value) || 0,
+      maxYear: Number($('fMaxYear').value) || 0,
+      sort: $('fSort').value,
+    };
+
+    try {
+      const rows = [];
+      let referenceTotal = 0;
+      let referenceShown = 0;
+      let completed = 0;
+      for (const p of mwPaths) {
+        if (request.signal.aborted) return;
+        status.textContent = 'Searching ' + (++completed) + ' of ' + mwPaths.length + '…';
+        try {
+          const list = await fetchMyWorkGamesForPath(p, request.signal);
+          for (const g of list) {
+            if (matchesGameDataFilter(g, filter)) {
+              rows.push({ ...g, _myworkPath: p, event: g.event && g.event !== '?' ? `${g.event} · ${p}` : p });
+            }
+          }
+        } catch (err) {
+          throw new Error(p + ': ' + err.message);
         }
       }
 
       if (wantBaza) {
+        if (request.signal.aborted) return;
+        status.textContent = 'Searching reference database…';
         const q = new URLSearchParams({
-          fen,
-          min_elo: String(Number($('fMinElo').value) || 0),
-          exclude: 'fics',
-          limit: '80',
+          limit: '200',
+          min_elo: String(filter.minElo || 0),
+          sort: filter.sort || 'relevance',
         });
-        const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`);
-        totalBaza = data.matched_games || 0;
-        bazaMs = data.elapsed_ms || 0;
+        if (filter.ignoreColors) q.set('ignore_colors', 'true');
+        if (filter.white) q.set('white', filter.white);
+        if (filter.black) q.set('black', filter.black);
+        if (filter.event) q.set('event', filter.event);
+        if (filter.eco) q.set('eco', filter.eco);
+        if (filter.result && filter.result !== 'any') q.set('result', filter.result);
+        if (filter.minYear) q.set('min_year', String(filter.minYear));
+        if (filter.maxYear) q.set('max_year', String(filter.maxYear));
+        const data = await bridgeFetch(`/api/db/browse?${q.toString()}`, { signal: request.signal });
+        referenceShown = data.games?.length || 0;
+        referenceTotal = data.matched_games ?? referenceShown;
         for (const g of (data.games || [])) rows.push(g);
       }
 
-      const scopeLabel = scope === 'current' ? dbmCurrentMyWorkPath
-        : scope === 'selected' ? `Selected DBs (${dbmSelectedDbs.size})`
-        : scope === 'all' ? 'All Databases'
-        : scope === 'all-mywork' ? 'All MyWork'
-        : getRefDbLabel();
-      const extra = wantBaza ? ` · ${getRefDbShortLabel()} ${totalBaza.toLocaleString()} (${bazaMs.toFixed(1)}ms)` : '';
-      openResultsPane(`Position Search [${scopeLabel}]: ${rows.length.toLocaleString()} game${rows.length === 1 ? '' : 's'}${extra}`, rows, scope === 'current' ? dbmCurrentMyWorkPath : null);
-      toast(`Found ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'} in ${scopeLabel}`);
+      if (request.signal.aborted || !dialog.open) return;
+      activeDbFilter = filter;
+      $('dbmEliteBtn').classList.toggle('active', filter.minElo >= 2400);
+      const scopeLabel = choice.text;
+      const summary = referenceTotal > referenceShown
+        ? ' · showing ' + referenceShown + ' of ' + referenceTotal.toLocaleString() + ' reference matches' : '';
+      openResultsPane(`Search [${scopeLabel}]: ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'}${summary}`, rows, singlePath);
+      toast(`Showing ${rows.length.toLocaleString()} matching games in ${scopeLabel}`);
     } catch (err) {
-      $('filterError').textContent = err.message;
+      if (!request.signal.aborted) status.textContent = err.message;
     }
-    return;
-  }
-
-  activeDbFilter = {
-    white: $('fWhite').value.trim(),
-    black: $('fBlack').value.trim(),
-    event: $('fEvent').value.trim(),
-    eco: $('fEco').value.trim().toUpperCase(),
-    result: $('fResult').value,
-    minElo: Number($('fMinElo').value) || 0,
-    minYear: Number($('fMinYear').value) || 0,
-    maxYear: Number($('fMaxYear').value) || 0,
-    sort: $('fSort').value,
-  };
-
-  if (scope === 'current' && dbmCurrentMyWorkPath) {
-    const games = dbmCurrentMyWorkGames.length ? dbmCurrentMyWorkGames : await fetchMyWorkGamesForPath(dbmCurrentMyWorkPath);
-    const matched = games.filter(g => matchesGameDataFilter(g, activeDbFilter));
-    openResultsPane(`${dbmCurrentMyWorkPath} · ${matched.length.toLocaleString()} / ${games.length.toLocaleString()} filtered`, matched, dbmCurrentMyWorkPath);
-    toast(`Filtered ${matched.length.toLocaleString()} games in ${dbmCurrentMyWorkPath}`);
-    return;
-  }
-
-  if (scope === 'baza') {
-    $('dbmEliteBtn').classList.toggle('active', activeDbFilter.minElo >= 2400);
-    $('filterDialog').close();
-    switchMainView('databases');
-    $('databasesView')?.classList.add('db-opened');
-    if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
-    loadBazaPreview();
-    return;
-  }
-
-  // Multi-database Game Data search ('selected' | 'all' | 'all-mywork')
-  try {
-    const wantBaza = scope === 'all' || (scope === 'selected' && dbmSelectedDbs.has('baza'));
-    const mwPaths = scope === 'selected'
-      ? [...dbmSelectedDbs].filter(k => k !== 'baza')
-      : dbmAllMyWorkPaths.slice();
-
-    const rows = [];
-    for (const p of mwPaths) {
-      try {
-        const list = await fetchMyWorkGamesForPath(p);
-        for (const g of list) {
-          if (matchesGameDataFilter(g, activeDbFilter)) {
-            rows.push({ ...g, _myworkPath: p, event: g.event && g.event !== '?' ? `${g.event} · ${p}` : p });
-          }
-        }
-      } catch {}
-    }
-
-    if (wantBaza) {
-      const q = new URLSearchParams({
-        limit: '80',
-        min_elo: String(activeDbFilter.minElo || 0),
-        exclude: 'fics,online',
-        sort: activeDbFilter.sort || 'relevance',
-      });
-      if (activeDbFilter.white) q.set('white', activeDbFilter.white);
-      if (activeDbFilter.black) q.set('black', activeDbFilter.black);
-      if (activeDbFilter.event) q.set('event', activeDbFilter.event);
-      if (activeDbFilter.eco) q.set('eco', activeDbFilter.eco);
-      if (activeDbFilter.result && activeDbFilter.result !== 'any') q.set('result', activeDbFilter.result);
-      if (activeDbFilter.minYear) q.set('min_year', String(activeDbFilter.minYear));
-      if (activeDbFilter.maxYear) q.set('max_year', String(activeDbFilter.maxYear));
-      const data = await bridgeFetch(`/api/db/browse?${q.toString()}`);
-      for (const g of (data.games || [])) rows.push(g);
-    }
-
-    const scopeLabel = scope === 'selected' ? `Selected DBs (${dbmSelectedDbs.size})`
-      : scope === 'all' ? 'All Databases'
-      : `All MyWork (${mwPaths.length})`;
-    openResultsPane(`Search [${scopeLabel}]: ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'}`, rows, null);
-    toast(`Found ${rows.length.toLocaleString()} matching games in ${scopeLabel}`);
-  } catch (err) {
-    $('filterError').textContent = err.message;
+  } finally {
+    submit.disabled = false;
+    dialog.onclose = null;
   }
 };
 
@@ -7837,14 +7873,19 @@ $('downloadPgnBtn').onclick = () => {
   URL.revokeObjectURL(a.href);
 };
 
-$('addBoardTabBtn').onclick = () => {
+function openNewBoard() {
   createNewBoardTab();
   switchMainView('board');
-};
-$('newBtn').onclick = () => {
-  createNewBoardTab();
-  switchMainView('board');
-};
+}
+
+$('addBoardTabBtn').onclick = openNewBoard;
+$('newBtn').onclick = openNewBoard;
+
+document.addEventListener('keydown', e => {
+  if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== 'n') return;
+  e.preventDefault();
+  if (!e.repeat && !document.querySelector('dialog[open]')) openNewBoard();
+}, true);
 
 // NAG buttons & comment form
 for (const b of document.querySelectorAll('.nags button[data-nag]')) {
@@ -11698,10 +11739,19 @@ if ($('dbmTogglePrepBtn')) {
     loadDatabasesWindow();
   };
 }
+$('dbmQuickFilterInput').onkeydown = e => {
+  if (e.key === 'Enter' && homeFilterQuery.trim()) {
+    e.preventDefault();
+    openFilterDialog(homeFilterQuery.trim());
+  }
+};
+$('findPlayerGames').onclick = () => openFilterDialog(homeFilterQuery.trim());
 if ($('dbmQuickFilterInput')) {
   $('dbmQuickFilterInput').oninput = () => {
     homeFilterQuery = $('dbmQuickFilterInput').value;
     const ql = homeFilterQuery.trim().toLowerCase();
+    $('findPlayerGames').hidden = !ql;
+    $('findPlayerGames').textContent = 'Find player →';
     for (const tr of document.querySelectorAll('#dbmDbList tr')) {
       const txt = (tr.textContent || '').toLowerCase();
       tr.style.display = (!ql || txt.includes(ql)) ? '' : 'none';
@@ -11718,7 +11768,82 @@ if ($('dbmTogglePreviewBtn')) {
   };
 }
 
+let compactLibraryTab = 'quick';
+
+function renderCompactLibrary(dash, ctx) {
+  const tabs = document.createElement('div');
+  tabs.className = 'library-tabs';
+  const table = document.createElement('table');
+  table.className = 'library-table';
+  table.innerHTML = '<thead><tr><th></th><th>Database</th><th>Format</th><th>Games</th><th>Modified</th></tr></thead>';
+  const body = table.createTBody();
+  const footer = document.createElement('div');
+  footer.className = 'library-count';
+  const pinned = new Set(ctx.pinnedList);
+  const entries = ctx.dbs.map(db => ({ ...db, folder: db.key.includes('/') ? db.key.slice(0, db.key.lastIndexOf('/')) : '' }));
+  const byKey = new Map(entries.map(db => [db.key, db]));
+  const quick = [...pinned, ...ctx.recentDbs.filter(item => !pinned.has(item.key)).slice(0, 5).map(item => item.key)];
+  if (!quick.some(key => byKey.has(key))) quick.push(...entries.slice(0, 5).map(db => db.key));
+  function draw() {
+    const query = homeFilterQuery.trim().toLowerCase();
+    const mode = query || dbmActiveSource !== 'baza' ? 'all' : compactLibraryTab;
+    const list = mode === 'all' ? entries : (mode === 'pinned' ? ctx.pinnedList : quick).map(key => byKey.get(key)).filter(Boolean);
+    const visible = list.filter(db => !query || (db.title + ' ' + db.folder).toLowerCase().includes(query));
+    for (const button of tabs.children) button.classList.toggle('active', button.value === mode);
+    const rows = document.createDocumentFragment();
+    for (const db of visible) {
+      const row = document.createElement('tr');
+      const pin = document.createElement('button');
+      pin.type = 'button';
+      pin.textContent = db.isPinned ? '★' : '☆';
+      pin.title = (db.isPinned ? 'Unpin ' : 'Pin ') + db.title;
+      pin.onclick = () => togglePinDb(db.key, db.title);
+      row.insertCell().append(pin);
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.textContent = db.title;
+      open.title = db.key;
+      open.onclick = db.onOpen;
+      const name = row.insertCell();
+      name.append(open);
+      if (db.folder) {
+        const folder = document.createElement('small');
+        folder.textContent = db.folder;
+        name.append(folder);
+      }
+      row.insertCell().textContent = db.isRef ? 'Reference' : db.fmt;
+      row.insertCell().textContent = db.gamesStr;
+      row.insertCell().textContent = db.isRef ? '—' : db.modStr;
+      row.onclick = e => { if (!e.target.closest('button')) db.onOpen(); };
+      rows.append(row);
+    }
+    body.replaceChildren(rows);
+    footer.textContent = visible.length + ' of ' + entries.length + ' databases';
+    if (!visible.length && !query) footer.textContent += ' · Choose All databases and star a collection to pin it.';
+  }
+  for (const [key, label] of [['quick', 'Quick access'], ['pinned', 'Pinned'], ['all', 'All databases']]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.value = key;
+    button.textContent = label;
+    button.onclick = () => {
+      compactLibraryTab = key;
+      $('dbmQuickFilterInput').value = '';
+      $('dbmQuickFilterInput').oninput();
+      if (dbmActiveSource !== 'baza') {
+        dbmActiveSource = 'baza';
+        loadDatabasesWindow();
+      }
+    };
+    tabs.append(button);
+  }
+  dash.replaceChildren(tabs, table, footer);
+  window.__rerenderHomeGrid = draw;
+  draw();
+}
+
 function renderHomeDashboard(ctx) {
+  window.__rerenderHomeGrid = null;
   const dash = $('dbmHomeDashboard');
   if (!dash) return;
   const layout = cfg.homeLayout || 'A';
@@ -11907,121 +12032,8 @@ function renderHomeDashboard(ctx) {
     return;
   }
 
-  // ---- OPTION B: Modern Tiles + Right Activity Rail ----
   if (layout === 'B') {
-    const split = document.createElement('div');
-    split.className = 'home-b-split';
-
-    const left = document.createElement('div');
-    left.className = 'home-b-left';
-
-    const refDbs = ctx.dbs.filter(d => d.isRef || d.key === defaultRefKey);
-    const otherDbs = ctx.dbs.filter(d => !refDbs.includes(d));
-
-    if (refDbs.length) {
-      const sec = document.createElement('div');
-      sec.innerHTML = '<div class="home-sec-head"><span class="home-sec-title">Reference Databases</span></div>';
-      const grid = document.createElement('div');
-      grid.className = 'home-db-grid';
-      for (const d of refDbs) grid.append(makeDbCard(d));
-      sec.append(grid);
-      left.append(sec);
-    }
-
-    const sec2 = document.createElement('div');
-    const h2 = document.createElement('div');
-    h2.className = 'home-sec-head';
-    h2.innerHTML = `<span class="home-sec-title">My Databases (${otherDbs.length})</span>`;
-    const fInp = document.createElement('input');
-    fInp.type = 'search';
-    fInp.className = 'home-filter-input';
-    fInp.placeholder = 'Filter databases…';
-    fInp.value = homeFilterQuery;
-    h2.append(fInp);
-    sec2.append(h2);
-
-    const grid2 = document.createElement('div');
-    grid2.className = 'home-db-grid';
-    const more2 = document.createElement('div');
-    more2.className = 'home-grid-more';
-    let visKeys2 = [];
-    const syncSel2 = () => {
-      for (const c of grid2.querySelectorAll('.home-db-card[data-db-key]')) {
-        c.classList.toggle('is-selected', homeSelectedCardKeys.has(c.dataset.dbKey));
-      }
-      bulkBar2._update();
-    };
-    const bulkBar2 = buildHomeBulkBar(() => visKeys2, syncSel2);
-    sec2.append(bulkBar2);
-    const renderGrid2 = () => {
-      const ql = homeFilterQuery.trim().toLowerCase();
-      const filtered = ql ? otherDbs.filter(d => d.title.toLowerCase().includes(ql)) : otherDbs;
-      const limit = (!ql && !homeShowAllCards && filtered.length > HOME_CARD_LIMIT) ? HOME_CARD_LIMIT : filtered.length;
-      const slice = filtered.slice(0, limit);
-      visKeys2 = slice.map(d => d.key);
-      grid2.innerHTML = '';
-      if (!filtered.length) {
-        grid2.innerHTML = '<div class="empty">No matching databases.</div>';
-        more2.hidden = true;
-        bulkBar2._update();
-        return;
-      }
-      for (const d of slice) grid2.append(makeDbCard(d, syncSel2));
-      if (!ql && filtered.length > HOME_CARD_LIMIT) {
-        more2.hidden = false;
-        more2.innerHTML = homeShowAllCards
-          ? `<span class="note">Showing all ${filtered.length} databases</span><button type="button" class="outline-btn" data-toggle-all>Show fewer (${HOME_CARD_LIMIT})</button>`
-          : `<span class="note">Showing ${limit} of ${filtered.length} databases · Drag a dashed box to multi-select</span><button type="button" class="outline-btn" data-toggle-all>Show all ${filtered.length}</button>`;
-        more2.querySelector('[data-toggle-all]').onclick = () => { homeShowAllCards = !homeShowAllCards; renderGrid2(); };
-      } else {
-        more2.hidden = true;
-      }
-      syncSel2();
-    };
-    fInp.oninput = () => { homeFilterQuery = fInp.value; renderGrid2(); };
-    attachHomeCardMarquee(grid2, syncSel2);
-    renderGrid2();
-    sec2.append(grid2, more2);
-    left.append(sec2);
-
-    // Right Activity Rail
-    const rail = document.createElement('div');
-    rail.className = 'home-b-rail';
-    const qpBox = buildQuickPrepBar(true);
-    qpBox.style.flexDirection = 'column';
-    qpBox.style.alignItems = 'stretch';
-    rail.append(qpBox);
-
-    const recSec = document.createElement('div');
-    recSec.innerHTML = '<div class="home-sec-title" style="margin-bottom:5px">🕒 Recently Viewed</div>';
-    const recList = document.createElement('div');
-    recList.className = 'home-rail-list';
-    for (const rg of ctx.recentGames.slice(0, 6)) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'home-rail-item';
-      const titleTxt = rg.white && rg.black ? `${shortSurname(rg.white)} – ${shortSurname(rg.black)}` : (rg.title || 'Game');
-      b.innerHTML = `<span>♟</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(titleTxt)}</span><span class="sub">${escHtml(rg.result || '')}</span>`;
-      b.onclick = () => openRecentGame(rg);
-      recList.append(b);
-    }
-    for (const rd of ctx.recentDbs.slice(0, 4)) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'home-rail-item';
-      b.innerHTML = `<span>${rd.key === 'baza' ? '👑' : '📂'}</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(ctx.labelForDbKey(rd.key))}</span><span class="sub">DB</span>`;
-      b.onclick = () => ctx.openDbByKey(rd.key);
-      recList.append(b);
-    }
-    if (!recList.children.length) {
-      recList.innerHTML = '<div class="note" style="margin:4px 0">Recent games and databases will appear here.</div>';
-    }
-    recSec.append(recList);
-    rail.append(recSec);
-
-    split.append(left, rail);
-    frag.append(split);
-    dash.replaceChildren(frag);
+    renderCompactLibrary(dash, ctx);
     return;
   }
 
@@ -12651,8 +12663,9 @@ applyHomeLayout(cfg.homeLayout || 'A');
 
 // --- Boot (open on Databases scene by default, like ChessBase) ---
 restoreLocalStudy();
-const initialView = sessionStorage.getItem('chessCloudActiveView') || 'databases';
-switchMainView(initialView);
+let initialView = 'databases';
+try { initialView = sessionStorage.getItem('chessCloudActiveView') || 'databases'; } catch {}
+window.talonInitialLibrary = switchMainView(initialView);
 if (initialView === 'board') {
   renderAll();
   loadDatabase();
