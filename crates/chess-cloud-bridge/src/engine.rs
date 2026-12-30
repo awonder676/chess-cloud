@@ -31,6 +31,8 @@ pub struct UciEngine {
     events: broadcast::Sender<BridgeEvent>,
     inner: Arc<Mutex<Option<RunningEngine>>>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// Remembered Lc0 contempt profile so lazy-spawned or unloaded/restarted engines always inherit it.
+    pending_contempt: Arc<Mutex<Option<ContemptProfile>>>,
 }
 
 impl UciEngine {
@@ -51,6 +53,7 @@ impl UciEngine {
             events,
             inner: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(last_error)),
+            pending_contempt: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -73,7 +76,15 @@ impl UciEngine {
             return Err(anyhow!("{} engine binary not configured", self.id));
         }
         match Self::start_process(&self.cfg, self.events.clone(), self.inner.clone()).await {
-            Ok(engine) => {
+            Ok(mut engine) => {
+                // Re-apply any remembered Lc0 contempt preset selected before lazy spawn or after unload.
+                if let Some(profile) = self.pending_contempt.lock().await.clone() {
+                    for cmd in profile.to_uci_commands() {
+                        let _ = engine.stdin.write_all(format!("{cmd}\n").as_bytes()).await;
+                    }
+                    let _ = engine.stdin.write_all(b"isready\n").await;
+                    let _ = engine.stdin.flush().await;
+                }
                 info!(id = %self.id, name = %engine.name, "UCI engine initialized");
                 *self.inner.lock().await = Some(engine);
                 *self.last_error.lock().await = None;
@@ -315,8 +326,9 @@ impl UciEngine {
         Ok(())
     }
 
-    /// Apply an Lc0 ContemptProfile via UCI `setoption` commands.
+    /// Apply an Lc0 ContemptProfile via UCI `setoption` commands (and persist across lazy spawns/restarts).
     pub async fn apply_contempt(&self, profile: &ContemptProfile) -> Result<()> {
+        *self.pending_contempt.lock().await = Some(profile.clone());
         let mut guard = self.inner.lock().await;
         let Some(eng) = guard.as_mut() else {
             return Ok(());
@@ -327,6 +339,8 @@ impl UciEngine {
         for cmd in profile.to_uci_commands() {
             eng.stdin.write_all(format!("{cmd}\n").as_bytes()).await?;
         }
+        // Clear Lc0's search tree so old objective nodes don't linger after switching contempt presets.
+        eng.stdin.write_all(b"ucinewgame\n").await?;
         eng.stdin.write_all(b"isready\n").await?;
         eng.stdin.flush().await?;
         Ok(())

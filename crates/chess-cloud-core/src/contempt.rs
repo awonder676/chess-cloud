@@ -101,23 +101,23 @@ impl ContemptProfile {
             ContemptProfileId::WhitePrep => Self {
                 id,
                 label: "White Prep".to_string(),
-                description: "White pushes for winning chances in opening prep while keeping objective evals."
+                description: "White pushes for winning chances in opening prep (contempt-adjusted eval & WDL)."
                     .to_string(),
                 contempt_mode: ContemptMode::WhiteSideAnalysis,
                 wdl_calibration_elo: 2700,
                 contempt: 100,
-                wdl_eval_objectivity: 1.0,
+                wdl_eval_objectivity: 0.0,
                 draw_score: 0.0,
             },
             ContemptProfileId::BlackPrep => Self {
                 id,
                 label: "Black Prep".to_string(),
-                description: "Black seeks combative, winning lines in opening prep while keeping objective evals."
+                description: "Black seeks combative, winning lines in opening prep (contempt-adjusted eval & WDL)."
                     .to_string(),
                 contempt_mode: ContemptMode::BlackSideAnalysis,
                 wdl_calibration_elo: 2700,
                 contempt: 100,
-                wdl_eval_objectivity: 1.0,
+                wdl_eval_objectivity: 0.0,
                 draw_score: 0.0,
             },
             ContemptProfileId::MustWinWhite => Self {
@@ -128,7 +128,7 @@ impl ContemptProfile {
                 contempt_mode: ContemptMode::WhiteSideAnalysis,
                 wdl_calibration_elo: 2600,
                 contempt: 150,
-                wdl_eval_objectivity: 0.5,
+                wdl_eval_objectivity: 0.0,
                 draw_score: -0.5,
             },
             ContemptProfileId::MustWinBlack => Self {
@@ -139,7 +139,7 @@ impl ContemptProfile {
                 contempt_mode: ContemptMode::BlackSideAnalysis,
                 wdl_calibration_elo: 2600,
                 contempt: 150,
-                wdl_eval_objectivity: 0.5,
+                wdl_eval_objectivity: 0.0,
                 draw_score: -0.5,
             },
             ContemptProfileId::ArmageddonWhite => Self {
@@ -176,7 +176,6 @@ impl ContemptProfile {
         ];
         if self.contempt_mode != ContemptMode::Disable {
             cmds.push("setoption name WDLDrawRateReference value 0.58".to_string());
-            cmds.push("setoption name WDLContemptAttenuation value 0.5".to_string());
             cmds.push("setoption name ScoreType value WDL_mu".to_string());
         } else {
             cmds.push("setoption name ScoreType value centipawn".to_string());
@@ -197,7 +196,7 @@ mod tests {
         assert_eq!(cmds[0], "setoption name ContemptMode value white_side_analysis");
         assert_eq!(cmds[1], "setoption name WDLCalibrationElo value 2700");
         assert_eq!(cmds[2], "setoption name Contempt value 100");
-        assert_eq!(cmds[3], "setoption name WDLEvalObjectivity value 1.00");
+        assert_eq!(cmds[3], "setoption name WDLEvalObjectivity value 0.00");
         assert_eq!(cmds[4], "setoption name DrawScore value 0.00");
     }
 }
