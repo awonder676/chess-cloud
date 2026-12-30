@@ -1301,6 +1301,18 @@ async fn post_mywork_replace_game(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
+    let expected_fp = req
+        .expected_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "Missing target game fingerprint — reload the game or use Save As to prevent overwriting a different game.".to_string(),
+            )
+        })?
+        .to_string();
     let root = state.mywork_dir.clone();
     let (saved, index, fingerprint) = tokio::task::spawn_blocking(move || {
         mywork::replace_game_in_pgn(
@@ -1308,7 +1320,7 @@ async fn post_mywork_replace_game(
             &req.path,
             req.index,
             &req.pgn,
-            req.expected_fingerprint.as_deref(),
+            Some(expected_fp.as_str()),
         )
     })
     .await
@@ -2159,89 +2171,123 @@ async fn post_vast_rent(
             let mut t = state.vast_tunnel.lock().await;
             t.register_rented(cid, Some(deadline), &state.data_dir);
         }
-        let state_bg = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                let should_destroy = {
-                    let mut t = state_bg.vast_tunnel.lock().await;
-                    let Some(rec) = t.managed.get(&cid) else {
-                        break; // Confirmed destroyed or no longer tracked
-                    };
-                    if t.in_flight_ops.contains(&cid) {
-                        false
-                    } else if rec.pending_destroy {
-                        t.in_flight_ops.insert(cid);
-                        true
-                    } else if rec.mode == vast::ManagedMode::Auto {
-                        if let Some(dl) = rec.deadline {
-                            if Utc::now() >= dl {
-                                t.in_flight_ops.insert(cid);
-                                true
-                            } else {
-                                false
-                            }
+        spawn_instance_timer(state.clone(), cid);
+    }
+    Ok(Json(res))
+}
+
+/// Spawn a single idempotent local safety-timer task for a managed Vast.ai instance.
+/// Used both on rent/start/timer-enable AND during startup reconciliation for recovered instances.
+pub(crate) fn spawn_instance_timer(state: AppState, cid: u64) {
+    spawn_instance_timer_with_config(
+        state,
+        cid,
+        None,
+        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(45),
+        vast::DestroyRetryConfig::default(),
+    );
+}
+
+pub(crate) fn spawn_instance_timer_with_config(
+    state_bg: AppState,
+    cid: u64,
+    api_base_override: Option<String>,
+    poll_interval: std::time::Duration,
+    retry_backoff: std::time::Duration,
+    retry_cfg: vast::DestroyRetryConfig,
+) {
+    tokio::spawn(async move {
+        {
+            let mut t = state_bg.vast_tunnel.lock().await;
+            if !t.active_timers.insert(cid) {
+                return; // Timer task already monitoring this instance
+            }
+        }
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            let should_destroy = {
+                let mut t = state_bg.vast_tunnel.lock().await;
+                let Some(rec) = t.managed.get(&cid) else {
+                    t.active_timers.remove(&cid);
+                    break; // Confirmed destroyed or no longer tracked
+                };
+                if t.in_flight_ops.contains(&cid) {
+                    false
+                } else if rec.pending_destroy {
+                    t.in_flight_ops.insert(cid);
+                    true
+                } else if rec.mode == vast::ManagedMode::Auto {
+                    if let Some(dl) = rec.deadline {
+                        if Utc::now() >= dl {
+                            t.in_flight_ops.insert(cid);
+                            true
                         } else {
                             false
                         }
                     } else {
-                        // Manual or StoppedSaved: never auto-destroy on timer!
                         false
                     }
-                };
-                if !should_destroy {
-                    continue;
+                } else {
+                    // Manual or StoppedSaved: never auto-destroy on timer!
+                    false
                 }
-                let Some(k) = vast::load_api_key(
-                    state_bg.vast_api_key.as_deref(),
-                    &state_bg.mywork_dir,
-                ) else {
-                    let msg = format!(
-                        "Auto-destroy skipped for Vast.ai #{cid}: API key missing"
-                    );
-                    warn!(instance_id = cid, "{msg}");
+            };
+            if !should_destroy {
+                continue;
+            }
+            let Some(k) = vast::load_api_key(
+                state_bg.vast_api_key.as_deref(),
+                &state_bg.mywork_dir,
+            ) else {
+                let msg = format!(
+                    "Auto-destroy skipped for Vast.ai #{cid}: API key missing"
+                );
+                warn!(instance_id = cid, "{msg}");
+                let mut t = state_bg.vast_tunnel.lock().await;
+                t.in_flight_ops.remove(&cid);
+                t.mark_destroy_failed(cid, msg.clone(), &state_bg.data_dir);
+                let _ = state_bg.events.send(BridgeEvent::Error {
+                    engine: None,
+                    message: msg,
+                });
+                tokio::time::sleep(retry_backoff).await;
+                continue;
+            };
+
+            warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
+            let outcome = match api_base_override.as_deref() {
+                Some(base) => vast::destroy_instance_at(base, &k, cid, retry_cfg).await,
+                None => vast::destroy_instance(&k, cid).await,
+            };
+            match outcome {
+                Ok(_) => {
                     let mut t = state_bg.vast_tunnel.lock().await;
                     t.in_flight_ops.remove(&cid);
-                    t.mark_destroy_failed(cid, msg.clone(), &state_bg.data_dir);
+                    t.confirm_destroyed(cid, &state_bg.data_dir);
+                    if t.instance_id == Some(cid) {
+                        t.disconnect().await;
+                    }
+                    t.active_timers.remove(&cid);
+                    break;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Auto-destroy failed for Vast.ai #{cid} (still tracked for cleanup): {err}"
+                    );
+                    warn!(instance_id = cid, error = %err, "Timer auto-destroy failed; retaining in ledger");
+                    let mut t = state_bg.vast_tunnel.lock().await;
+                    t.in_flight_ops.remove(&cid);
+                    t.mark_destroy_failed(cid, err.to_string(), &state_bg.data_dir);
                     let _ = state_bg.events.send(BridgeEvent::Error {
                         engine: None,
                         message: msg,
                     });
-                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
-                    continue;
-                };
-
-                warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
-                match vast::destroy_instance(&k, cid).await {
-                    Ok(_) => {
-                        let mut t = state_bg.vast_tunnel.lock().await;
-                        t.in_flight_ops.remove(&cid);
-                        t.confirm_destroyed(cid, &state_bg.data_dir);
-                        if t.instance_id == Some(cid) {
-                            t.disconnect().await;
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "Auto-destroy failed for Vast.ai #{cid} (still tracked for cleanup): {err}"
-                        );
-                        warn!(instance_id = cid, error = %err, "Timer auto-destroy failed; retaining in ledger");
-                        let mut t = state_bg.vast_tunnel.lock().await;
-                        t.in_flight_ops.remove(&cid);
-                        t.mark_destroy_failed(cid, err.to_string(), &state_bg.data_dir);
-                        let _ = state_bg.events.send(BridgeEvent::Error {
-                            engine: None,
-                            message: msg,
-                        });
-                        // Back off before retrying so we don't spam the provider
-                        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
-                    }
+                    tokio::time::sleep(retry_backoff).await;
                 }
             }
-        });
-    }
-    Ok(Json(res))
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -2263,28 +2309,51 @@ async fn post_vast_instance_timer(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let mut t = state.vast_tunnel.lock().await;
-    let Some(rec) = t.managed.get_mut(&id) else {
-        return Ok(Json(serde_json::json!({ "ok": true, "managed": false })));
+    let (deadline, mode, need_timer) = {
+        let mut t = state.vast_tunnel.lock().await;
+        if t.in_flight_ops.contains(&id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "A provider lifecycle operation (destroy/stop) is already in progress for instance #{id}; timer change cannot prevent it."
+                ),
+            ));
+        }
+        let Some(rec) = t.managed.get_mut(&id) else {
+            return Ok(Json(serde_json::json!({ "ok": true, "managed": false })));
+        };
+        if rec.pending_destroy {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Instance #{id} is already queued for destruction cleanup; timer change cannot cancel pending destruction."
+                ),
+            ));
+        }
+        let now = Utc::now();
+        if req.enabled == Some(false) {
+            rec.mode = vast::ManagedMode::Manual;
+            rec.deadline = None;
+        } else if let Some(add_mins) = req.extend_minutes {
+            let base = rec.deadline.map(|d| d.max(now)).unwrap_or(now);
+            let next = base + chrono::Duration::minutes(add_mins.clamp(1, 720) as i64);
+            rec.mode = vast::ManagedMode::Auto;
+            rec.deadline = Some(next);
+        } else if req.enabled == Some(true) || req.minutes.is_some() {
+            let mins = req.minutes.unwrap_or(60).clamp(5, 720);
+            rec.mode = vast::ManagedMode::Auto;
+            rec.deadline = Some(now + chrono::Duration::minutes(mins as i64));
+        }
+        rec.updated_at = now;
+        let deadline = rec.deadline;
+        let mode = rec.mode;
+        let need_timer = mode == vast::ManagedMode::Auto && deadline.is_some();
+        t.persist_ledger(&state.data_dir);
+        (deadline, mode, need_timer)
     };
-    let now = Utc::now();
-    if req.enabled == Some(false) {
-        rec.mode = vast::ManagedMode::Manual;
-        rec.deadline = None;
-    } else if let Some(add_mins) = req.extend_minutes {
-        let base = rec.deadline.map(|d| d.max(now)).unwrap_or(now);
-        let next = base + chrono::Duration::minutes(add_mins.clamp(1, 720) as i64);
-        rec.mode = vast::ManagedMode::Auto;
-        rec.deadline = Some(next);
-    } else if req.enabled == Some(true) || req.minutes.is_some() {
-        let mins = req.minutes.unwrap_or(60).clamp(5, 720);
-        rec.mode = vast::ManagedMode::Auto;
-        rec.deadline = Some(now + chrono::Duration::minutes(mins as i64));
+    if need_timer {
+        spawn_instance_timer(state.clone(), id);
     }
-    rec.updated_at = now;
-    let deadline = rec.deadline;
-    let mode = rec.mode;
-    t.persist_ledger(&state.data_dir);
     Ok(Json(serde_json::json!({
         "ok": true,
         "managed": true,
@@ -2305,9 +2374,16 @@ async fn post_vast_start(
     let res = vast::set_instance_state(&key, id, "running")
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    {
+    let should_monitor = {
         let mut t = state.vast_tunnel.lock().await;
         t.mark_started(id, 60, &state.data_dir);
+        t.managed
+            .get(&id)
+            .map(|r| r.mode == vast::ManagedMode::Auto && r.deadline.is_some())
+            .unwrap_or(false)
+    };
+    if should_monitor {
+        spawn_instance_timer(state.clone(), id);
     }
     Ok(Json(res))
 }
@@ -2626,4 +2702,233 @@ async fn post_import_open_workspace(
         "mywork_dir": resolved.to_string_lossy(),
         "restart_required": true,
     })))
+}
+
+#[cfg(test)]
+mod phase8_tests {
+    use super::*;
+    use crate::engine::{EngineLaunchConfig, UciEngine};
+    use crate::watchdog::SessionWatchdog;
+    use chess_cloud_core::{ContemptProfile, ContemptProfileId, EngineId};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_test_state(tmp: &Path) -> AppState {
+        let (events, _) = broadcast::channel(32);
+        let sf = Arc::new(UciEngine::new_lazy(
+            EngineLaunchConfig {
+                id: EngineId::Stockfish,
+                binary: String::new(),
+                args: Vec::new(),
+                init_options: Vec::new(),
+            },
+            events.clone(),
+        ));
+        let lc0 = Arc::new(UciEngine::new_lazy(
+            EngineLaunchConfig {
+                id: EngineId::Lc0,
+                binary: String::new(),
+                args: Vec::new(),
+                init_options: Vec::new(),
+            },
+            events.clone(),
+        ));
+        let mywork_dir = tmp.join("MyWork");
+        let _ = std::fs::create_dir_all(&mywork_dir);
+        let wd = SessionWatchdog::new(60, 5, events.clone());
+        AppState {
+            started_at: Utc::now(),
+            stockfish: sf,
+            stockfish_b: Arc::new(Mutex::new(None)),
+            sf_bin: String::new(),
+            sf_total_threads: Arc::new(Mutex::new(1)),
+            alloc_sf_threads: Arc::new(Mutex::new(1)),
+            alloc_lc0_threads: Arc::new(Mutex::new(1)),
+            lc0_is_cpu: true,
+            lc0_weights_dir: tmp.join("weights"),
+            sf_hash_mb: 64,
+            lc0,
+            db: Arc::new(std::sync::RwLock::new(None)),
+            data_dir: tmp.to_path_buf(),
+            mywork_dir,
+            mywork_index: Arc::new(mywork::MyWorkIndex::new()),
+            import_jobs: Arc::new(import_jobs::ImportJobManager::new()),
+            bind_port: 0,
+            instance_token: Some("test-token".to_string()),
+            current_position: Arc::new(Mutex::new(CurrentPosition::default())),
+            lc0_contempt: Arc::new(Mutex::new(ContemptProfile::preset(
+                ContemptProfileId::Objective,
+            ))),
+            watchdog: wd,
+            events,
+            auth_token: None,
+            vast_instance_id: None,
+            vast_api_key: Some("mock-api-key".to_string()),
+            vast_tunnel: Arc::new(Mutex::new(vast::TunnelState::default())),
+            destroy_vast_on_shutdown: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_game_rejects_missing_or_blank_expected_fingerprint() {
+        let tmp = std::env::temp_dir().join(format!("talon_p8_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = make_test_state(&tmp);
+
+        let pgn_path = state.mywork_dir.join("rep.pgn");
+        std::fs::write(
+            &pgn_path,
+            "[Event \"G0\"]\n[White \"W0\"]\n[Black \"B0\"]\n[Result \"*\"]\n\n1. e4 *\n",
+        )
+        .unwrap();
+
+        // Missing expected_fingerprint -> MUST return 409 Conflict and leave file untouched
+        let res = post_mywork_replace_game(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(MyWorkReplaceGameReq {
+                path: "rep.pgn".to_string(),
+                index: 0,
+                pgn: "[Event \"Overwrite\"]\n\n1. d4 *\n".to_string(),
+                expected_fingerprint: None,
+            }),
+        )
+        .await;
+        let (status, msg) = res.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT, "expected 409 Conflict, got {status}: {msg}");
+        assert!(std::fs::read_to_string(&pgn_path).unwrap().contains("1. e4"));
+
+        // Blank expected_fingerprint -> MUST also return 409 Conflict
+        let res2 = post_mywork_replace_game(
+            State(state),
+            HeaderMap::new(),
+            Json(MyWorkReplaceGameReq {
+                path: "rep.pgn".to_string(),
+                index: 0,
+                pgn: "[Event \"Overwrite\"]\n\n1. d4 *\n".to_string(),
+                expected_fingerprint: Some("   ".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(res2.unwrap_err().0, StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn timer_change_rejects_when_destroy_is_in_flight_or_pending() {
+        let tmp = std::env::temp_dir().join(format!("talon_p8_timer_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = make_test_state(&tmp);
+
+        {
+            let mut t = state.vast_tunnel.lock().await;
+            t.register_rented(501, Some(Utc::now() + chrono::Duration::minutes(30)), &tmp);
+            t.in_flight_ops.insert(501);
+        }
+
+        // In-flight destroy -> MUST return 409 Conflict, never ok:true!
+        let err = post_vast_instance_timer(
+            State(state.clone()),
+            HeaderMap::new(),
+            AxumPath(501),
+            Json(VastInstanceTimerReq {
+                extend_minutes: Some(30),
+                enabled: None,
+                minutes: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+
+        // Clear in_flight_ops but mark pending_destroy -> MUST also return 409 Conflict!
+        {
+            let mut t = state.vast_tunnel.lock().await;
+            t.in_flight_ops.remove(&501);
+            t.mark_destroy_failed(501, "prior error".to_string(), &tmp);
+        }
+        let err2 = post_vast_instance_timer(
+            State(state),
+            HeaderMap::new(),
+            AxumPath(501),
+            Json(VastInstanceTimerReq {
+                extend_minutes: None,
+                enabled: Some(false),
+                minutes: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.0, StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn recovered_future_deadline_auto_instance_expires_via_spawned_timer() {
+        let tmp = std::env::temp_dir().join(format!("talon_p8_timer_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = make_test_state(&tmp);
+
+        let destroy_calls = Arc::new(AtomicUsize::new(0));
+        let dc = destroy_calls.clone();
+        let mock_app = Router::new().route(
+            "/instances/{id}/",
+            delete(move || {
+                let dc = dc.clone();
+                async move {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, r#"{"success":true}"#)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // Simulate a recovered Auto instance whose deadline is 120ms in the future
+        {
+            let mut t = state.vast_tunnel.lock().await;
+            t.register_rented(
+                888,
+                Some(Utc::now() + chrono::Duration::milliseconds(120)),
+                &tmp,
+            );
+        }
+
+        // Spawn recovered timer twice to verify idempotency (active_timers deduplication)
+        let retry_cfg = vast::DestroyRetryConfig {
+            max_attempts: 2,
+            base_backoff: std::time::Duration::from_millis(20),
+            request_timeout: std::time::Duration::from_millis(500),
+        };
+        for _ in 0..2 {
+            spawn_instance_timer_with_config(
+                state.clone(),
+                888,
+                Some(format!("http://{addr}")),
+                std::time::Duration::from_millis(30),
+                std::time::Duration::from_millis(50),
+                retry_cfg,
+            );
+        }
+
+        // Wait up to 2s for timer to fire and destroy instance 888
+        let mut destroyed = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let t = state.vast_tunnel.lock().await;
+            if !t.managed.contains_key(&888) {
+                destroyed = true;
+                break;
+            }
+        }
+        assert!(destroyed, "recovered future-deadline Auto instance was never destroyed by timer");
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 1, "expected exactly 1 destroy call");
+        assert!(!state.vast_tunnel.lock().await.active_timers.contains(&888));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

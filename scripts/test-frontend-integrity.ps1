@@ -1,0 +1,391 @@
+﻿# Dev-only automated frontend regression tests for Talon (Phase 8: Priority 1 & Priority 2)
+# Runs the REAL web/index.html + web/chess.js + web/study.js + web/app.js in headless Edge/Chrome
+# with a mocked backend API (zero Node.js/npm dependencies, zero footprint in release packages).
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$webDir = Join-Path $repoRoot 'web'
+$indexHtmlPath = Join-Path $webDir 'index.html'
+
+$browser = @(
+    'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+    'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
+    'C:\Program Files\Google\Chrome\Application\chrome.exe'
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if (-not $browser) {
+    Write-Error 'No Chromium-based browser (Edge or Chrome) found for headless JS tests.'
+    exit 1
+}
+
+# Build the test harness HTML by injecting mock fetch/WebSocket before app.js and test runner after app.js
+$indexHtml = Get-Content -Path $indexHtmlPath -Raw -Encoding UTF8
+
+$preScript = @'
+<script>
+(function() {
+  window.__p8Requests = [];
+  window.__p8DelayedGames = new Map();
+  window.__p8FakeGames = {
+    'rep.pgn#0': { pgn: '[Event "Game0"]\n[White "ZeroW"]\n[Black "ZeroB"]\n[Result "*"]\n\n1. e4 e5 *', fingerprint: 'fp-game-0' },
+    'rep.pgn#5': { pgn: '[Event "Game5"]\n[White "FiveW"]\n[Black "FiveB"]\n[Result "*"]\n\n1. d4 d5 2. c4 *', fingerprint: 'fp-game-5' },
+    'rep.pgn#6': { pgn: '[Event "Game6"]\n[White "SixW"]\n[Black "SixB"]\n[Result "*"]\n\n1. c4 e5 *', fingerprint: 'fp-game-6' }
+  };
+
+  // Prevent real WebSocket connections to localhost:8787
+  window.WebSocket = function() {
+    this.readyState = 3;
+    this.close = function() {};
+    this.send = function() {};
+  };
+
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function(input, init) {
+    const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
+    let u;
+    try { u = new URL(urlStr, window.location.origin); } catch (_) { u = { pathname: urlStr, searchParams: new URLSearchParams() }; }
+    const path = u.pathname;
+    const method = (init && init.method) ? init.method.toUpperCase() : 'GET';
+    let bodyObj = null;
+    if (init && typeof init.body === 'string') {
+      try { bodyObj = JSON.parse(init.body); } catch (_) { bodyObj = init.body; }
+    }
+
+    if (path.startsWith('/api/') || path === '/status' || path === '/analyze' || path === '/stop') {
+      window.__p8Requests.push({ method, path, query: u.search || '', body: bodyObj });
+
+      if (path === '/status') {
+        return new Response(JSON.stringify({
+          db_attached: false,
+          db_total_games: 0,
+          engines: { stockfish: { available: false, running: false }, lc0: { available: false, running: false } },
+          mywork_dir: 'MyWork'
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/games') {
+        const p = u.searchParams.get('path') || '';
+        const games = [];
+        for (let i = 0; i < 10; i++) {
+          games.push({ index: i, white: 'W' + i, black: 'B' + i, event: 'Game' + i, result: '*' });
+        }
+        return new Response(JSON.stringify({ path: p, games }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/game') {
+        const p = u.searchParams.get('path') || '';
+        const idx = parseInt(u.searchParams.get('index') || '0', 10);
+        const key = `${p}#${idx}`;
+        if (window.__p8DelayedGames.has(key)) {
+          await window.__p8DelayedGames.get(key).promise;
+        }
+        const entry = window.__p8FakeGames[key] || { pgn: '[Event "Fallback"]\n\n1. Nf3 *', fingerprint: 'fp-fallback' };
+        return new Response(JSON.stringify({
+          path: p,
+          index: idx,
+          pgn: entry.pgn,
+          fingerprint: entry.fingerprint
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/replace-game') {
+        const fp = bodyObj && bodyObj.expected_fingerprint;
+        if (!fp || !String(fp).trim()) {
+          return new Response('Missing expected_fingerprint', { status: 409 });
+        }
+        return new Response(JSON.stringify({
+          path: bodyObj.path,
+          index: bodyObj.index,
+          fingerprint: 'fp-updated-' + bodyObj.index
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/append') {
+        return new Response(JSON.stringify({
+          path: bodyObj.path,
+          index: 99,
+          fingerprint: 'fp-appended-99'
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/tree') {
+        return new Response(JSON.stringify({ tree: { name: 'MyWork', path: '', type: 'dir', children: [] } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/mywork/search') {
+        return new Response(JSON.stringify({ hits: [], total_hits: 0, next_moves: [], ready: true, indexed_games: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return origFetch(input, init);
+  };
+})();
+</script>
+'@
+
+$postScript = @'
+<script>
+window.addEventListener('load', async function runPhase8FrontendTests() {
+  const results = [];
+  function assert(cond, msg) {
+    if (!cond) throw new Error(msg);
+  }
+  async function test(name, fn) {
+    try {
+      await fn();
+      results.push({ name, pass: true });
+    } catch (err) {
+      results.push({ name, pass: false, error: err && err.message ? err.message : String(err) });
+    }
+  }
+
+  // Wait briefly for initial DOM setup
+  await new Promise(r => setTimeout(r, 100));
+
+  // TEST 1: openGameInTab with explicit non-first index #5 preserves index 5 & fingerprint on save
+  await test('openGameInTab preserves non-first gameIndex #5 and saves to index 5', async () => {
+    window.__p8Requests.length = 0;
+    openGameInTab(
+      window.__p8FakeGames['rep.pgn#5'].pgn,
+      'rep.pgn',
+      'FiveW - FiveB',
+      null,
+      5,
+      'fp-game-5'
+    );
+    const cur = boards.find(b => b.id === activeBoardId);
+    assert(cur, 'Expected active board');
+    assert(cur.activeMyWorkPath === 'rep.pgn', `Expected rep.pgn, got ${cur.activeMyWorkPath}`);
+    assert(cur.activeMyWorkGameIndex === 5, `Expected activeMyWorkGameIndex === 5, got ${cur.activeMyWorkGameIndex}`);
+    assert(cur.activeMyWorkFingerprint === 'fp-game-5', `Expected fp-game-5, got ${cur.activeMyWorkFingerprint}`);
+
+    // Make an edit and save
+    markBoardDirty(true);
+    const saved = await saveBoardToMyWork(cur.id, { isAutoSave: false });
+    assert(saved && saved.ok === true, `Expected saveBoardToMyWork to succeed, got ${JSON.stringify(saved)}`);
+    const req = window.__p8Requests.find(r => r.path === '/api/mywork/replace-game');
+    assert(req, 'Expected /api/mywork/replace-game request');
+    assert(req.body.index === 5, `Expected replace-game index 5, got ${req.body.index}`);
+    assert(req.body.expected_fingerprint === 'fp-game-5', `Expected fp-game-5, got ${req.body.expected_fingerprint}`);
+  });
+
+  // TEST 2: openGameInTab with missing gameIndex NEVER infers index 0
+  await test('openGameInTab never infers index 0 when gameIndex is omitted', async () => {
+    window.__p8Requests.length = 0;
+    openGameInTab(
+      window.__p8FakeGames['rep.pgn#5'].pgn,
+      'rep.pgn',
+      'UnknownIdx',
+      null,
+      undefined,
+      null
+    );
+    const cur = boards.find(b => b.id === activeBoardId);
+    assert(cur.activeMyWorkGameIndex === null, `Expected null index, got ${cur.activeMyWorkGameIndex}`);
+    markBoardDirty(true);
+    const saved = await saveBoardToMyWork(cur.id, { isAutoSave: true });
+    assert(saved && saved.ok === true, `Expected safe append for unknown gameIndex, got ${JSON.stringify(saved)}`);
+    const replaceReqs = window.__p8Requests.filter(r => r.path === '/api/mywork/replace-game');
+    const appendReqs = window.__p8Requests.filter(r => r.path === '/api/mywork/append');
+    assert(replaceReqs.length === 0, `Expected 0 replace-game requests (must NEVER overwrite index 0), got ${replaceReqs.length}`);
+    assert(appendReqs.length === 1, `Expected 1 safe append request, got ${appendReqs.length}`);
+  });
+
+  // TEST 3: Missing fingerprint cannot authorize replace-game
+  await test('saveBoardToMyWork refuses replace-game when fingerprint is missing', async () => {
+    window.__p8Requests.length = 0;
+    pgnSingleFingerprintCache.clear();
+    openGameInTab(
+      window.__p8FakeGames['rep.pgn#5'].pgn,
+      'rep.pgn',
+      'NoFp',
+      null,
+      5,
+      null
+    );
+    const cur = boards.find(b => b.id === activeBoardId);
+    assert(cur.activeMyWorkGameIndex === 5, 'Expected index 5');
+    assert(cur.activeMyWorkFingerprint === null, 'Expected null fingerprint');
+    markBoardDirty(true);
+    const saved = await saveBoardToMyWork(cur.id, { isAutoSave: true });
+    assert(!saved || saved.ok === false, `Expected saveBoardToMyWork to refuse unsafe replace without fingerprint, got ${JSON.stringify(saved)}`);
+    const replaceReqs = window.__p8Requests.filter(r => r.path === '/api/mywork/replace-game');
+    assert(replaceReqs.length === 0, 'Must not issue /api/mywork/replace-game with null expected_fingerprint');
+  });
+
+  // TEST 4: Opening DB context menu "Open in New Board Tab" preserves MyWork gameIndex #5 & fingerprint
+  await test('DB context menu Open in New Board Tab preserves MyWork game #5 identity', async () => {
+    window.__p8Requests.length = 0;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    renderSortableGamesTable({
+      container,
+      games: [{
+        id: 5,
+        _myworkGameIndex: 5,
+        white: 'FiveW',
+        black: 'FiveB',
+        white_elo: 2500,
+        black_elo: 2500,
+        year: 2025,
+        result: '*',
+        eco: 'D06',
+        event: 'Game5'
+      }],
+      dbKey: 'rep.pgn',
+      fromFen: null,
+      cfgHiddenKey: 'dbHiddenCols',
+      sortStateKey: 'db',
+      enableMultiSelect: false
+    });
+
+    const row = container.querySelector('tbody tr');
+    assert(row && typeof row.oncontextmenu === 'function', 'Expected rendered DB game row with context menu');
+
+    // Trigger context menu to build menu DOM, then click "Open in New Board Tab"
+    row.oncontextmenu({ preventDefault() {}, stopPropagation() {}, clientX: 10, clientY: 10 });
+    const ctxItems = Array.from(document.querySelectorAll('.ctx-menu button, .ctx-menu .ctx-item, #ctxMenu button, .context-menu button'));
+    const openTabBtn = ctxItems.find(el => (el.textContent || '').includes('Open in New Board Tab'));
+    assert(openTabBtn, 'Could not find "Open in New Board Tab" menu item');
+    openTabBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+
+    const cur = boards.find(b => b.id === activeBoardId);
+    assert(cur.activeMyWorkPath === 'rep.pgn', `Expected rep.pgn, got ${cur.activeMyWorkPath}`);
+    assert(cur.activeMyWorkGameIndex === 5, `Expected activeMyWorkGameIndex === 5, got ${cur.activeMyWorkGameIndex}`);
+    assert(cur.activeMyWorkFingerprint === 'fp-game-5', `Expected fp-game-5, got ${cur.activeMyWorkFingerprint}`);
+
+    markBoardDirty(true);
+    const saved = await saveBoardToMyWork(cur.id, { isAutoSave: false });
+    assert(saved && saved.ok === true, `Expected save to succeed, got ${JSON.stringify(saved)}`);
+    const req = window.__p8Requests.find(r => r.path === '/api/mywork/replace-game');
+    assert(req && req.body.index === 5 && req.body.expected_fingerprint === 'fp-game-5',
+      `Wrong replace-game target: ${JSON.stringify(req && req.body)}`);
+    container.remove();
+  });
+
+  // TEST 5: Priority 2 — Edits made during async loadAdjacentDbGame are NOT overwritten or discarded
+  await test('loadAdjacentDbGame aborts and preserves edits made during async PGN fetch', async () => {
+    window.__p8Requests.length = 0;
+    openGameInTab(
+      window.__p8FakeGames['rep.pgn#5'].pgn,
+      'rep.pgn',
+      'FiveW - FiveB',
+      null,
+      5,
+      'fp-game-5'
+    );
+    const cur = boards.find(b => b.id === activeBoardId);
+    // Ensure board is clean when triggering adjacent navigation so it goes straight to async PGN fetch
+    cur.dirty = false;
+
+    // Set up a manual deferred gate on rep.pgn#6
+    let resolveFetch6;
+    window.__p8DelayedGames.set('rep.pgn#6', {
+      promise: new Promise(r => { resolveFetch6 = r; })
+    });
+
+    // Ensure myworkDbGameCountCache knows rep.pgn has >= 7 games
+    if (typeof myworkDbGameCountCache !== 'undefined') {
+      myworkDbGameCountCache.set('rep.pgn', 10);
+    }
+
+    const navPromise = loadAdjacentDbGame(1);
+    await new Promise(r => setTimeout(r, 30));
+
+    // User edits the SAME board while game #6 is still loading!
+    const rootChildCountBefore = study.line.length;
+    study.root.comment = 'USER_EDIT_DURING_NAV';
+    markBoardDirty(true);
+    const revAfterEdit = cur.editRev;
+
+    // Now resolve the delayed fetch for game #6
+    resolveFetch6();
+    await navPromise;
+    window.__p8DelayedGames.delete('rep.pgn#6');
+
+    assert(cur.activeMyWorkGameIndex === 5, `Board should remain on game #5, got #${cur.activeMyWorkGameIndex}`);
+    assert(cur.dirty === true, 'Dirty state must NOT be cleared after concurrent edit!');
+    assert(cur.editRev === revAfterEdit, 'editRev must be preserved');
+    assert(study.root.comment === 'USER_EDIT_DURING_NAV', 'User edit comment was lost!');
+  });
+
+  // TEST 6: Priority 2 — Normal loadAdjacentDbGame without concurrent edits loads game #6 cleanly
+  await test('loadAdjacentDbGame loads game #6 cleanly when no concurrent edit occurs', async () => {
+    window.__p8Requests.length = 0;
+    openGameInTab(
+      window.__p8FakeGames['rep.pgn#5'].pgn,
+      'rep.pgn',
+      'FiveW - FiveB',
+      null,
+      5,
+      'fp-game-5'
+    );
+    const cur = boards.find(b => b.id === activeBoardId);
+    cur.dirty = false;
+    await loadAdjacentDbGame(1);
+    assert(cur.activeMyWorkGameIndex === 6, `Expected game #6, got #${cur.activeMyWorkGameIndex}`);
+    assert(cur.activeMyWorkFingerprint === 'fp-game-6', `Expected fp-game-6, got ${cur.activeMyWorkFingerprint}`);
+    assert(cur.dirty === false, 'Newly loaded adjacent game should start clean');
+  });
+
+  const pre = document.createElement('pre');
+  pre.id = 'phase8-test-results';
+  pre.textContent = JSON.stringify({ results });
+  document.body.appendChild(pre);
+});
+</script>
+'@
+
+$webUri = 'file:///' + ($webDir -replace '\\', '/') + '/'
+$baseTag = "<base href=`"$webUri`">"
+$testHtml = $indexHtml -replace '<head>', ("<head>`n  " + $baseTag + "`n" + $preScript)
+$testHtml = $testHtml -replace 'href="/styles\.css"', 'href="styles.css"'
+$testHtml = $testHtml -replace 'src="/chess\.js"', 'src="chess.js"'
+$testHtml = $testHtml -replace 'src="/study\.js"', 'src="study.js"'
+$testHtml = $testHtml -replace 'src="/app\.js"', 'src="app.js"'
+$testHtml = $testHtml -replace '</body>', ($postScript + "`n</body>")
+
+$tmpHtml = Join-Path ([System.IO.Path]::GetTempPath()) ("talon_p8_test_" + [System.Diagnostics.Process]::GetCurrentProcess().Id + ".html")
+$tmpProfile = Join-Path ([System.IO.Path]::GetTempPath()) ("talon_edge_test_" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
+$outFile = [System.IO.Path]::GetTempFileName()
+$errFile = [System.IO.Path]::GetTempFileName()
+[System.IO.File]::WriteAllText($tmpHtml, $testHtml, [System.Text.UTF8Encoding]::new($false))
+New-Item -ItemType Directory -Path $tmpProfile -Force | Out-Null
+
+try {
+    $url = 'file:///' + ($tmpHtml -replace '\\', '/')
+    $argsList = @(
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--allow-file-access-from-files',
+        "--user-data-dir=$tmpProfile",
+        '--dump-dom',
+        '--virtual-time-budget=3000',
+        $url
+    )
+    $proc = Start-Process -FilePath $browser -ArgumentList $argsList -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if (-not $proc.WaitForExit(15000)) {
+        try { $proc.Kill() } catch {}
+        Write-Error "Headless browser timed out after 15s."
+        exit 1
+    }
+    $domStr = Get-Content -Path $outFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (-not $domStr) { $domStr = '' }
+    if ($domStr -match '<pre id="phase8-test-results">([\s\S]*?)</pre>') {
+        $jsonText = [System.Net.WebUtility]::HtmlDecode($Matches[1])
+        $parsed = $jsonText | ConvertFrom-Json
+        $failed = 0
+        foreach ($r in $parsed.results) {
+            if ($r.pass) {
+                Write-Host "[PASS] $($r.name)" -ForegroundColor Green
+            } else {
+                Write-Host "[FAIL] $($r.name): $($r.error)" -ForegroundColor Red
+                $failed++
+            }
+        }
+        Write-Host "`nFrontend integrity suite: $($parsed.results.Count - $failed)/$($parsed.results.Count) passed."
+        if ($failed -gt 0) { exit 1 }
+    } else {
+        $errPreview = (Get-Content -Path $errFile -ErrorAction SilentlyContinue | Select-Object -First 15) -join "`n"
+        Write-Error "Test harness did not emit #phase8-test-results. Exit=$($proc.ExitCode) DOM length=$($domStr.Length)`n$errPreview"
+        exit 1
+    }
+} finally {
+    Remove-Item -Path $tmpHtml,$tmpProfile,$outFile,$errFile -Recurse -Force -ErrorAction SilentlyContinue
+}

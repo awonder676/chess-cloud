@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{info, warn};
 
 const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -83,7 +84,7 @@ fn eco_bytes(s: &str) -> [u8; 3] {
     out
 }
 
-struct CbhIndexSink {
+struct CbhIndexSink<'a> {
     max_ply: usize,
     games_writer: BufWriter<File>,
     moves_writer: BufWriter<File>,
@@ -94,10 +95,11 @@ struct CbhIndexSink {
     moves_offset: u64,
     stats: BuildStats,
     last_log: std::time::Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
-impl CbhIndexSink {
-    fn create(out_dir: &Path, max_ply: usize) -> Result<Self> {
+impl<'a> CbhIndexSink<'a> {
+    fn create(out_dir: &Path, max_ply: usize, cancel: Option<&'a AtomicBool>) -> Result<Self> {
         fs::create_dir_all(out_dir.join("shards"))?;
         let games_writer =
             BufWriter::with_capacity(512 * 1024, File::create(out_dir.join("games.bin"))?);
@@ -124,7 +126,14 @@ impl CbhIndexSink {
             moves_offset: 0,
             stats: BuildStats::default(),
             last_log: std::time::Instant::now(),
+            cancel,
         })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
     }
 
     fn flush_all(&mut self) -> Result<()> {
@@ -139,7 +148,7 @@ impl CbhIndexSink {
     }
 }
 
-impl GameSink for CbhIndexSink {
+impl GameSink for CbhIndexSink<'_> {
     fn wants_keys(&self) -> bool {
         true
     }
@@ -153,6 +162,9 @@ impl GameSink for CbhIndexSink {
     }
 
     fn game(&mut self, game: GameRef<'_>) {
+        if self.is_cancelled() {
+            return;
+        }
         // Skip deleted records, Chess960, or custom-FEN setup games (only standard startpos).
         if game.header.is_deleted() || game.start_fen.is_some() || game.start_chess960 {
             self.stats.skipped_deleted_or_setup += 1;
@@ -257,7 +269,20 @@ impl GameSink for CbhIndexSink {
 
 /// Build a fresh Zobrist position & opening-tree index directly from a ChessBase `.cbh`/`.2cbh` database (read-only).
 pub fn build_from_cbh(cbh_path: &Path, out_dir: &Path, opts: &BuildOptions) -> Result<BuildStats> {
+    build_from_cbh_cancellable(cbh_path, out_dir, opts, None)
+}
+
+/// Cancellable variant of `build_from_cbh`. Checks `cancel` during record ingestion and shard compaction.
+pub fn build_from_cbh_cancellable(
+    cbh_path: &Path,
+    out_dir: &Path,
+    opts: &BuildOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<BuildStats> {
     let t0 = std::time::Instant::now();
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err(anyhow!("cancelled"));
+    }
     let db = Database::open(cbh_path)
         .with_context(|| format!("failed to open ChessBase database {}", cbh_path.display()))?;
     info!(
@@ -268,12 +293,28 @@ pub fn build_from_cbh(cbh_path: &Path, out_dir: &Path, opts: &BuildOptions) -> R
         "Starting direct CBH index build"
     );
 
-    let mut sink = CbhIndexSink::create(out_dir, opts.max_ply)?;
+    let mut sink = CbhIndexSink::create(out_dir, opts.max_ply, cancel)?;
     if let Some(limit) = opts.limit_games {
         let end = limit.min(db.records());
         for_each_range(&db, 1, end, &mut sink)?;
+    } else if cancel.is_some() && db.records() > 32_768 {
+        // Process in chunks when cancellation is enabled so long multi-million-game builds stop promptly.
+        let total = db.records();
+        let chunk = 32_768u32;
+        let mut start = 1u32;
+        while start <= total {
+            if sink.is_cancelled() {
+                return Err(anyhow!("cancelled"));
+            }
+            let end = start.saturating_add(chunk - 1).min(total);
+            for_each_range(&db, start, end, &mut sink)?;
+            start = end.saturating_add(1);
+        }
     } else {
         convert_parallel(&db, &mut sink, opts.threads.max(1), 8192)?;
+    }
+    if sink.is_cancelled() {
+        return Err(anyhow!("cancelled"));
     }
     sink.flush_all()?;
 
@@ -282,7 +323,7 @@ pub fn build_from_cbh(cbh_path: &Path, out_dir: &Path, opts: &BuildOptions) -> R
         postings = sink.stats.postings_written,
         "Compacting 256 Zobrist shards in parallel..."
     );
-    compact_all_shards(out_dir, None)?;
+    compact_all_shards_cancellable(out_dir, None, cancel)?;
 
     let now = Utc::now();
     let meta = DbMeta {
@@ -303,12 +344,23 @@ pub fn build_from_cbh(cbh_path: &Path, out_dir: &Path, opts: &BuildOptions) -> R
 
 /// Sort `.raw` postings (and merge with any existing `.dir`/`.post` if present) into compacted `.dir` + `.post`.
 pub fn compact_all_shards(out_dir: &Path, only_shards: Option<&HashSet<usize>>) -> Result<()> {
+    compact_all_shards_cancellable(out_dir, only_shards, None)
+}
+
+pub fn compact_all_shards_cancellable(
+    out_dir: &Path,
+    only_shards: Option<&HashSet<usize>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let shard_ids: Vec<usize> = match only_shards {
         Some(set) => set.iter().copied().collect(),
         None => (0..NUM_SHARDS).collect(),
     };
 
     shard_ids.par_iter().try_for_each(|&i| -> Result<()> {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(anyhow!("cancelled"));
+        }
         compact_one_shard(out_dir, i)
     })
 }
@@ -399,12 +451,31 @@ pub fn import_pgn_file(
     extra_flags: u8,
     source_label: Option<&str>,
 ) -> Result<ImportStats> {
+    import_pgn_file_cancellable(pgn_path, out_dir, max_ply, extra_flags, source_label, None)
+}
+
+/// Cancellable variant of `import_pgn_file`.
+pub fn import_pgn_file_cancellable(
+    pgn_path: &Path,
+    out_dir: &Path,
+    max_ply: usize,
+    extra_flags: u8,
+    source_label: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ImportStats> {
     let file = File::open(pgn_path)
         .with_context(|| format!("failed to open PGN file {}", pgn_path.display()))?;
     let label = source_label
         .map(ToString::to_string)
         .unwrap_or_else(|| pgn_path.display().to_string());
-    import_pgn_reader(BufReader::with_capacity(256 * 1024, file), out_dir, max_ply, extra_flags, &label)
+    import_pgn_reader_cancellable(
+        BufReader::with_capacity(256 * 1024, file),
+        out_dir,
+        max_ply,
+        extra_flags,
+        &label,
+        cancel,
+    )
 }
 
 #[derive(Default)]
@@ -445,13 +516,28 @@ fn parse_pgn_date(s: &str) -> (u16, u8, u8) {
 
 /// Incrementally import PGN games from any buffered reader (file, extracted TWIC zip, etc.) with deduplication.
 pub fn import_pgn_reader<R: BufRead>(
-    mut reader: R,
+    reader: R,
     out_dir: &Path,
     max_ply: usize,
     extra_flags: u8,
     source_label: &str,
 ) -> Result<ImportStats> {
+    import_pgn_reader_cancellable(reader, out_dir, max_ply, extra_flags, source_label, None)
+}
+
+/// Cancellable variant of `import_pgn_reader`.
+pub fn import_pgn_reader_cancellable<R: BufRead>(
+    mut reader: R,
+    out_dir: &Path,
+    max_ply: usize,
+    extra_flags: u8,
+    source_label: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<ImportStats> {
     let t0 = std::time::Instant::now();
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err(anyhow!("cancelled"));
+    }
     fs::create_dir_all(out_dir.join("shards"))?;
 
     let mut meta = DbMeta::load(out_dir).unwrap_or_else(|_| {
@@ -634,6 +720,9 @@ pub fn import_pgn_reader<R: BufRead>(
     };
 
     loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(anyhow!("cancelled"));
+        }
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
@@ -666,6 +755,9 @@ pub fn import_pgn_reader<R: BufRead>(
             movetext.push(' ');
         }
     }
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err(anyhow!("cancelled"));
+    }
     if in_moves {
         flush_game(&mut headers, &mut movetext, &mut stats)?;
     }
@@ -684,7 +776,7 @@ pub fn import_pgn_reader<R: BufRead>(
             added = stats.games_added,
             "Compacting updated shards..."
         );
-        compact_all_shards(out_dir, Some(&touched_shards))?;
+        compact_all_shards_cancellable(out_dir, Some(&touched_shards), cancel)?;
     }
 
     meta.total_games = next_game_id as u64;

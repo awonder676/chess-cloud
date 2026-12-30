@@ -63,6 +63,8 @@ pub struct UciEngine {
     stale_bestmoves_expected: Arc<AtomicU64>,
     /// Signaled immediately when `bestmove` arrives or stdout closes.
     bestmove_notify: Arc<Notify>,
+    /// Signaled immediately when `readyok` arrives (used for bounded UCI resync after missing `bestmove`).
+    readyok_notify: Arc<Notify>,
     handshake_timeout: Duration,
     stop_wait_timeout: Duration,
 }
@@ -96,6 +98,7 @@ impl UciEngine {
             search_running: Arc::new(AtomicBool::new(false)),
             stale_bestmoves_expected: Arc::new(AtomicU64::new(0)),
             bestmove_notify: Arc::new(Notify::new()),
+            readyok_notify: Arc::new(Notify::new()),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             stop_wait_timeout: DEFAULT_STOP_WAIT_TIMEOUT,
         }
@@ -148,6 +151,7 @@ impl UciEngine {
             self.search_running.clone(),
             self.stale_bestmoves_expected.clone(),
             self.bestmove_notify.clone(),
+            self.readyok_notify.clone(),
         )
         .await
         {
@@ -188,6 +192,7 @@ impl UciEngine {
         search_running: Arc<AtomicBool>,
         stale_bestmoves_expected: Arc<AtomicU64>,
         bestmove_notify: Arc<Notify>,
+        readyok_notify: Arc<Notify>,
     ) -> Result<RunningEngine> {
         let mut cmd = Command::new(&cfg.binary);
         cmd.args(&cfg.args)
@@ -367,12 +372,15 @@ impl UciEngine {
                             search_id: (sid > 0).then_some(sid),
                         });
                     }
+                } else if line.trim() == "readyok" {
+                    readyok_notify.notify_waiters();
                 }
             }
 
             // Stdout reached EOF: if this exact process is still the active handle, it crashed unexpectedly.
             search_running.store(false, Ordering::SeqCst);
             bestmove_notify.notify_waiters();
+            readyok_notify.notify_waiters();
             let crashed = {
                 let mut guard = state_ref.lock().await;
                 if guard.as_ref().map(|e| e.process_seq) == Some(proc_seq) {
@@ -457,9 +465,43 @@ impl UciEngine {
         if self.search_running.load(Ordering::SeqCst) {
             let wait_res = tokio::time::timeout(self.stop_wait_timeout, notified).await;
             if wait_res.is_err() && self.search_running.swap(false, Ordering::SeqCst) {
-                // Engine did not emit `bestmove` before timeout; swallow its late `bestmove` when it arrives.
+                // Engine did not emit `bestmove` before timeout.
+                // Probe with a UCI `isready` -> `readyok` synchronization barrier so that an engine
+                // which permanently omits `bestmove` does NOT leave `stale_bestmoves_expected > 0`
+                // suppressing all future analysis forever.
                 self.stale_bestmoves_expected.fetch_add(1, Ordering::SeqCst);
-                warn!(id = %self.id, "Timed out waiting for bestmove after stop; will ignore late bestmove");
+                warn!(id = %self.id, "Timed out waiting for bestmove after stop; probing isready/readyok to resync");
+
+                let ready_notified = self.readyok_notify.notified();
+                let sent_isready = {
+                    let mut guard = self.inner.lock().await;
+                    if let Some(eng) = guard.as_mut() {
+                        eng.stdin.write_all(b"isready\n").await.is_ok()
+                            && eng.stdin.flush().await.is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if sent_isready {
+                    let resync_res = tokio::time::timeout(self.stop_wait_timeout, ready_notified).await;
+                    if resync_res.is_ok() {
+                        // Engine responded `readyok`, proving it is synchronized and idle:
+                        // clear stale counter so subsequent `EngineInfo` lines are never suppressed.
+                        self.stale_bestmoves_expected.store(0, Ordering::SeqCst);
+                        info!(id = %self.id, "Engine resynchronized via readyok after missing bestmove");
+                    } else {
+                        // Engine ignored both `stop` and `isready` — process is wedged; terminate it
+                        // so the next analysis call cleanly spawns a fresh process.
+                        warn!(id = %self.id, "Engine failed isready resync after missing bestmove; recycling wedged process");
+                        self.stale_bestmoves_expected.store(0, Ordering::SeqCst);
+                        if let Some(mut eng) = self.inner.lock().await.take() {
+                            let _ = eng.child.kill().await;
+                            let _ = eng.child.wait().await;
+                        }
+                        *self.last_error.lock().await =
+                            Some(format!("{} became unresponsive and was restarted", self.id));
+                    }
+                }
             }
         }
         Ok(())
@@ -521,6 +563,16 @@ impl UciEngine {
         let _ = self.stop_and_wait_locked().await;
         if self.latest_requested_id.load(Ordering::SeqCst) != sid {
             return Ok(sid);
+        }
+
+        // If `stop_and_wait_locked` recycled a wedged engine process, transparently restart it.
+        if self.inner.lock().await.is_none() {
+            if self.ensure_started().await.is_err() {
+                return Ok(sid);
+            }
+            if self.latest_requested_id.load(Ordering::SeqCst) != sid {
+                return Ok(sid);
+            }
         }
 
         let mut guard = self.inner.lock().await;
@@ -928,6 +980,86 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         assert!(!eng.is_running().await);
         assert!(eng.inner.lock().await.is_none());
 
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[tokio::test]
+    async fn missing_bestmove_recovers_via_isready_without_suppressing_future_analysis() {
+        // Mock UCI engine that intentionally omits `bestmove` when receiving `stop`,
+        // but still honors `isready` -> `readyok` and subsequent `go` commands.
+        let script = write_mock_uci_script(
+            "omit_bestmove",
+            r#"
+$cur = "e2e4"
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $t = $line.Trim()
+  if ($t -eq 'uci') { [Console]::Out.WriteLine('id name NoBestMoveSF'); [Console]::Out.WriteLine('uciok'); [Console]::Out.Flush() }
+  elseif ($t -eq 'isready') { [Console]::Out.WriteLine('readyok'); [Console]::Out.Flush() }
+  elseif ($t -like 'position*d2d4*') { $cur = "d7d5" }
+  elseif ($t -like 'position*') { $cur = "e2e4" }
+  elseif ($t -like 'go*') {
+    [Console]::Out.WriteLine("info depth 10 multipv 1 score cp 33 pv $cur")
+    [Console]::Out.Flush()
+  }
+  elseif ($t -eq 'stop') {
+    # Permanently omit bestmove!
+  }
+  elseif ($t -eq 'quit') { break }
+}
+"#,
+        );
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let eng = UciEngine::new_lazy(mock_cfg(&script), tx)
+            .with_timeouts(Duration::from_secs(5), Duration::from_millis(180));
+
+        // Search 301 starts and emits info
+        eng.start_analysis(Some("startpos"), &[], 1, None, None, Some(301))
+            .await
+            .unwrap();
+
+        let mut saw_301 = false;
+        let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline1 {
+            if let Ok(Ok(BridgeEvent::EngineInfo { search_id: Some(301), .. })) =
+                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                saw_301 = true;
+                break;
+            }
+        }
+        assert!(saw_301, "expected search_id 301 EngineInfo");
+
+        // Search 302 sends `stop`, times out waiting for `bestmove`, resyncs via `isready`/`readyok`,
+        // clears `stale_bestmoves_expected`, and MUST still stream search 302 EngineInfo!
+        eng.start_analysis(
+            Some("startpos"),
+            &["d2d4".to_string()],
+            1,
+            None,
+            None,
+            Some(302),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_302 = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Ok(BridgeEvent::EngineInfo { search_id: Some(302), info, .. })) =
+                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            {
+                assert_eq!(info.pv.first().map(String::as_str), Some("d7d5"));
+                saw_302 = true;
+                break;
+            }
+        }
+        assert!(
+            saw_302,
+            "future analysis (search_id 302) was permanently suppressed after missing bestmove!"
+        );
+
+        eng.unload().await;
         let _ = std::fs::remove_file(&script);
     }
 }

@@ -87,6 +87,8 @@ pub struct TunnelState {
     pub managed: HashMap<u64, ManagedInstanceRecord>,
     /// Set of instance IDs currently undergoing a lifecycle mutation (destroy/stop) to prevent duplicate races.
     pub in_flight_ops: HashSet<u64>,
+    /// Set of instance IDs that already have a local background timer task running.
+    pub active_timers: HashSet<u64>,
     pub auto_destroy_on_exit: bool,
 }
 
@@ -101,6 +103,7 @@ impl Default for TunnelState {
             last_error: Arc::new(Mutex::new(None)),
             managed: HashMap::new(),
             in_flight_ops: HashSet::new(),
+            active_timers: HashSet::new(),
             auto_destroy_on_exit: true,
         }
     }

@@ -334,6 +334,7 @@ async fn main() -> Result<()> {
             }
             let now = Utc::now();
             let mut to_reconcile: Vec<u64> = Vec::new();
+            let mut to_monitor: Vec<u64> = Vec::new();
             {
                 let mut t = st_rec.vast_tunnel.lock().await;
                 for rec in ledger.instances {
@@ -342,15 +343,25 @@ async fn main() -> Result<()> {
                             && rec.deadline.map(|d| now >= d).unwrap_or(true));
                     if should_clean {
                         to_reconcile.push(rec.id);
+                    } else if rec.mode == vast::ManagedMode::Auto && rec.deadline.is_some() {
+                        to_monitor.push(rec.id);
                     }
                     t.managed.entry(rec.id).or_insert(rec);
                 }
+            }
+            // Recreate local safety-timer tasks for recovered future-deadline Auto instances!
+            for cid in to_monitor {
+                info!(instance_id = cid, "Restored local safety timer for recovered Vast.ai instance");
+                routes::spawn_instance_timer(st_rec.clone(), cid);
             }
             if to_reconcile.is_empty() {
                 return;
             }
             let Some(k) = vast::load_api_key(st_rec.vast_api_key.as_deref(), &st_rec.mywork_dir) else {
                 warn!(?to_reconcile, "Pending Vast.ai cleanups found in ledger, but no API key is configured");
+                for cid in to_reconcile {
+                    routes::spawn_instance_timer(st_rec.clone(), cid);
+                }
                 return;
             };
             for cid in to_reconcile {
@@ -378,6 +389,8 @@ async fn main() -> Result<()> {
                                 "Pending cleanup for Vast.ai #{cid} failed — open Cloud / SSH to retry Destroy: {err}"
                             ),
                         });
+                        // Keep retrying via background timer so failed cleanup is not forgotten
+                        routes::spawn_instance_timer(st_rec.clone(), cid);
                     }
                 }
             }

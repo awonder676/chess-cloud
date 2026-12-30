@@ -973,8 +973,9 @@ function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetC
     createNewBoardTab(fallbackLabel || 'Game', true);
   }
   importPgnText(pgnText, '', targetCursor);
-  const resolvedIdx = myworkPath ? (gameIndex ?? 0) : null;
-  const resolvedFp = fingerprint || (myworkPath && typeof resolvedIdx === 'number' ? pgnSingleFingerprintCache.get(`${myworkPath}#${resolvedIdx}`) || null : null);
+  // NEVER infer index 0 for an unknown game identity — require an explicit numeric gameIndex.
+  const resolvedIdx = (myworkPath && typeof gameIndex === 'number' && !Number.isNaN(gameIndex)) ? gameIndex : null;
+  const resolvedFp = fingerprint || (myworkPath && resolvedIdx !== null ? pgnSingleFingerprintCache.get(`${myworkPath}#${resolvedIdx}`) || null : null);
   setActiveMyWorkFile(myworkPath, resolvedIdx, resolvedFp);
   renderGameHeaderBanner();
   const cur = boards.find(b => b.id === activeBoardId);
@@ -4443,7 +4444,8 @@ function makeDbmGameRow(g, isMyWorkPath, tbody) {
   tr.ondblclick = async () => {
     try {
       const pgn = await loadPgn();
-      openGameInTab(pgn, mwPath, `${shortSurname(g.white)} – ${shortSurname(g.black)}`, null, mwPath ? (g.index ?? 0) : null);
+      const mwIdx = (mwPath && typeof g.index === 'number' && !Number.isNaN(g.index)) ? g.index : null;
+      openGameInTab(pgn, mwPath, `${shortSurname(g.white)} – ${shortSurname(g.black)}`, null, mwIdx);
       switchMainView('board');
       toast(`Opened: ${g.white} – ${g.black}`);
     } catch {}
@@ -5572,32 +5574,50 @@ if ($('dbmTtBtn')) {
 })();
 
 // Load Previous / Next Game in the active MyWork database (wraps around cleanly!)
+let adjacentNavSeq = 0;
 async function loadAdjacentDbGame(delta) {
+  const myNavSeq = ++adjacentNavSeq;
   const originBoardId = activeBoardId;
   const originPath = activeMyWorkPath;
   const originIdx = activeMyWorkGameIndex;
   if (!originBoardId || !originPath || typeof originIdx !== 'number') return;
   const curBoard = boards.find(b => b.id === originBoardId);
-  if (curBoard?.dirty) {
+  if (!curBoard) return;
+  if (curBoard.dirty) {
     if (cfg.autoSaveLinked) {
       const saveRes = await saveBoardToMyWork(originBoardId, { isAutoSave: true });
       if (!saveRes || !saveRes.ok) {
         toast('Could not save current game — cancelled switching games to protect your changes.');
         return;
       }
-      if (activeBoardId !== originBoardId) return;
+      const afterSaveBoard = boards.find(b => b.id === originBoardId);
+      if (myNavSeq !== adjacentNavSeq || activeBoardId !== originBoardId || !afterSaveBoard || afterSaveBoard.dirty) {
+        return;
+      }
     } else if (!window.confirm('You have unsaved changes on this game. Discard and load the next/previous game?')) {
       return;
     }
   }
+  const expectedRev = (boards.find(b => b.id === originBoardId)?.editRev) || 0;
+  const guardStillValid = () => {
+    if (myNavSeq !== adjacentNavSeq || activeBoardId !== originBoardId) return false;
+    const b = boards.find(x => x.id === originBoardId);
+    if (!b) return false;
+    if (b.activeMyWorkPath !== originPath || b.activeMyWorkGameIndex !== originIdx) return false;
+    if ((b.editRev || 0) !== expectedRev) {
+      toast('Kept your new edits on this board (cancelled game switch).');
+      return false;
+    }
+    return true;
+  };
   try {
     const games = await fetchMyWorkGamesForPath(originPath);
-    if (!games.length || activeBoardId !== originBoardId) return;
+    if (!games.length || !guardStillValid()) return;
     const total = games.length;
     const nextIdx = ((originIdx + delta) % total + total) % total;
     const g = games[nextIdx];
     const pgn = await fetchSingleMyWorkGamePgn(originPath, nextIdx);
-    if (activeBoardId !== originBoardId) return;
+    if (!guardStillValid()) return;
     const fp = pgnSingleFingerprintCache.get(`${originPath}#${nextIdx}`) || null;
     const label = `${shortSurname(g?.white || '?')} – ${shortSurname(g?.black || '?')}`;
     importPgnText(pgn, '');
@@ -5856,10 +5876,16 @@ if ($('editGameInfoForm')) {
     try {
       if (ctx.mode === 'db' && ctx.mwPath && typeof ctx.game?.index === 'number') {
         const rawPgn = await ctx.loadPgn();
+        const fp = pgnSingleFingerprintCache.get(`${ctx.mwPath}#${ctx.game.index}`) || null;
         const updatedPgn = rewritePgnHeaders(rawPgn, h);
         await bridgeFetch('/api/mywork/replace-game', {
           method: 'POST',
-          body: JSON.stringify({ path: ctx.mwPath, index: ctx.game.index, pgn: updatedPgn }),
+          body: JSON.stringify({
+            path: ctx.mwPath,
+            index: ctx.game.index,
+            pgn: updatedPgn,
+            expected_fingerprint: fp,
+          }),
         });
         invalidateMyWorkCache(ctx.mwPath);
         $('editGameInfoDialog').close();
@@ -6937,6 +6963,13 @@ function saveBoardToMyWork(boardId = null, opts = {}) {
     try {
       const pgn = buildRichPgnForBoard(b);
       const hasIndex = typeof originIdx === 'number' && !Number.isNaN(originIdx);
+      if (hasIndex && !originFp) {
+        if (!opts.isAutoSave && b.id === activeBoardId) {
+          toast('Missing target game fingerprint — use Save As to avoid overwriting the wrong game.');
+          openSaveDialog();
+        }
+        return { ok: false, error: 'Missing target game fingerprint', conflict: true };
+      }
       const endpoint = hasIndex ? '/api/mywork/replace-game' : '/api/mywork/append';
       const payload = hasIndex
         ? { path: originPath, index: originIdx, pgn, expected_fingerprint: originFp }
@@ -10426,7 +10459,10 @@ function renderSortableGamesTable({ container, games, dbKey, fromFen, cfgHiddenK
           const pgn = await fetchThisGamePgn();
           if (pgn) {
             const matchPly = findMatchingPly(pgn, (frozenDbFen || chess.fen()).split(' ').slice(0, 4).join(' '));
-            openGameInTab(pgn, mwPath || null, lbl, matchPly !== null ? matchPly : 0);
+            const mwIdx = mwPath
+              ? (typeof g._myworkGameIndex === 'number' ? g._myworkGameIndex : (typeof g.index === 'number' ? g.index : null))
+              : null;
+            openGameInTab(pgn, mwPath || null, lbl, matchPly !== null ? matchPly : 0, mwIdx);
           }
         } },
         'sep',
