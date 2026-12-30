@@ -123,7 +123,28 @@ Talon's speed and low footprint are defining features. Evaluate every new featur
 
 ---
 
-## 8. Repository Architecture Overview
+## 8. Preventing Feature Bloat & Long-Term Maintainability
+
+As Talon grows, every new feature must preserve the application's lightweight architecture, responsiveness, and long-term maintainability:
+
+1. **Zero-cost when inactive** — optional features must consume negligible CPU and memory when not in use.
+2. **Lazy initialization** — load expensive resources and initialize optional functionality only when needed.
+3. **No background overhead** — avoid unnecessary startup requests, background polling, persistent timers, and global event listeners.
+4. **Bounded caches & clean teardown** — keep all caches bounded and release feature-specific resources when their associated views or boards are closed.
+5. **Minimal dependencies** — avoid introducing heavy dependencies unless there is a demonstrated technical need.
+6. **Preserve core stack** — keep the existing Rust + native WebView + vanilla JavaScript architecture.
+7. **Modular frontend growth** — avoid continually expanding `web/app.js`; implement substantial new features in dedicated modules with clear interfaces and explicit ownership of their state.
+8. **Incremental extraction** — gradually extract existing self-contained functionality when working on related features; avoid broad, unrelated rewrites.
+9. **Reuse core infrastructure** — reuse existing chess logic, database access, engine management, and saving infrastructure rather than duplicating it.
+10. **Async safety** — ensure all new asynchronous operations guard against updating stale boards, positions, databases, or views.
+11. **Backward & portable compatibility** — preserve compatibility with existing user data and portable installations.
+12. **Targeted regression tests** — add targeted regression tests for important new behavior.
+13. **Measure impact** — evaluate significant changes for startup latency, idle RAM, CPU usage, navigation responsiveness, and release size.
+14. **Clean primary workspace** — keep advanced functionality discoverable without cluttering the primary chess workspace.
+
+---
+
+## 9. Repository Architecture Overview
 
 | Path | Role |
 | --- | --- |
