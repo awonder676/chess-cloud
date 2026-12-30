@@ -836,6 +836,7 @@ function openGameInTab(pgnText, myworkPath = null, fallbackLabel = null, targetC
   if (cur) cur.dirty = false;
   persistBoards();
   renderBoardsBar();
+  recordRecentGame(pgnText, myworkPath, myworkPath ? (gameIndex ?? 0) : null, activeGameHeaders, cur?.title || fallbackLabel || 'Game');
 }
 
 function saveLocalStudy() {
@@ -3786,6 +3787,7 @@ function openOrFocusDbmTab(kind, path, label) {
   if (!dbmOpenTabs.some(t => t.id === id)) {
     dbmOpenTabs.push({ id, kind, group, label, path });
   }
+  recordRecentDb(kind === 'baza' ? 'baza' : path, kind, path, label);
   dbmCollapsedGroups.delete(group);
   activateDbmTab(id);
 }
@@ -4547,6 +4549,51 @@ async function copyOrExportMyWorkDb(relPath, mode = 'copy') {
   }
 }
 
+function recordRecentDb(key, kind, path, label) {
+  if (!key) return;
+  const list = Array.isArray(cfg.recentDbs) ? cfg.recentDbs.filter(x => x && x.key !== key) : [];
+  list.unshift({ key, kind, path: path || null, label: label || key, ts: Date.now() });
+  cfg.recentDbs = list.slice(0, 5);
+  writeJSON(STORAGE_CFG, cfg);
+}
+
+function recordRecentGame(pgnText, myworkPath, gameIndex, headers, title) {
+  const h = headers || {};
+  const dedupKey = myworkPath ? `mw:${myworkPath}#${gameIndex ?? 0}` : `raw:${title || ''}|${h.white || ''}|${h.black || ''}`;
+  const list = Array.isArray(cfg.recentGames) ? cfg.recentGames.filter(x => x && x.key !== dedupKey) : [];
+  list.unshift({
+    key: dedupKey,
+    title: title || `${h.white || '?'} – ${h.black || '?'}`,
+    white: h.white || '?',
+    black: h.black || '?',
+    result: h.result || '*',
+    eco: h.eco || '',
+    event: h.event || '',
+    myworkPath: myworkPath || null,
+    gameIndex: myworkPath ? (gameIndex ?? 0) : null,
+    // Keep MyWork entries tiny (re-fetched from disk on open); store compact PGN only for Reference/unsaved games
+    pgn: myworkPath ? null : String(pgnText || '').slice(0, 14000),
+    ts: Date.now(),
+  });
+  cfg.recentGames = list.slice(0, 15);
+  writeJSON(STORAGE_CFG, cfg);
+}
+
+function togglePinDb(dbKey, title) {
+  const list = Array.isArray(cfg.pinnedDbs) ? [...cfg.pinnedDbs] : [];
+  const idx = list.indexOf(dbKey);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    toast(`Unpinned "${title}" from Library`);
+  } else {
+    list.push(dbKey);
+    toast(`📌 Pinned "${title}" to Library`);
+  }
+  cfg.pinnedDbs = list;
+  writeJSON(STORAGE_CFG, cfg);
+  loadDatabasesWindow();
+}
+
 async function loadDatabasesWindow() {
   renderMiniBoard(Chess.START_FEN);
   const sideEl = $('dbmFolderTree');
@@ -4577,6 +4624,7 @@ async function loadDatabasesWindow() {
   }
   walk(mwNodes);
   dbmAllMyWorkPaths = mwFiles.map(f => f.path);
+  const mwByPath = new Map(mwFiles.map(f => [f.path, f]));
 
   // Update file datalist for Save Game As
   const fl = $('myworkFileList');
@@ -4589,28 +4637,163 @@ async function loadDatabasesWindow() {
   } catch {}
   const hiddenSet = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
   const hiddenCount = mwFiles.filter(f => hiddenSet.has(f.path)).length + (hiddenSet.has('baza') ? 1 : 0);
+  const pinnedList = (Array.isArray(cfg.pinnedDbs) ? cfg.pinnedDbs : []).filter(k => k === 'baza' || mwByPath.has(k));
+  const pinnedSet = new Set(pinnedList);
+  const recentDbs = (Array.isArray(cfg.recentDbs) ? cfg.recentDbs : []).filter(x => x && (x.key === 'baza' || mwByPath.has(x.key)));
+  const recentGames = Array.isArray(cfg.recentGames) ? cfg.recentGames : [];
+
+  const openDbByKey = (dbKey) => {
+    if (dbKey === 'baza') {
+      openOrFocusDbmTab('baza', null, 'Baza (17.3M)');
+    } else {
+      const f = mwByPath.get(dbKey);
+      const label = f ? f.name.replace(/\.pgn$/i, '') : dbKey.split('/').pop().replace(/\.pgn$/i, '');
+      openOrFocusDbmTab('mywork', dbKey, label);
+    }
+  };
+  const labelForDbKey = (dbKey) => {
+    if (dbKey === 'baza') return `Baza (${refCount ? (refCount / 1e6).toFixed(1) + 'M' : 'Ref'})`;
+    const f = mwByPath.get(dbKey);
+    return f ? f.name.replace(/\.pgn$/i, '') : dbKey.split('/').pop().replace(/\.pgn$/i, '');
+  };
 
   sideEl.innerHTML = '';
-  const mkSide = (label, filterVal) => {
+  const mkGroup = (title) => {
+    const g = document.createElement('div');
+    g.className = 'dbm-side-group';
+    g.textContent = title;
+    sideEl.append(g);
+  };
+  const mkSide = (icon, label, filterVal, countText = '', onClickOverride = null, onCtx = null) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'dbm-side-item' + (dbmActiveSource === filterVal ? ' active' : '');
-    b.textContent = label;
-    b.onclick = () => {
+    b.className = 'dbm-side-item' + (!onClickOverride && dbmActiveSource === filterVal ? ' active' : '');
+    b.innerHTML = `<span>${icon}</span><span class="dbm-side-label">${escHtml(label)}</span>${countText !== '' ? `<span class="dbm-side-count">${escHtml(String(countText))}</span>` : ''}`;
+    b.title = label;
+    b.onclick = onClickOverride || (() => {
       dbmActiveSource = filterVal;
       loadDatabasesWindow();
-    };
+    });
+    if (onCtx) b.oncontextmenu = onCtx;
     sideEl.append(b);
   };
-  mkSide('★ All Databases', 'baza');
-  mkSide(`Reference: Baza (${refCount ? (refCount / 1e6).toFixed(1) + 'M' : '—'})`, 'ref');
-  for (const f of folders) mkSide(`📁 ${f}`, `folder:${f}`);
-  if (hiddenCount > 0 || dbmActiveSource === 'hidden') {
-    mkSide(`👁 Hidden (${hiddenCount})`, 'hidden');
+
+  // 1. LIBRARY
+  mkGroup('Library');
+  mkSide('📚', 'All Databases', 'baza', mwFiles.length + (hiddenSet.has('baza') ? 0 : 1));
+  mkSide('🕒', 'Recent Games', 'recent-games', recentGames.length);
+  mkSide('🕘', 'Recent Databases', 'recent-dbs', recentDbs.length);
+
+  // 2. PINNED (Windows Quick Access / Library pins)
+  mkGroup('Pinned');
+  if (!pinnedList.length) {
+    const hint = document.createElement('div');
+    hint.className = 'dbm-side-hint';
+    hint.textContent = 'Right-click any DB → Pin';
+    sideEl.append(hint);
+  } else {
+    for (const pk of pinnedList) {
+      const lbl = labelForDbKey(pk);
+      mkSide('📌', lbl, `pin:${pk}`, '', () => openDbByKey(pk), e => {
+        showContextMenu(e, [
+          { label: `📂 Open ${lbl}`, action: () => openDbByKey(pk) },
+          { label: `✕ Unpin from Library`, action: () => togglePinDb(pk, lbl) },
+        ]);
+      });
+    }
   }
-  mkSide(`🗑 Recently Deleted (${trashItems.length})`, 'trash');
+
+  // 3. RECENT DATABASES (quick jump to last 5 opened)
+  if (recentDbs.length) {
+    mkGroup('Recent Databases');
+    for (const rd of recentDbs.slice(0, 5)) {
+      const lbl = labelForDbKey(rd.key);
+      const isPin = pinnedSet.has(rd.key);
+      mkSide(rd.key === 'baza' ? '👑' : '📂', lbl, `rec:${rd.key}`, '', () => openDbByKey(rd.key), e => {
+        showContextMenu(e, [
+          { label: `📂 Open ${lbl}`, action: () => openDbByKey(rd.key) },
+          { label: isPin ? '✕ Unpin from Library' : '📌 Pin to Library', action: () => togglePinDb(rd.key, lbl) },
+        ]);
+      });
+    }
+  }
+
+  // 4. FOLDERS (only shown when user actually has subfolders in MyWork)
+  if (folders.length) {
+    mkGroup('Folders');
+    for (const f of folders) mkSide('📁', f, `folder:${f}`);
+  }
+
+  // 5. MORE
+  mkGroup('More');
+  if (hiddenCount > 0 || dbmActiveSource === 'hidden') {
+    mkSide('👁', 'Hidden', 'hidden', hiddenCount);
+  }
+  mkSide('🗑', 'Recently Deleted', 'trash', trashItems.length);
 
   listEl.innerHTML = '';
+
+  // Special view: Recently Opened Games (last 15)
+  if (dbmActiveSource === 'recent-games') {
+    if ($('dbmSectionTitle')) $('dbmSectionTitle').textContent = `Recently Opened Games (${recentGames.length})`;
+    if (!recentGames.length) {
+      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">No recently opened games yet. Open any game from your databases and the last 15 will appear here.</td></tr>';
+      return;
+    }
+    for (const rg of recentGames) {
+      const tr = document.createElement('tr');
+      const srcLabel = rg.myworkPath ? rg.myworkPath.replace(/\.pgn$/i, '') : 'Reference / Board';
+      const titleTxt = rg.white && rg.black && (rg.white !== '?' || rg.black !== '?')
+        ? `${rg.white} – ${rg.black}`
+        : (rg.title || 'Game');
+      tr.innerHTML = `
+        <td style="text-align:center;width:26px">♟</td>
+        <td class="g-player">${escHtml(titleTxt)}</td>
+        <td class="g-elo">${escHtml(rg.result || '*')}</td>
+        <td class="g-elo">${escHtml(rg.eco || '—')}</td>
+        <td class="g-yr">${escHtml(formatShortDate(rg.ts))}</td>
+        <td class="g-yr">${rg.gameIndex != null ? '#' + (rg.gameIndex + 1) : '—'}</td>
+        <td class="g-eco">${rg.myworkPath ? 'PGN' : 'GAME'}</td>
+        <td class="g-ev" style="max-width:260px">${escHtml(srcLabel)}</td>
+      `;
+      const doOpenRecent = async () => {
+        try {
+          if (rg.myworkPath && rg.gameIndex != null) {
+            const pgn = await fetchSingleMyWorkGamePgn(rg.myworkPath, rg.gameIndex);
+            openGameInTab(pgn, rg.myworkPath, titleTxt, null, rg.gameIndex);
+            switchMainView('board');
+          } else if (rg.pgn) {
+            openGameInTab(rg.pgn, null, titleTxt);
+            switchMainView('board');
+          } else {
+            toast('Could not reload this game snapshot.');
+          }
+        } catch (err) {
+          toast(`Open failed: ${err.message}`);
+        }
+      };
+      tr.ondblclick = doOpenRecent;
+      tr.oncontextmenu = e => {
+        showContextMenu(e, [
+          { label: `♟ Open "${titleTxt}"`, action: doOpenRecent },
+          ...(rg.myworkPath ? [{ label: `📂 Open ${srcLabel}`, action: () => openDbByKey(rg.myworkPath) }] : []),
+          'sep',
+          { label: '✕ Remove from Recent Games', action: () => {
+            cfg.recentGames = (cfg.recentGames || []).filter(x => x.key !== rg.key);
+            writeJSON(STORAGE_CFG, cfg);
+            loadDatabasesWindow();
+          } },
+          { label: '🗑 Clear All Recent Games', danger: true, action: () => {
+            cfg.recentGames = [];
+            writeJSON(STORAGE_CFG, cfg);
+            loadDatabasesWindow();
+          } },
+        ]);
+      };
+      listEl.append(tr);
+    }
+    return;
+  }
 
   // Special view: Recently Deleted (14-day auto-flush trash)
   if (dbmActiveSource === 'trash') {
@@ -4667,7 +4850,11 @@ async function loadDatabasesWindow() {
   }
 
   if ($('dbmSectionTitle')) {
-    $('dbmSectionTitle').textContent = dbmActiveSource === 'hidden' ? `Hidden Databases (${hiddenCount})` : 'My Databases';
+    $('dbmSectionTitle').textContent = dbmActiveSource === 'hidden'
+      ? `Hidden Databases (${hiddenCount})`
+      : dbmActiveSource === 'recent-dbs'
+        ? `Recent Databases (${recentDbs.length})`
+        : 'My Databases';
   }
   const syncSelectAllCb = () => {
     const allCb = $('dbmSelectAllDbs');
@@ -4693,10 +4880,11 @@ async function loadDatabasesWindow() {
     const tr = document.createElement('tr');
     const isChecked = dbmSelectedDbs.has(dbKey);
     const isHidden = hiddenSet.has(dbKey);
+    const isPinned = pinnedSet.has(dbKey);
     const isBaza = dbKey === 'baza';
     tr.innerHTML = `
       <td style="text-align:center;width:26px"><input type="checkbox" class="db-select-check" data-db-key="${escHtml(dbKey)}"${isChecked ? ' checked' : ''} title="Include in Ctrl+F Selected Databases search"></td>
-      <td class="g-player">${renderDbIconHtml(dbKey, title)}${escHtml(title)}</td>
+      <td class="g-player">${renderDbIconHtml(dbKey, title)}${escHtml(title)}${isPinned ? ' <span title="Pinned to Library" style="opacity:0.75;font-size:11px">📌</span>' : ''}</td>
       <td class="g-elo">${escHtml(gamesStr)}</td>
       <td class="g-elo">${escHtml(sizeStr)}</td>
       <td class="g-yr">${escHtml(modStr)}</td>
@@ -4729,6 +4917,7 @@ async function loadDatabasesWindow() {
       };
       const items = [
         { label: `📂 Open ${title}`, action: onOpen },
+        { label: isPinned ? '✕ Unpin from Library' : '📌 Pin to Library', action: () => togglePinDb(dbKey, title) },
         { label: `🌲 Opening Reference Tree (New Board)`, action: () => openTempRefTreeBoard(dbKey, title) },
         { label: `🔍 Search in ${title} (Ctrl+F)`, action: () => {
           dbmSelectedDbs.clear();
@@ -4772,6 +4961,45 @@ async function loadDatabasesWindow() {
     listEl.append(tr);
     return tr;
   };
+
+  if (dbmActiveSource === 'recent-dbs') {
+    if (!recentDbs.length) {
+      listEl.innerHTML = '<tr><td colspan="8" style="color:var(--muted);padding:14px">No recently opened databases yet. Double-click any database to open it.</td></tr>';
+      return;
+    }
+    for (const rd of recentDbs) {
+      if (rd.key === 'baza') {
+        addDbRow(
+          'baza',
+          'Baza (Reference DB)',
+          refCount.toLocaleString(),
+          '12.7 GB',
+          formatShortDate(rd.ts),
+          '—',
+          'ZOBRIST',
+          'data/db',
+          () => { dbmCurrentMyWorkPath = null; },
+          () => openOrFocusDbmTab('baza', null, 'Baza (17.3M)')
+        );
+      } else if (mwByPath.has(rd.key)) {
+        const f = mwByPath.get(rd.key);
+        addDbRow(
+          f.path,
+          f.name.replace(/\.pgn$/i, ''),
+          (f.games || 1).toLocaleString(),
+          formatBytesShort(f.size_bytes),
+          formatShortDate(f.modified_ms),
+          formatShortDate(f.created_ms),
+          'PGN',
+          `MyWork/${f.path}`,
+          () => { dbmCurrentMyWorkPath = f.path; },
+          () => openOrFocusDbmTab('mywork', f.path, f.name.replace(/\.pgn$/i, ''))
+        );
+      }
+    }
+    syncSelectAllCb();
+    return;
+  }
 
   let autoLoaded = false;
   const showBaza = (dbmActiveSource === 'baza' && !hiddenSet.has('baza'))
@@ -6653,6 +6881,8 @@ $('analyzeToggleBtn').onclick = async () => {
   renderBoardsBar();
   if (analyzePaused) {
     try { await bridgeFetch('/stop', { method: 'POST' }); } catch {}
+    // Unload Lc0 immediately on pause to free 400-800 MB RAM; it reloads lazily on resume.
+    unloadEngineProcess('lc0');
   } else {
     scheduleAnalyze();
   }
@@ -7285,6 +7515,15 @@ async function loadVastOffers() {
   }
 }
 
+function clearActiveVastIfMatching(instId = null) {
+  if (instId !== null && activeVastInstanceMeta && activeVastInstanceMeta.id !== instId) return;
+  stopAllVastBootTimers();
+  activeVastInstanceMeta = null;
+  updateCloudInstanceBar();
+  if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = true;
+  if (isCloudMode() && $('engSrcLocal')) $('engSrcLocal').click();
+}
+
 async function loadVastInstances() {
   const tbody = $('vastInstancesBody');
   if (!tbody) return;
@@ -7297,7 +7536,21 @@ async function loadVastInstances() {
     const list = data.instances || [];
     if ($('vastInstCount')) $('vastInstCount').textContent = String(list.length);
     if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = !data.tunnel?.running;
+    // Sync active cloud state: if the previously tracked instance no longer exists or stopped, clear it immediately!
+    if (activeVastInstanceMeta) {
+      const live = list.find(x => x.id === activeVastInstanceMeta.id);
+      const liveSt = live ? (live.actual_status || live.intended_status || '').toLowerCase() : '';
+      if (!live || liveSt === 'exited' || liveSt === 'stopped') {
+        clearActiveVastIfMatching(activeVastInstanceMeta.id);
+        setVastBanner('');
+      }
+    }
     if (!list.length) {
+      if (data.tunnel?.running) {
+        await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+        if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = true;
+      }
+      if (activeVastInstanceMeta) clearActiveVastIfMatching(null);
       tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);padding:14px;text-align:center">No active or resting Vast.ai instances. Launch one from the Marketplace tab!</td></tr>';
       return;
     }
@@ -7332,6 +7585,11 @@ async function loadVastInstances() {
       });
       tr.querySelector('.vi-stop')?.addEventListener('click', async () => {
         try {
+          if (activeVastInstanceMeta?.id === inst.id || data.tunnel?.instance_id === inst.id) {
+            await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+            clearActiveVastIfMatching(inst.id);
+            setVastBanner('');
+          }
           await localApiFetch(`/api/vast/instances/${inst.id}/stop`, { method: 'POST' });
           toast(`Stopped #${inst.id}`);
           loadVastInstances();
@@ -7340,8 +7598,13 @@ async function loadVastInstances() {
       tr.querySelector('.vi-del')?.addEventListener('click', async () => {
         if (!confirm(`Destroy Vast.ai instance #${inst.id}? This stops all billing immediately.`)) return;
         try {
+          if (activeVastInstanceMeta?.id === inst.id || data.tunnel?.instance_id === inst.id) {
+            await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+            clearActiveVastIfMatching(inst.id);
+            setVastBanner('');
+          }
           await localApiFetch(`/api/vast/instances/${inst.id}`, { method: 'DELETE' });
-          toast(`Destroyed #${inst.id}`);
+          toast(`Destroyed #${inst.id} ($0/hr)`);
           loadVastInstances();
         } catch (err) { setVastBanner(err.message, true); }
       });

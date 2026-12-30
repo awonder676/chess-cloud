@@ -1198,11 +1198,22 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 
 }
 .dbm-side-head button { min-height: 22px; padding: 1px 7px; font-size: 11.5px; border: 1px solid var(--line); background: #222; }
 .dbm-folder-tree { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.dbm-side-group {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--muted); padding: 9px 8px 3px; opacity: 0.8; user-select: none;
+}
+.dbm-side-group:first-child { padding-top: 2px; }
+.dbm-side-hint {
+  font-size: 11px; color: var(--muted); opacity: 0.7; padding: 3px 8px 5px; font-style: italic;
+}
 .dbm-side-item {
   width: 100%; justify-content: flex-start; padding: 5px 8px; border-radius: 5px;
   font-size: 12.5px; color: var(--muted); font-weight: 500;
+  display: flex; align-items: center; gap: 6px; text-align: left;
 }
-.dbm-side-item.active { background: var(--lift); color: var(--ice); }
+.dbm-side-item .dbm-side-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dbm-side-item .dbm-side-count { font-size: 10.5px; opacity: 0.7; flex: none; font-variant-numeric: tabular-nums; }
+.dbm-side-item.active { background: var(--lift); color: var(--ice); font-weight: 600; }
 
 .dbm-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 .dbm-top { flex: 1; min-height: 150px; display: flex; flex-direction: column; background: var(--panel); }
