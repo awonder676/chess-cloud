@@ -1,4 +1,5 @@
-//! One local PNG of the last successful startup. Capture uses WebView2's own
+//! One local PNG of the startup library, refreshed after startup and again while
+//! closing. Capture uses WebView2's own
 //! surface, never the screen or other windows. Decoded pixels live only until handoff.
 use std::{
     fs,
@@ -19,6 +20,7 @@ use wry::{WebView, WebViewExtWindows};
 
 const LIMIT: usize = 4 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Cache {
     path: PathBuf,
     key: [u8; 8],
@@ -80,7 +82,13 @@ impl Cache {
         fs::rename(tmp, &self.path)
     }
 
-    pub fn capture(self, view: &WebView, origin: &str) -> windows::core::Result<()> {
+    /// `done` runs once the attempt to write the picture has finished.
+    pub fn capture(
+        self,
+        view: &WebView,
+        origin: &str,
+        done: impl Fn() + 'static,
+    ) -> windows::core::Result<()> {
         // Keep the PNG in memory until the page confirms that it is still the
         // untouched library. Do not delay the handoff for compression or I/O.
         unsafe {
@@ -118,6 +126,7 @@ impl Cache {
                             if result.is_ok() && value == "true" {
                                 let _ = self.save(&bytes);
                             }
+                            done();
                             Ok(())
                         })),
                     )

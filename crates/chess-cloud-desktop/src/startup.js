@@ -1,6 +1,8 @@
 // Only the initial, untouched library is eligible. Never capture the desktop.
 if (window === window.top) {
   window.__talonNativeStartup = true;
+  // Closing Talon reloads the hidden page once to picture the next startup, which begins fresh.
+  if (window.name === 'talon-closing') sessionStorage.clear();
   document.addEventListener('DOMContentLoaded', () => {
     // Don't animate the initial selection, palette or layout over the saved image.
     const instant = document.createElement('style');

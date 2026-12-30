@@ -85,6 +85,46 @@ fn set_window_bg_brush(hwnd: isize, r: u8, g: u8, b: u8) {
     }
 }
 
+/// Makes the window fully transparent and click-through, so it vanishes at once but keeps
+/// drawing. WebView2 stops drawing in hidden or cloaked windows and may never finish the picture.
+#[cfg(windows)]
+fn vanish_window(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let extra = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) != 0
+    }
+}
+
+/// Held by a closing Talon until its process ends, so a quick relaunch does not attach to a
+/// backend that is about to stop. The wait is bounded in case the old process hangs.
+#[cfg(windows)]
+fn hold_closing_lock(wait_ms: u32) -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    unsafe {
+        let lock = CreateMutexW(std::ptr::null(), 0, windows_sys::core::w!("Local\\TalonClosing"));
+        if !lock.is_null() {
+            WaitForSingleObject(lock, wait_ms);
+        }
+        lock
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_closing_talon() {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+    let lock = hold_closing_lock(3000);
+    if !lock.is_null() {
+        unsafe {
+            ReleaseMutex(lock);
+            CloseHandle(lock);
+        }
+    }
+}
+
 fn bridge_exe_name() -> &'static str {
     if cfg!(windows) {
         "chess-cloud-bridge.exe"
@@ -772,6 +812,9 @@ fn main() {
         );
     }
 
+    #[cfg(windows)]
+    wait_for_closing_talon();
+
     // Kick off bridge startup immediately in parallel with window + WebView2 creation.
     let mut launch = match start_or_attach_bridge(&app_dir, &bridge_bin, &data_dir, &settings_txt) {
         Ok(l) => l,
@@ -810,7 +853,7 @@ fn main() {
     #[cfg(not(windows))]
     let background = (221, 226, 235, 255);
     #[cfg(windows)]
-    let mut cache = snapshot::Cache::new(
+    let cache = snapshot::Cache::new(
         &data_dir,
         &settings_txt,
         (window.scale_factor() * 96.0).round() as u32,
@@ -821,6 +864,8 @@ fn main() {
         set_window_bg_brush(window.hwnd(), background.0, background.1, background.2);
         startup::Preview::show(window.hwnd(), window.scale_factor(), light, cache.as_ref())
     };
+    #[cfg(windows)]
+    let startup_size = window.inner_size();
     let mut web_context = WebContext::new(Some(wv_dir));
 
     // Confirm our spawned bridge is listening before navigating WebView2 (typically ~15ms).
@@ -835,6 +880,8 @@ fn main() {
     }
 
     let url = format!("http://127.0.0.1:{}", launch.port);
+    #[cfg(windows)]
+    let close_proxy = event_loop.create_proxy();
     let builder = WebViewBuilder::with_web_context(&mut web_context);
     #[cfg(windows)]
     let builder = builder
@@ -901,6 +948,13 @@ fn main() {
 
     #[cfg(windows)]
     let deadline = Instant::now() + Duration::from_secs(2);
+    #[cfg(windows)]
+    let mut startup_captured = false;
+    // Set while the hidden window takes the picture for the next startup.
+    #[cfg(windows)]
+    let mut closing_until: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut close_timed_out = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         #[cfg(windows)]
@@ -911,13 +965,40 @@ fn main() {
                 *control_flow = ControlFlow::WaitUntil(deadline);
             }
         }
+        #[cfg(windows)]
+        if let Some(limit) = closing_until {
+            *control_flow = ControlFlow::WaitUntil(limit);
+            if Instant::now() >= limit && !close_timed_out {
+                // Sent once: repeating it from every event would keep the loop from ending.
+                close_timed_out = true;
+                let _ = close_proxy.send_event(UserEvent::ForceClose);
+            }
+        }
         match event {
             #[cfg(windows)]
             Event::UserEvent(UserEvent::PageReady { light: is_light, capture }) => {
                 preview.take();
-                if let Some(target) = cache.take().filter(|_| capture) {
-                    let _ = target.capture(&webview, &url);
+                if closing_until.is_some() {
+                    let proxy = close_proxy.clone();
+                    let started = capture
+                        && cache.clone().is_some_and(|target| {
+                            target
+                                .capture(&webview, &url, move || {
+                                    let _ = proxy.send_event(UserEvent::ForceClose);
+                                })
+                                .is_ok()
+                        });
+                    if !started {
+                        let _ = close_proxy.send_event(UserEvent::ForceClose);
+                    }
+                    return;
                 }
+                if capture && !startup_captured {
+                    if let Some(target) = cache.clone() {
+                        let _ = target.capture(&webview, &url, || {});
+                    }
+                }
+                startup_captured = true;
                 if is_light != theme_marker.is_file() {
                     if is_light {
                         let _ = std::fs::write(&theme_marker, b"");
@@ -942,7 +1023,27 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::ForceClose) => {
-                // Hide window immediately (<1ms perceived close) before graceful bridge & Vast cleanup
+                // The window vanishes immediately (<1ms perceived close), before any cleanup.
+                // First refresh the startup picture out of sight. The next launch opens at the
+                // startup size, so a picture of any other size would not be used.
+                #[cfg(windows)]
+                if closing_until.is_none() {
+                    let limit = Instant::now() + Duration::from_millis(1500);
+                    closing_until = Some(limit);
+                    if cache.is_some()
+                        && window.inner_size() == startup_size
+                        && vanish_window(window.hwnd())
+                        && webview
+                            .evaluate_script("window.name = 'talon-closing'; location.reload();")
+                            .is_ok()
+                    {
+                        let _ = window.set_skip_taskbar(true);
+                        hold_closing_lock(0);
+                        *control_flow = ControlFlow::WaitUntil(limit);
+                        return;
+                    }
+                }
+                // Hidden before graceful bridge & Vast cleanup, which can take longer.
                 window.set_visible(false);
                 if let Some(mut child) = bridge_child.take() {
                     graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref());
