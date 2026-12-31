@@ -42,13 +42,19 @@ Name: desktopicon; Description: "Create a &desktop shortcut"; Check: not HasDesk
 ; It may open another copy of Talon, and uninstalling removes shortcuts made here.
 Name: replaceicon; Description: "Replace the Talon shortcut on the &desktop with this copy"; Check: HasDesktopIcon; Flags: unchecked
 
+Name: starter; Description: "Add &sample databases to a new library"
+
 [InstallDelete]
+; The samples of an older version, and those already installed if they are not wanted now.
+Type: filesandordirs; Name: "{app}\starter"
 ; Interface files that a newer version no longer has.
 Type: filesandordirs; Name: "{app}\web"
 
 [Files]
 ; Without a data folder beside it, Talon keeps user data in the per-user folder.
-Source: "{#Source}\*"; DestDir: "{app}"; Excludes: "\data,\portable.txt"; Flags: recursesubdirs ignoreversion
+Source: "{#Source}\*"; DestDir: "{app}"; Excludes: "\data,\portable.txt,\starter"; Flags: recursesubdirs ignoreversion
+; Talon copies these on its very first start. It never adds them to a library in use.
+Source: "{#Source}\starter\*"; DestDir: "{app}\starter"; Flags: recursesubdirs ignoreversion skipifsourcedoesntexist; Tasks: starter
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\Talon.exe"

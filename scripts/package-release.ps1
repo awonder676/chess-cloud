@@ -17,6 +17,8 @@ param(
   # Folder with stockfish.exe and STOCKFISH_LICENSE.txt to include in the package.
   [string]$StockfishDir = "",
   [switch]$NoEngine,
+  # Leave out the sample databases, which make-starter.py puts in dist\starter.
+  [switch]$NoStarter,
   # Make only the zip, without setup.exe (which needs Inno Setup 7).
   [switch]$NoSetup,
   [switch]$Portable
@@ -86,6 +88,11 @@ if (-not $NoEngine) {
       throw "Missing $f in $StockfishDir. Put it there, pass -StockfishDir, or pass -NoEngine to leave the engine out."
     }
   }
+}
+
+$starterDir = Join-Path $RepoRoot "dist\starter"
+if (-not $NoStarter -and -not (Test-Path (Join-Path $starterDir "starter-db\meta.json"))) {
+  throw "Missing the sample databases in $starterDir. Run scripts\make-starter.py, or pass -NoStarter to leave them out."
 }
 
 $pkgName = "Talon-v$Version-windows-x64"
@@ -220,6 +227,19 @@ Get-ChildItem -Path $stageDir -Recurse -Force | ForEach-Object {
 if ($violations.Count -gt 0) {
   Remove-Item $stageDir -Recurse -Force
   throw "Release hygiene check FAILED:`n - " + ($violations -join "`n - ")
+}
+
+# The samples are databases, so they are added after the check above, by exact name. Talon copies
+# them into a brand-new library. They must not be in data, or unzipping an update would replace
+# files in the user's own library.
+if (-not $NoStarter) {
+  $stageStarter = Join-Path $stageDir "starter"
+  New-Item -ItemType Directory -Path "$stageStarter\MyWork", "$stageStarter\starter-db\dedup.bin" -Force | Out-Null
+  $starterFiles = @("SOURCES.txt", "starter-db\dedup.bin\README.txt", "MyWork\Sample Database.pgn", "MyWork\My Games.pgn", "MyWork\OnlineGames.pgn") +
+    (Get-ChildItem (Join-Path $starterDir "starter-db") -File |
+      Where-Object { $_.Name -match '^(meta\.json|(games|moves|strings|fingerprints)\.(bin|idx)|big-\d+\.(one|dir|post)|recent[\w-]*\.(one|dir|post))$' } |
+      ForEach-Object { "starter-db\$($_.Name)" })
+  foreach ($f in $starterFiles) { Copy-Item (Join-Path $starterDir $f) (Join-Path $stageStarter $f) -ErrorAction Stop }
 }
 
 # 6. Create Release Zip Archive

@@ -231,6 +231,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/session/timer", post(post_session_timer))
         .route("/shutdown", post(post_shutdown))
         .route("/api/db/status", get(get_db_status))
+        .route("/api/db/starter", delete(delete_db_starter))
         .route("/api/db/lookup", get(get_db_lookup))
         .route("/api/db/browse", get(get_db_browse))
         .route("/api/db/players", get(get_db_players))
@@ -861,12 +862,63 @@ struct DbLookupQuery {
 async fn get_db_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<chess_cloud_db::DbMeta>, StatusCode> {
+) -> Result<Json<DbStatus>, StatusCode> {
     state.check_auth(&headers, None)?;
     let Some(db) = state.current_db() else {
         return Err(StatusCode::NOT_FOUND);
     };
-    Ok(Json(db.meta.clone()))
+    Ok(Json(DbStatus {
+        meta: db.meta.clone(),
+        starter: is_starter(&state, &db),
+    }))
+}
+
+/// The sample reference database. The desktop program puts it there on the very first start.
+const STARTER_DB: &str = "starter-db";
+
+#[derive(serde::Serialize)]
+struct DbStatus {
+    #[serde(flatten)]
+    meta: chess_cloud_db::DbMeta,
+    /// This is the sample database, which can be deleted from the library.
+    starter: bool,
+}
+
+fn is_starter(state: &AppState, db: &DbReader) -> bool {
+    let full = |p: &std::path::Path| p.canonicalize().ok();
+    let samples = full(&state.data_dir.join(STARTER_DB));
+    samples.is_some() && samples == full(&db.dir)
+}
+
+/// Deletes the sample reference database. No other database can be deleted here.
+async fn delete_db_starter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let dir = state.data_dir.join(STARTER_DB);
+    if let Ok(mut guard) = state.db.write() {
+        if guard.as_ref().is_some_and(|db| is_starter(&state, db)) {
+            *guard = None;
+        }
+    }
+    // Without this file the folder is no longer a database, even if the rest is still in use.
+    // Windows keeps files open until a search that is still running has ended.
+    for wait in [0, 100, 300, 1000, 3000] {
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        let _ = std::fs::remove_file(dir.join("meta.json"));
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(StatusCode::NO_CONTENT),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StatusCode::NO_CONTENT),
+            Err(_) => {}
+        }
+    }
+    Err((
+        StatusCode::CONFLICT,
+        "The sample database is still in use. Close Talon, open it again and retry.".to_string(),
+    ))
 }
 
 async fn get_db_lookup(

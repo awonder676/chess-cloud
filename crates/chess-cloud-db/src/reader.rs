@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -147,6 +147,7 @@ pub struct LookupResponse {
 
 /// Memory-mapped, thread-safe reader for sub-50ms position & opening-tree lookups across 17M+ games.
 pub struct DbReader {
+    pub dir: PathBuf,
     pub meta: DbMeta,
     games: Mmap,
     moves: Mmap,
@@ -187,6 +188,7 @@ impl DbReader {
                 .and_then(|p| p.recent.as_deref())
                 .map(|name| PositionIndex::open(dir, name))
                 .transpose()?,
+            dir: dir.to_path_buf(),
             meta,
             players_index: OnceLock::new(),
             prep_cache: Mutex::new(None),

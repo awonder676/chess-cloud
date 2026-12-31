@@ -220,6 +220,7 @@ Talon isn't locked to Vast.ai — it works with **any** server that can run Dock
 | Microsoft Edge WebView2 Runtime (Windows) | **Required** | Pre-installed on Windows 10/11; Talon displays a download link if missing. |
 | Personal `.pgn` files (`MyWork/`) | Optional | Create new databases inside Talon or import existing `.pgn`/`.cbh`/`.2cbh` files. |
 | Local Reference DB (`db/`) | Optional | Built-in starter opening book works offline with zero reference DB attached. |
+| Sample databases | Included | Added only to a brand-new library: 1,000 recent games between top players to search, a small `Sample Database`, and empty `My Games` and `OnlineGames`. Right-click one to hide or delete it. Your own reference database takes the place of the sample one. Sources are in `starter/SOURCES.txt`. |
 | Local Engines (`engines/stockfish.exe`, `lc0.exe`) | Optional | Drop into `engines/` or configure in `desktop_settings.json`. Zero RAM when absent/off. |
 | Vast.ai / Cloud SSH | Optional | Only needed if you want remote high-core cloud engine analysis. |
 

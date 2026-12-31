@@ -483,8 +483,11 @@ function formatGameCountShort(n) {
   return v.toLocaleString();
 }
 
+// The reference database is the sample that comes with Talon, which can be deleted.
+let refDbIsStarter = false;
+
 function getRefDbShortLabel() {
-  return (cfg.refDbName || '').trim() || 'Reference DB';
+  return (cfg.refDbName || '').trim() || (refDbIsStarter ? 'Sample Reference Games' : 'Reference DB');
 }
 
 function getRefDbLabel(count = null) {
@@ -5006,6 +5009,20 @@ function toggleHideDatabases(dbKeys, forceHide = null) {
   renderBoardsBar();
 }
 
+async function deleteStarterDb() {
+  if (!window.confirm('Delete the sample reference database?\n\nIt does not go to Recently Deleted. You can add your own reference database at any time.')) return;
+  try {
+    await bridgeFetch('/api/db/starter', { method: 'DELETE' });
+    refDbIsStarter = false;
+    closeDbmTab('baza');
+    toast('Deleted the sample reference database');
+  } catch (err) {
+    toast(`Could not delete it: ${err.message || err}`);
+  }
+  await loadDatabasesWindow();
+  renderBoardsBar();
+}
+
 async function trashDatabases(dbKeys, labelOverride = null) {
   const keys = (Array.isArray(dbKeys) ? dbKeys : [dbKeys]).filter(k => k && k !== 'baza');
   if (!keys.length) {
@@ -5197,6 +5214,7 @@ async function loadDatabasesWindow() {
   if (request !== dbmLoadGeneration || $('databasesView').hidden) return;
   renderMiniBoard(Chess.START_FEN);
   const refCount = status?.total_games || 0;
+  refDbIsStarter = !!status?.starter;
   const mwNodes = tree?.nodes || [];
 
   const mwFiles = [];
@@ -5707,6 +5725,7 @@ async function loadDatabasesWindow() {
         { label: '⚙ Properties (Rename & Icon)…', action: () => openDbPropertiesDialog(dbKey, title, `${path} · ${gamesStr} games · ${sizeStr}`) },
         { label: isHidden ? '👁 Unhide Database' : '👁 Hide Database', action: toggleHide },
       );
+      if (isBaza && refDbIsStarter) items.push({ label: '🗑 Delete Sample Database…', danger: true, action: deleteStarterDb });
       if (!isBaza) {
         items.push({
           label: '🗑 Move to Recently Deleted (14d)',
@@ -10409,6 +10428,7 @@ async function fetchDbCatalog(force = false) {
   try {
     const st = await bridgeFetch('/api/db/status');
     refCount = st.total_games || 0;
+    refDbIsStarter = !!st.starter;
     hasRefIndex = refCount > 0;
   } catch {}
   let mwFiles = [];
@@ -11843,6 +11863,7 @@ function renderHomeDashboard(ctx) {
         { label: '⚙ Properties (Rename & Icon)…', action: () => openDbPropertiesDialog(db.key, db.title, `${db.gamesStr} games · ${db.sizeStr}`) },
         { label: db.isHidden ? '👁 Unhide Database' : '👁 Hide Database', action: () => toggleHideDatabases([db.key], !db.isHidden) },
       );
+      if (db.isRef && refDbIsStarter) items.push({ label: '🗑 Delete Sample Database…', danger: true, action: deleteStarterDb });
       if (!db.isRef) {
         items.push(
           { label: '⬇ Export .pgn File', action: () => copyOrExportMyWorkDb(db.key, 'export') },

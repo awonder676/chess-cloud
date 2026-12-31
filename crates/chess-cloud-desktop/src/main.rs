@@ -19,6 +19,7 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// In the data folder.
 const BACKEND_ERRORS: &str = "backend-errors.log";
 
+mod starter;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
@@ -760,7 +761,14 @@ fn start_or_attach_bridge(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(|| data_dir.join("db"));
+        .unwrap_or_else(|| {
+            let (own, samples) = (data_dir.join("db"), data_dir.join(starter::DB));
+            if !own.join("meta.json").is_file() && samples.join("meta.json").is_file() {
+                samples
+            } else {
+                own
+            }
+        });
 
     let mut cmd = Command::new(bridge_bin);
     cmd.current_dir(app_dir)
@@ -1006,6 +1014,7 @@ fn main() {
         env::set_var("LOCALAPPDATA", dir.join("local"));
     }
     let (data_dir, portable_mode) = resolve_data_dir(&app_dir, default_user_data_dir());
+    let new_library = starter::is_new(&data_dir);
     let _ = std::fs::create_dir_all(&data_dir);
     let settings_txt = read_settings_text(&data_dir);
 
@@ -1033,6 +1042,10 @@ fn main() {
         if let Some(pid) = old_browser.get() {
             instance::has_ended_within(pid, Duration::from_secs(10));
         }
+    }
+
+    if new_library {
+        let _ = starter::add(&app_dir, &data_dir);
     }
 
     // Kick off bridge startup immediately in parallel with window + WebView2 creation.
