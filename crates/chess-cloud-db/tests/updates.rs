@@ -246,7 +246,7 @@ fn old_versions_cannot_import_after_an_update() {
     assert!(whole.0.join("dedup.bin").is_file());
     add(&whole.0, &second);
     drop(open);
-    assert!(fs::File::open(whole.0.join("dedup.bin")).is_err());
+    assert!(fs::read(whole.0.join("dedup.bin")).is_err());
     let expected = answers(&whole.0, &g.fens);
 
     // The computer stops at each step of putting it there.
