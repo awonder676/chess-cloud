@@ -1,8 +1,13 @@
-// Latest games in the Find games window: the update button, its note, and the search of the
-// saved games. Searching reads local data only. Nothing here runs until Find games is opened.
+// Latest games, in the Find games and Sync windows: the update button, its note, and the search of
+// the saved games. Searching reads local data only. Nothing here runs until one of them is opened.
 window.TalonLive = (() => {
   const STALE_SECONDS = 120;
+  const notes = [$('liveNote'), $('syncLiveNote')];
+  const buttons = [$('liveUpdateBtn'), $('syncLiveBtn')];
   let polling = false;
+
+  const say = text => { for (const note of notes) note.textContent = text; };
+  const allowUpdate = on => { for (const button of buttons) button.disabled = !on; };
 
   const count = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 
@@ -27,9 +32,11 @@ window.TalonLive = (() => {
   }
 
   function show(s) {
-    $('liveNote').textContent = noteText(s);
-    $('liveNote').classList.toggle('live-problem', Boolean(s.error) && !s.running);
-    $('liveUpdateBtn').disabled = s.running;
+    say(noteText(s));
+    for (const note of notes) note.classList.toggle('live-problem', Boolean(s.error) && !s.running);
+    allowUpdate(!s.running);
+    $('syncShowLiveBtn').disabled = !s.games;
+    if (!s.games && !s.running && !s.error) $('syncLiveNote').textContent = 'No games saved yet.';
   }
 
   // Follows a running download, then stops. There is no timer the rest of the time.
@@ -42,28 +49,28 @@ window.TalonLive = (() => {
         s = await bridgeFetch('/api/db/live');
         show(s);
       }
-      if (s.added && !$('filterDialog').open) toast(`${count(s.added, 'new game')} ready in Find games`);
+      if (s.added && !$('filterDialog').open && !$('onlineImportDialog').open) toast(`${count(s.added, 'new game')} ready in Find games`);
     } catch (err) {
-      $('liveNote').textContent = err.message;
-      $('liveUpdateBtn').disabled = false;
+      say(err.message);
+      allowUpdate(true);
     } finally {
       polling = false;
     }
   }
 
   async function update() {
-    $('liveUpdateBtn').disabled = true;
+    allowUpdate(false);
     try {
       const s = await bridgeFetch('/api/db/live', { method: 'POST' });
       show(s);
       follow(s);
     } catch (err) {
-      $('liveNote').textContent = err.message;
-      $('liveUpdateBtn').disabled = false;
+      say(err.message);
+      allowUpdate(true);
     }
   }
 
-  // Called whenever Find games opens. After the button was used once, opening the window
+  // Called whenever Find games or its Sync tab opens. After the button was used once, opening the window
   // brings the games up to date by itself while the search is being typed.
   async function opened() {
     try {
@@ -72,7 +79,7 @@ window.TalonLive = (() => {
       if (s.running) follow(s);
       else if (s.last_updated && Date.now() / 1000 - s.last_updated > STALE_SECONDS) update();
     } catch {
-      $('liveNote').textContent = '';
+      say('');
     }
   }
 
@@ -87,6 +94,16 @@ window.TalonLive = (() => {
     return data.games;
   }
 
-  $('liveUpdateBtn').onclick = update;
-  return { opened, search };
+  // Lists every saved game, through a search with nothing filled in.
+  async function showAll() {
+    await openFilterDialog();
+    for (const id of ['fWhite', 'fBlack', 'fEvent', 'fEco', 'fMinYear', 'fMaxYear']) $(id).value = '';
+    $('fResult').value = 'any';
+    $('fScopeSelect').value = 'latest';
+    $('fScopeInput').value = $('fScopeSelect').selectedOptions[0].text;
+    $('filterForm').requestSubmit();
+  }
+
+  for (const button of buttons) button.onclick = update;
+  return { opened, search, showAll };
 })();

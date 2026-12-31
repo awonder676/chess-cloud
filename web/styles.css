@@ -193,6 +193,53 @@ h1 span { font-weight: 450; color: var(--muted); }
 .danger-btn:hover:not(:disabled) { background: #e06c7522 !important; }
 
 nav { display: flex; align-items: center; gap: 4px; }
+.board-actions { display: contents; }
+/* Icons only, so that the header stays on one row. */
+@media (max-width: 1150px) { .board-actions button span { display: none; } }
+
+/* Edit Game Info */
+#editGameInfoDialog { width: min(95vw, 540px); padding: 14px 16px; }
+#editGameInfoDialog h2 { margin-bottom: 2px; }
+#editGameInfoDialog label { margin: 0; font-size: 12.5px; }
+#editGameInfoDialog input { margin: 0; padding: 4px 7px; font-size: 12.5px; }
+#editGameInfoDialog small { color: var(--muted); font-size: 11px; }
+.egi-names, .egi-fields { display: grid; align-items: center; gap: 6px 8px; }
+.egi-names { grid-template-columns: 76px 3fr 2fr; }
+.egi-wide { grid-column: 2 / -1; }
+.egi-details { display: flex; justify-content: space-between; gap: 16px; margin-top: 12px; }
+.egi-fields { grid-template-columns: auto 74px; align-content: start; }
+.egi-fields button { min-height: 26px; border: 1px solid var(--line); }
+.egi-result { flex: none; margin: 0; padding: 4px 14px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px; }
+.egi-result legend { padding: 0 4px; color: var(--muted); }
+#editGameInfoDialog .egi-result label { display: flex; align-items: center; gap: 7px; padding: 4px 0; cursor: pointer; }
+#editGameInfoDialog .egi-result input { width: auto; }
+
+/* Sync window */
+.sync-dialog { width: min(95vw, 520px); }
+.sync-dialog[open] { display: flex; flex-direction: column; height: min(92vh, 370px); }
+.sync-dialog footer { margin-top: auto; padding-top: 10px; }
+.sync-dialog .imp-tabs { grid-template-columns: repeat(4, auto); margin-bottom: 10px; }
+.sync-dialog .note { margin: 0 0 6px; min-height: 16px; }
+.sync-dialog label.sync-check { display: flex; align-self: end; padding-bottom: 6px; align-items: center; gap: 8px; cursor: pointer; }
+.sync-check input { width: auto; margin: 0; }
+
+/* File, Edit, View and Help */
+.menu-bar { display: flex; align-items: center; gap: 1px; }
+.menu-bar > button { min-height: 24px; padding: 2px 8px; border-radius: 4px; font-size: 12.5px; font-weight: 500; color: #d4d4d4; }
+.menu-bar > button[aria-expanded="true"] { background: #ffffff14; color: #fff; }
+.menu-panel.ctx-menu { min-width: 230px; }
+.menu-panel.ctx-menu button { position: relative; justify-content: space-between; gap: 28px; padding-left: 24px; white-space: nowrap; }
+.menu-panel.ctx-menu button:focus-visible { background: #2e2e2e; outline: none; }
+.menu-panel [aria-checked="true"]::before { content: '✓'; position: absolute; left: 8px; }
+.menu-panel kbd { font: inherit; font-size: 11.5px; color: var(--muted); }
+.help-dialog table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-bottom: 10px; }
+.help-dialog caption { text-align: left; font-weight: 600; padding: 4px 0; }
+.help-dialog td { padding: 3px 0; border-top: 1px solid var(--line); }
+.help-dialog td:first-child { width: 44%; }
+.help-dialog kbd { font: inherit; font-weight: 600; }
+body[data-theme="light"] .menu-bar > button { color: #1f2937; }
+body[data-theme="light"] .menu-bar > button[aria-expanded="true"],
+body[data-theme="light"] .menu-panel button:focus-visible { background: #0000000d; color: #111827; }
 nav button { color: #d4d4d4; }
 .save-nav-btn { background: #262626; border: 1px solid #3a3a3a; color: var(--ice) !important; }
 .save-nav-btn:hover:not(:disabled) { background: #323232 !important; }
@@ -831,7 +878,8 @@ body[data-theme="light"] .board-tab-group { background: #00000006; }
   border: 1px solid transparent; background: transparent; color: var(--muted);
   font-size: 13px; cursor: pointer;
 }
-#boardTopTools[hidden] + .tabs-orient-btn { margin-left: auto; }
+.tabs-view-btns { display: flex; flex: none; }
+#boardTopTools[hidden] + .tabs-view-btns { margin-left: auto; }
 .tabs-orient-btn:hover { background: #ffffff14; color: var(--ice); border-color: var(--line); }
 body[data-theme="light"] .tabs-orient-btn:hover { background: #e2e8f0; color: #111827; }
 
@@ -906,7 +954,8 @@ body.vertical-tabs > #boardsBar .db-ico {
 body.vertical-tabs > #boardsBar .board-tab { width: 100%; justify-content: space-between; }
 body.vertical-tabs > #boardsBar .board-home-tab { width: 100%; justify-content: flex-start; }
 body.vertical-tabs > #boardsBar .board-add-btn { width: 100%; justify-content: center; }
-body.vertical-tabs > #boardsBar .tabs-orient-btn { margin-left: 0; margin-top: auto; width: 100%; text-align: center; }
+body.vertical-tabs > #boardsBar .tabs-view-btns { order: -1; margin-left: 0; justify-content: flex-end; }
+body.vertical-tabs > #boardsBar.collapsed-bar .tabs-view-btns { flex-direction: column; }
 body.vertical-tabs > #workspace,
 body.vertical-tabs > #databasesView { grid-column: 2; grid-row: 3; min-width: 0; }
 
@@ -1719,7 +1768,14 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash { flex: none; padding: 0 12px; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash:empty { display: none; padding: 0; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-db-grid,
-#databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-grid-more { display: none !important; }
+#databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-grid-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 12px;
+}
 .dbm-sub-pill {
   display: inline-block;
   margin-left: 6px;
@@ -1732,7 +1788,6 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
   color: var(--muted);
   vertical-align: middle;
 }
-#dbmFocusSmallBtn.active,
 #dbmTogglePrepBtn.active {
   border-color: var(--accent);
   color: var(--accent);
@@ -1796,32 +1851,54 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
   display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 9px;
 }
 .home-db-card {
-  display: flex; flex-direction: column; gap: 6px; padding: 11px 12px; border-radius: 8px;
-  min-width: 0; overflow: hidden;
-  background: var(--panel); border: 1px solid var(--line); cursor: pointer; text-align: left;
-  transition: border-color 0.12s ease, background 0.12s ease, transform 0.12s ease;
-  position: relative;
+  display: flex; align-items: center; gap: 12px; padding: 11px 12px; border-radius: 8px;
+  position: relative; min-width: 0; overflow: hidden; cursor: pointer;
+  border: 1px solid transparent; transition: border-color 0.12s ease, background 0.12s ease;
 }
-.home-db-card:hover { border-color: var(--accent); background: var(--panel-top); transform: translateY(-1px); }
-.home-db-card.is-default-ref { border-color: #d4a74b88; }
-.home-dbc-head { display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; }
-.home-dbc-name { font-weight: 650; font-size: 13px; color: var(--ice); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-.home-dbc-badge {
-  font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
-  background: var(--accent-soft); color: var(--mint); white-space: nowrap; flex: none;
+.home-db-card:hover, .home-db-card:focus-within { border-color: var(--line); background: var(--panel-2, var(--panel-top)); }
+.home-db-card:focus-visible { outline: none; border-color: var(--accent); }
+.home-db-card > .db-ico, .home-db-card > .db-ico svg { width: 20px; height: 20px; margin: 0; flex: none; }
+.home-dbc-text { flex: 1; min-width: 0; }
+.home-dbc-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.home-dbc-name { font-weight: 600; font-size: 13.5px; color: var(--ice); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-dbc-mark { display: inline-flex; vertical-align: -1px; color: var(--muted); opacity: 0.7; }
+.home-dbc-mark svg { width: 11px; height: 11px; }
+.home-dbc-mark.is-ref { color: var(--gold); opacity: 1; }
+.home-dbc-meta { margin-top: 1px; font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* See-through rather than hidden, so that the Tab key can still reach them. */
+.home-dbc-actions {
+  position: absolute; top: 5px; right: 6px; display: flex; border-radius: 5px;
+  background: var(--panel-2, var(--panel-top)); opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
 }
-.home-dbc-badge.ref { background: #d4a74b26; color: var(--gold); }
-.home-dbc-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 0; }
-.home-dbc-meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.home-dbc-actions { display: flex; gap: 4px; margin-top: 2px; flex-wrap: wrap; }
-.home-dbc-actions button {
-  min-height: 20px; padding: 1px 7px; font-size: 11px; border: 1px solid var(--line);
-  background: var(--bg); color: var(--muted); border-radius: 4px;
-}
-.home-dbc-actions button:hover { color: var(--ice); border-color: var(--accent); background: var(--accent-soft); }
+.home-db-card:hover .home-dbc-actions, .home-db-card:focus-within .home-dbc-actions { opacity: 1; pointer-events: auto; }
+.home-dbc-actions button { min-height: 25px; padding: 1px 6px; font-size: 11px; color: var(--muted); }
+.home-dbc-actions button:hover { color: var(--ice); }
+
+/* One background family: the frame is slightly darker than the page. */
+body[data-theme="dark"] > header,
+body[data-theme="dark"] > .boards-bar,
+body[data-theme="dark"] .dbm-sidebar { background: var(--bg); }
+body[data-theme="dark"] .dbm-top > .dbm-bar { background: var(--panel); }
+.dbm-top > .dbm-bar { border-bottom-color: transparent; }
+.dbm-top .seg-tabs { background: none; border-color: transparent; }
+.dbm-side-head { border-bottom-color: transparent; }
+.dbm-side-head button, body[data-theme="light"] .dbm-side-head button { background: none; border-color: transparent; color: var(--muted); }
+.dbm-side-group-btn { justify-content: flex-start; }
+.dbm-side-item > span:first-child { display: inline-flex; }
+.board-home-tab svg { margin-right: 6px; vertical-align: -2px; }
+
+/* One height for the tab row, with or without a coloured group in it. */
+body:not(.vertical-tabs) > .boards-bar:not(.collapsed-bar) { padding-block: 1px; }
+body:not(.vertical-tabs) > .boards-bar > .boards-list { height: 30px; }
+.board-home-tab, .board-group-pill { min-height: 25px; }
+
+/* Minimized side tabs give their whole column back to the page. */
+body.vertical-tabs:has(> #boardsBar.collapsed-bar) { grid-template-columns: 30px 1fr; }
+body.vertical-tabs > #boardsBar.collapsed-bar > .sidebar-resizer { display: none; }
+body.vertical-tabs > #boardsBar.collapsed-bar .tabs-orient-btn { padding: 2px; }
 
 /* Compact database library */
-#databasesView[data-home-layout="B"]:not(.db-opened) :is(#dbmSidebar,#dbmSidebarResizer,#dbmSidebarExpandBtn,#dbmViewModeToggle,#dbmFocusSmallBtn){display:none}
+#databasesView[data-home-layout="B"]:not(.db-opened) :is(#dbmSidebar,#dbmSidebarResizer,#dbmSidebarExpandBtn,#dbmViewModeToggle){display:none}
 #databasesView[data-home-layout="B"] .dbm-home-dash { padding: 16px max(14px, (100% - 1060px)/2); }
 .library-tabs { display:flex; gap:4px; margin-bottom:10px; }
 .library-tabs button { color:var(--muted); border:1px solid transparent; background:none; }
@@ -1851,8 +1928,8 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 #filterDialog #fScopeSelect { display:none; }
 #filterDialog #filterError:empty { display:none; }
 .live-row { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:14px; }
-.live-row #liveNote { color:var(--muted); font-size:12px; }
-.live-row #liveNote.live-problem { color:var(--ice); }
+.live-row #liveNote, #syncLiveNote { color:var(--muted); font-size:12px; }
+#liveNote.live-problem, #syncLiveNote.live-problem { color:var(--ice); }
 .live-row button { display:flex; align-items:center; gap:6px; flex:none; border:1px solid var(--line); }
 .live-row button svg { width:14px; height:14px; }
 #filterDialog footer { display:flex; gap:8px; justify-content:flex-end; }
@@ -1876,36 +1953,16 @@ body[data-theme="light"] .prep-sug-item:hover { background: #eef2ff; color: #1d4
 body[data-theme="light"] .prep-chips-bar { background: #f8f9fb; }
 body[data-theme="light"] .prep-chip { background: #dbeafe; border-color: #93c5fd; color: #1e3a8a; }
 body[data-theme="light"] .home-recent-card,
-body[data-theme="light"] .home-db-card,
-body[data-theme="light"] .home-recent-card:hover,
-body[data-theme="light"] .home-db-card:hover { background: #f8fafc; border-color: #2563eb; }
+body[data-theme="light"] .home-recent-card:hover { background: #f8fafc; border-color: #2563eb; }
 body[data-theme="light"] .home-dbc-name,
 body[data-theme="light"] .home-rc-top,
 body[data-theme="light"] .home-qp-title,
 body[data-theme="light"] .library-table { color: #111827; }
-body[data-theme="light"] .home-dbc-actions button,
 body[data-theme="light"] .home-qp-btn,
 body[data-theme="light"] .dbm-players-wrap .prep-mini-btn { background: #f3f4f6; border-color: #cbd2dc; color: #1f2937; }
 body[data-theme="light"] .home-qp-btn.primary { background: #2563eb; border-color: #2563eb; color: #ffffff; }
 body[data-theme="light"] .games-table td.g-not.loaded { color: #1f2937; }
 
-/* Card hide button (hover-revealed on home DB cards) */
-.home-dbc-hide {
-  margin-left: auto;
-  padding: 2px 5px;
-  font-size: 11px;
-  line-height: 1;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
-}
-.home-db-card:hover .home-dbc-hide,
-.home-dbc-hide:focus-visible { opacity: 0.85; }
-.home-dbc-hide:hover { opacity: 1; background: var(--panel-2); border-color: var(--border); color: var(--fg); }
 .home-db-card.is-selected {
   border-color: var(--accent) !important;
   box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 1px rgba(99, 102, 241, 0.25);

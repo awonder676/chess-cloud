@@ -1,10 +1,15 @@
 //! Short-lived, non-interactive library view.
 use std::ptr::{null, null_mut};
+use std::sync::{
+    atomic::{AtomicU32, AtomicU8, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::*,
+        Graphics::{Dwm::DwmFlush, Gdi::*},
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -20,7 +25,55 @@ struct Paint {
     pixels: Option<Vec<u8>>,
 }
 
-pub struct Preview(HWND, Box<Paint>);
+const FADE: Duration = Duration::from_millis(150);
+
+/// Changes how solid the picture is. Windows blends it, so neither the page nor the window
+/// thread waits for a fade.
+#[derive(Clone)]
+struct Fader {
+    hwnd: usize,
+    level: Arc<AtomicU8>,
+    /// Changes with every fade, so that a new one ends the one before it.
+    turn: Arc<AtomicU32>,
+}
+
+impl Fader {
+    fn set(&self, level: u8) -> bool {
+        self.level.store(level, Ordering::Relaxed);
+        unsafe { SetLayeredWindowAttributes(self.hwnd as HWND, 0, level, LWA_ALPHA) != 0 }
+    }
+
+    fn start(&self, to: u8, done: impl FnOnce() + Send + 'static) {
+        let fader = self.clone();
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
+        std::thread::spawn(move || {
+            let from = fader.level.load(Ordering::Relaxed) as f32;
+            let start = Instant::now();
+            while fader.turn.load(Ordering::Relaxed) == turn {
+                let t = (start.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+                let eased = t * t * (3.0 - 2.0 * t);
+                let level = from + (to as f32 - from) * eased;
+                if !fader.set(level.round() as u8) || t >= 1.0 {
+                    break;
+                }
+                // Once for each picture the screen shows.
+                if unsafe { DwmFlush() } != 0 {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+            done();
+        });
+    }
+}
+
+/// The Windows setting "Animation effects".
+fn animations_on() -> bool {
+    let mut on = 1i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+    on != 0
+}
+
+pub struct Preview(HWND, Box<Paint>, Option<Fader>);
 
 impl Preview {
     // Called on the window thread while the parent is alive.
@@ -58,6 +111,11 @@ impl Preview {
                 DestroyWindow(hwnd);
                 hwnd = null_mut();
             }
+            let fader = (!hwnd.is_null() && animations_on()).then(|| Fader {
+                hwnd: hwnd as usize,
+                level: Arc::new(AtomicU8::new(255)),
+                turn: Arc::default(),
+            });
             if hwnd.is_null() {
                 hwnd = create(0);
             }
@@ -73,14 +131,21 @@ impl Preview {
                     height: rect.bottom,
                     pixels: cache.and_then(|c| c.load(rect.right, rect.bottom)),
                 }),
+                fader,
             );
             // The allocation stays fixed until Drop destroys the child on this thread.
             if SetWindowSubclass(hwnd, Some(handler), 1, &*preview.1 as *const Paint as usize) == 0
             {
                 return None;
             }
+            if let Some(fader) = &preview.2 {
+                fader.set(0);
+            }
             preview.raise();
             preview.repaint();
+            if let Some(fader) = &preview.2 {
+                fader.start(255, || {});
+            }
             Some(preview)
         }
     }
@@ -103,6 +168,21 @@ impl Preview {
                 SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+    }
+
+    /// Fades to the live page, which can be used at once. Returns false if there is no fade, and
+    /// the picture should just be removed. Otherwise `done` is called when it can be.
+    pub fn fade_out(&self, done: impl FnOnce() + Send + 'static) -> bool {
+        let Some(fader) = &self.2 else {
+            return false;
+        };
+        unsafe {
+            // Clicks go through to the page.
+            let style = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.0, GWL_EXSTYLE, style | WS_EX_TRANSPARENT as isize);
+        }
+        fader.start(0, done);
+        true
     }
 
     pub fn repaint(&self) {

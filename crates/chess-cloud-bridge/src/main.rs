@@ -7,6 +7,7 @@ mod local_only;
 mod mywork;
 mod online_sync;
 mod owner;
+mod picker;
 mod rentals;
 mod routes;
 mod tunnel_watch;

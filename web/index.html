@@ -5,12 +5,17 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
-<link rel="stylesheet" href="/styles.css?v=13">
+<link rel="stylesheet" href="/styles.css?v=18">
 <link rel="preload" as="script" href="/chess.js?v=12">
 <link rel="preload" as="script" href="/study.js?v=12">
-<link rel="preload" as="script" href="/app.js?v=15">
-<link rel="preload" as="script" href="/live.js?v=1">
+<link rel="preload" as="script" href="/library.js?v=1">
+<link rel="preload" as="script" href="/app.js?v=18">
+<link rel="preload" as="script" href="/live.js?v=2">
 <link rel="preload" as="script" href="/rentals.js?v=1">
+<link rel="preload" as="script" href="/gameinfo.js?v=1">
+<link rel="preload" as="script" href="/places.js?v=1">
+<link rel="preload" as="script" href="/sync.js?v=1">
+<link rel="preload" as="script" href="/menu.js?v=1">
 <link rel="preload" as="script" href="/engines.js?v=12">
 </head>
 <body data-board-theme="wood">
@@ -29,6 +34,15 @@ try {
   <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M3 15v5h18v-5"/></symbol>
   <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M3 17v4h18v-4"/></symbol>
   <symbol id="save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></symbol>
+  <symbol id="library" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16.5 5l3.5-1 1.6 15.2-3.6.8z"/></symbol>
+  <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="tree" viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M7.5 12H11m5.5-7H14a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3h2.5"/></symbol>
+  <symbol id="pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 4 4v2H6v-2l4-4zM12 15v6"/></symbol>
+  <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
+  <symbol id="star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></symbol>
+  <symbol id="grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></symbol>
+  <symbol id="list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
   <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
   <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
   <symbol id="merge" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4v-2M12 14.5v1"/></symbol>
@@ -46,6 +60,13 @@ try {
   <div class="wrap top">
     <div class="brand">
       <h1><img src="/logo.png" alt="" class="brand-logo">Talon</h1>
+      <div class="menu-bar" id="menuBar" role="menubar" aria-label="Main menu">
+        <button type="button" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+        <button type="button" data-menu="edit" aria-haspopup="menu" aria-expanded="false">Edit</button>
+        <button type="button" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+        <button type="button" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
+        <div class="ctx-menu menu-panel" id="menuPanel" role="menu" hidden></div>
+      </div>
       <div class="pane-toggles" id="paneToggles" title="Toggle workspace panes">
         <button type="button" class="ptog active" data-pane-toggle="db">DB</button>
         <button type="button" class="ptog active" data-pane-toggle="notation">Notation</button>
@@ -61,11 +82,13 @@ try {
         <span id="connLed" class="led"></span>
         <span id="connLabel">Cloud / SSH</span>
       </button>
+      <span class="board-actions" id="boardActions">
       <button id="saveBtn" class="save-nav-btn" title="Save to local MyWork folder (Ctrl+S)"><svg><use href="#save"/></svg><span>Save</span></button>
       <button id="importBtn" title="Import PGN or FEN"><svg><use href="#upload"/></svg><span>Import</span></button>
       <button id="sharePgnBtn" title="Copy or share PGN"><svg><use href="#share"/></svg><span>Share</span></button>
       <button id="downloadPgnBtn" title="Download .pgn file"><svg><use href="#download"/></svg></button>
       <button id="newBtn" class="outline-btn" title="Start a fresh analysis"><svg><use href="#plus"/></svg><span>New</span></button>
+      </span>
     </nav>
   </div>
 </header>
@@ -122,8 +145,10 @@ try {
       </div>
     </div>
   </div>
+  <div class="tabs-view-btns">
   <button type="button" id="tabsOrientBtn" class="tabs-orient-btn" title="Toggle Top Tabs ↔ Left Sidebar Tabs">◧</button>
   <button type="button" id="tabsCollapseBtn" class="tabs-orient-btn" title="Minimize / Expand Tabs Bar">−</button>
+  </div>
   <div id="boardsBarResizer" class="sidebar-resizer" title="Drag to resize sidebar · double-click to reset"></div>
 </div>
 
@@ -518,7 +543,7 @@ try {
     <div class="dbm-side-head">
       <span>Library</span>
       <div style="display:flex;align-items:center;gap:4px">
-        <button type="button" id="dbmNewFolderBtn" title="New folder in MyWork">+ Folder</button>
+        <button type="button" id="dbmNewFolderBtn" title="New folder in MyWork"><svg><use href="#plus"/></svg>Folder</button>
         <button type="button" id="dbmSidebarToggleBtn" title="Minimize Library sidebar">‹</button>
       </div>
     </div>
@@ -537,20 +562,17 @@ try {
         <div class="tools">
           <input id="dbmQuickFilterInput" type="search" class="home-filter-input" placeholder="Find a database or player…" autocomplete="off">
           <button type="button" id="findPlayerGames" hidden></button>
-          <button type="button" id="dbmFocusSmallBtn" class="outline-btn" title="Hide small/lesser-used databases (<5 games) to keep the main list clean">✦ Focus</button>
-          <button type="button" id="dbmTogglePrepBtn" class="outline-btn" title="Toggle Prepare Against opponent bar">🎯 Prepare</button>
+          <button type="button" id="dbmTogglePrepBtn" class="outline-btn" title="Toggle Prepare Against opponent bar"><svg><use href="#target"/></svg>Prepare</button>
           <div class="seg-tabs" id="dbmViewModeToggle" title="Switch between Card Grid and Compact Table">
-            <button type="button" class="seg-tab active" data-am="grid" title="Card Grid">⊞</button>
-            <button type="button" class="seg-tab" data-am="list" title="Compact Table">☰</button>
+            <button type="button" class="seg-tab active" data-am="grid" title="Card Grid" aria-label="Card Grid"><svg><use href="#grid"/></svg></button>
+            <button type="button" class="seg-tab" data-am="list" title="Compact Table" aria-label="Compact Table"><svg><use href="#list"/></svg></button>
           </div>
           <button type="button" id="dbmBulkHideBtn" class="outline-btn" hidden title="Hide or unhide checked databases">👁 Hide</button>
           <button type="button" id="dbmBulkDeleteBtn" class="danger-btn" hidden title="Move checked databases to Recently Deleted (14 days)">🗑 Delete</button>
-          <button type="button" id="dbmImportCenterBtn" class="keep-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database">📥 Import</button>
-          <button type="button" id="dbmOnlineSyncBtn" class="keep-btn" title="Import &amp; sync your Chess.com and Lichess games into a local MyWork database">☁ Sync</button>
-          <button type="button" id="dbmAllFilterBtn" title="Find games (Ctrl+F)"><svg><use href="#search"/></svg>Find games</button>
-          <button type="button" id="dbmNewDbBtn" title="Create a new PGN database in MyWork">+ New DB</button>
-          <button type="button" id="dbmRefreshBtn" title="Refresh databases">↻</button>
-          <button type="button" id="dbmOpenBoardBtn" class="accent-btn">Board →</button>
+          <button type="button" id="dbmImportCenterBtn" class="outline-btn" title="Import ChessBase (.cbh/.2cbh) databases, PGN files/folders, or attach an existing Talon database"><svg><use href="#download"/></svg>Import</button>
+          <button type="button" id="dbmOnlineSyncBtn" class="outline-btn" title="Get your Lichess and Chess.com games, and recent tournament games"><svg><use href="#cloud"/></svg>Sync</button>
+          <button type="button" id="dbmAllFilterBtn" class="outline-btn" title="Find games (Ctrl+F)"><svg><use href="#search"/></svg>Find games</button>
+          <button type="button" id="dbmNewDbBtn" class="outline-btn" title="Create a new PGN database in MyWork"><svg><use href="#plus"/></svg>New DB</button>
         </div>
       </div>
 
@@ -1276,22 +1298,29 @@ try {
   </form>
 </dialog>
 
-<dialog id="onlineImportDialog" class="dialog-compact">
-  <form id="onlineImportForm">
-    <h2>☁ Sync Online Games (Chess.com &amp; Lichess)</h2>
-    <p class="note" style="margin-top:0">Fetches your games directly from the free public APIs into a local <code>MyWork</code> PGN database. Syncing again only adds games that are not saved there yet.</p>
+<dialog id="onlineImportDialog" class="dialog-compact sync-dialog">
+  <h2>Sync Games</h2>
+  <div class="seg-tabs imp-tabs" id="syncTabs" role="tablist">
+    <button type="button" role="tab" class="seg-tab active" data-sync="lichess">Lichess</button>
+    <button type="button" role="tab" class="seg-tab" data-sync="chesscom">Chess.com</button>
+    <button type="button" role="tab" class="seg-tab" data-sync="twic">TWIC</button>
+    <button type="button" role="tab" class="seg-tab" data-sync="broadcasts">Lichess Broadcasts</button>
+  </div>
+
+  <form id="onlineImportForm" data-for="lichess chesscom">
+    <p class="note">Gets your own games. Syncing again only adds games that are not saved yet.</p>
     <div class="grid-2">
-      <label>Chess.com Username
+      <label data-for="lichess">Lichess Username
+        <input id="oiLichessUser" type="text" placeholder="e.g. DrNykterstein" autocomplete="off">
+      </label>
+      <label data-for="chesscom" hidden>Chess.com Username
         <input id="oiChessComUser" type="text" placeholder="e.g. Hikaru" autocomplete="off">
       </label>
-      <label>Lichess Username
-        <input id="oiLichessUser" type="text" placeholder="e.g. DrNykterstein" autocomplete="off">
+      <label>Save To
+        <input id="oiTargetDb" type="text" value="OnlineGames.pgn" placeholder="OnlineGames.pgn" autocomplete="off">
       </label>
     </div>
     <div class="grid-2">
-      <label>Target Database Name
-        <input id="oiTargetDb" type="text" value="OnlineGames.pgn" placeholder="OnlineGames.pgn" autocomplete="off">
-      </label>
       <label>Time Control / Variant
         <select id="oiTimeClass">
           <option value="all">All Games (Standard + Variants)</option>
@@ -1311,56 +1340,71 @@ try {
           </optgroup>
         </select>
       </label>
-    </div>
-    <div class="grid-2">
-      <label>Chess.com Months Back (0 = all)
-        <input id="oiMonths" type="number" min="0" max="120" step="1" value="6">
-      </label>
-      <label>Max Games per Site
+      <label>Max Games
         <input id="oiMaxGames" type="number" min="1" max="5000" step="1" value="400">
       </label>
     </div>
-    <label style="flex-direction:row;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
-      <input id="oiTtOnly" type="checkbox" style="width:auto;margin:0">
-      <span>🏆 Only import <b>Titled Tuesday</b> games (Chess.com)</span>
-    </label>
-    <p class="error" id="oiError"></p>
-    <p class="note" id="oiStatus" style="margin:4px 0 0;min-height:16px"></p>
-    <footer>
-      <button type="button" data-close>Cancel</button>
-      <button type="submit" id="oiSubmitBtn" class="primary">Sync Games</button>
-    </footer>
+    <div class="grid-2" data-for="chesscom" hidden>
+      <label>Months Back (0 = all)
+        <input id="oiMonths" type="number" min="0" max="120" step="1" value="6">
+      </label>
+      <label class="sync-check"><input id="oiTtOnly" type="checkbox">Only my Titled Tuesday games</label>
+    </div>
+    <p class="error" id="oiError" role="alert"></p>
+    <p class="note" id="oiStatus" role="status"></p>
   </form>
+
+  <p class="note" data-for="twic" hidden>Coming later: the weekly tournament games from The Week in Chess.</p>
+
+  <div data-for="broadcasts" hidden>
+    <p class="note">Recent games from tournaments that Lichess broadcasts. They are saved on this PC, so you can search them offline.</p>
+    <p class="live-note" id="syncLiveNote" role="status"></p>
+  </div>
+
+  <footer>
+    <button type="button" data-close>Close</button>
+    <button type="submit" form="onlineImportForm" id="oiSubmitBtn" class="primary" data-for="lichess chesscom">Sync Games</button>
+    <button type="button" id="syncShowLiveBtn" data-for="broadcasts" hidden>Show these games</button>
+    <button type="button" id="syncLiveBtn" class="primary" data-for="broadcasts" hidden>Get latest games</button>
+  </footer>
 </dialog>
 
 <!-- Edit Game Info Modal (Database row or Active Board) -->
 <dialog id="editGameInfoDialog">
-  <form id="editGameInfoForm" method="dialog" style="width:460px;max-width:94vw">
+  <form id="editGameInfoForm" method="dialog">
     <h2 id="egiTitle">Edit Game Info</h2>
-    <p class="note" id="egiSubtitle" style="margin:-4px 0 8px"></p>
-    <div class="row2">
-      <label>White<input id="egiWhite" placeholder="White player / Repertoire title"></label>
-      <label>White Elo<input id="egiWhiteElo" placeholder="e.g. 2700"></label>
-      <label>Black<input id="egiBlack" placeholder="Black player / Line name"></label>
-      <label>Black Elo<input id="egiBlackElo" placeholder="e.g. 2700"></label>
-      <label>Result
-        <select id="egiResult">
-          <option value="*">* (Ongoing / Prep)</option>
-          <option value="1-0">1-0</option>
-          <option value="1/2-1/2">1/2-1/2</option>
-          <option value="0-1">0-1</option>
-        </select>
-      </label>
-      <label>ECO<input id="egiEco" placeholder="e.g. B90"></label>
-      <label>Event / Tournament<input id="egiEvent" placeholder="Tournament or Repertoire"></label>
-      <label>Site<input id="egiSite" placeholder="City / Online"></label>
-      <label>Date<input id="egiDate" placeholder="YYYY.MM.DD"></label>
-      <label>Round<input id="egiRound" placeholder="e.g. 1"></label>
+    <p class="note" id="egiSubtitle"></p>
+    <div class="egi-names">
+      <span></span><small>Last name</small><small>First name</small>
+      <label for="egiWhiteLast">White</label><input id="egiWhiteLast" autocomplete="off"><input id="egiWhiteFirst" aria-label="White first name" autocomplete="off">
+      <label for="egiBlackLast">Black</label><input id="egiBlackLast" autocomplete="off"><input id="egiBlackFirst" aria-label="Black first name" autocomplete="off">
+      <label for="egiEvent">Tournament</label><input id="egiEvent" autocomplete="off"><input id="egiSite" aria-label="Site" placeholder="Site" autocomplete="off">
+      <label for="egiAnnotator">Annotator</label><input id="egiAnnotator" class="egi-wide" autocomplete="off">
     </div>
-    <label style="margin-top:6px">Annotator<input id="egiAnnotator" placeholder="Annotator name"></label>
+    <div class="egi-details">
+      <div class="egi-fields">
+        <label for="egiEco">ECO</label><input id="egiEco" maxlength="6" autocomplete="off">
+        <label for="egiWhiteElo">Elo White</label><input id="egiWhiteElo" inputmode="numeric" autocomplete="off">
+        <label for="egiBlackElo">Elo Black</label><input id="egiBlackElo" inputmode="numeric" autocomplete="off">
+        <label for="egiRound">Round</label><input id="egiRound" autocomplete="off">
+      </div>
+      <fieldset class="egi-result">
+        <legend>Result</legend>
+        <label><input type="radio" name="egiResult" value="1-0">1-0</label>
+        <label><input type="radio" name="egiResult" value="1/2-1/2">½-½</label>
+        <label><input type="radio" name="egiResult" value="0-1">0-1</label>
+        <label><input type="radio" name="egiResult" value="*">None</label>
+      </fieldset>
+      <div class="egi-fields">
+        <label for="egiYear">Year</label><input id="egiYear" type="number" min="1" max="9999">
+        <label for="egiMonth">Month</label><input id="egiMonth" type="number" min="1" max="12">
+        <label for="egiDay">Day</label><input id="egiDay" type="number" min="1" max="31">
+        <span></span><button type="button" id="egiToday">Today</button>
+      </div>
+    </div>
     <footer>
       <button type="button" data-close>Cancel</button>
-      <button type="submit" class="primary">Save Game Info</button>
+      <button type="submit" class="primary">Save</button>
     </footer>
   </form>
 </dialog>
@@ -1532,7 +1576,7 @@ window.talonReady = new Promise((resolve, reject) => {
   };
   if (!home) return start();
   document.body.inert = true;
-  for (const id of ['workspace', 'paneToggles', 'boardTopTools']) document.getElementById(id).hidden = true;
+  for (const id of ['workspace', 'paneToggles', 'boardActions', 'boardTopTools']) document.getElementById(id).hidden = true;
   document.getElementById('databasesView').hidden = false;
   try {
     const settings = JSON.parse(localStorage.getItem('chess-cloud-cfg-v1') || '{}');

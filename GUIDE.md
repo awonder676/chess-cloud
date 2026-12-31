@@ -13,11 +13,11 @@
     - **🔍 Search (`Ctrl+F`)** · **📋 Copy Database (PGN)** · **⬇ Export `.pgn`**
     - **⚙ Properties** (safely rename file & pick a custom icon)
     - **👁 Hide / Unhide** · **🗑 Move to Recently Deleted** (auto-flushes after 14 days, restorable anytime)
-  - **☁ Sync Online Games:** Pulls your Chess.com and Lichess games directly from the free public APIs into a local `MyWork` PGN database, auto-tagging **Titled Tuesday** games and deduplicating on re-sync.
+  - **☁ Sync:** The **Lichess** and **Chess.com** tabs pull your own games from the free public APIs into a local `MyWork` PGN database, tagging **Titled Tuesday** games and adding only what is new on a re-sync. The **Lichess Broadcasts** tab gets recent tournament games.
   - **Titled Tuesday games:** type `Titled Tuesday` in the event box of any open database, or use Ctrl+F.
-  - **Latest games:** press **Get latest games** in Find games (`Ctrl+F`) to download recent tournament games from Lichess's official broadcasts. They stay in their own small file (`data/live/latest-games.bin`), show above the other results, and work offline. Unfinished games are left out of opening statistics, and a game is shown once when TWIC also brings it.
+  - **Latest games:** press **Get latest games** in **Sync** → **Lichess Broadcasts**, or in Find games (`Ctrl+F`), to download recent tournament games from Lichess's official broadcasts. They stay in their own small file (`data/live/latest-games.bin`), show above the other results, and work offline. Unfinished games are left out of opening statistics, and a game is shown once when TWIC also brings it.
 - **Board & Analysis Workspace:**
-  - **Engines:** Local Stockfish & Lc0 spawn lazily on demand (0 MB idle) and auto-unload when toggled off or when closing a board. Connect to **Vast.ai** cloud engines in 1 click via **Cloud / SSH** with automatic idle/exit destroy guardrails.
+  - **Engines:** Local Stockfish & Lc0 spawn lazily on demand (0 MB idle) and auto-unload when toggled off or when closing a board. Connect to **Vast.ai** cloud engines in 1 click via **Cloud / SSH**. The rental ends when its timer runs out or you close Talon.
   - **Twin-Board Compare (`⇄`):** Split-CPU dual Stockfish with tandem **Link Moves** and **Sandbox / What-If (`✎`)** mode.
   - **🎨 Board & Appearance Studio:** 10 board themes (including Mahogany & Walnut wood grain), 5 piece styles, 6 table surfaces, and 6 Light/Dark app themes.
   - **⚙ General Settings:** Toggle **Low-RAM Mode** (`--disable-gpu` on WebView2, saves ~90–100 MB), auto-unload engines, Stockfish hash size, debounced auto-save, ECO display, and vertical left sidebar tabs (`◧`).
@@ -119,7 +119,7 @@ Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.2
 4. Use the **Cloud Instance Control Bar** in the Engines pane anytime to **Disconnect**, **Stop (Save)** (pauses compute billing; warm restarts take ~20–35s), or **Destroy** (\$0/hr).
 
 ### Billing Safety (No Surprise Overnight Bills)
-- **Auto-shutdown timer:** Cloud containers automatically destroy themselves after **60 minutes** of inactivity (you get a 5-minute warning banner and can click **+60m** anytime).
+- **Auto-shutdown timer:** A timer ends each cloud rental after **60 minutes**, even while it is analysing. You get a warning 5 minutes before, can click **+60m** anytime, and can turn the timer off.
 - **Auto-destroy on exit:** When you close Talon, it automatically destroys instances you rented through Talon so billing stops immediately.
 - You can also click **Destroy** directly inside **Cloud / SSH → My Instances** whenever you're done.
 

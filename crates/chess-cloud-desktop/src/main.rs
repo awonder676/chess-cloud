@@ -33,6 +33,8 @@ enum UserEvent {
     #[cfg(windows)]
     PageReady { light: bool, capture: bool },
     #[cfg(windows)]
+    PreviewGone,
+    #[cfg(windows)]
     ThemeChanged { light: bool },
 }
 
@@ -918,6 +920,15 @@ fn show_cloud_notice() {
     }
 }
 
+#[cfg(windows)]
+fn help_link(message: &str) -> Option<&'static str> {
+    match message {
+        "open-link:guide" => Some("https://github.com/awonder676/chess-cloud/blob/main/GUIDE.md"),
+        "open-link:issues" => Some("https://github.com/awonder676/chess-cloud/issues"),
+        _ => None,
+    }
+}
+
 fn graceful_shutdown_bridge(bridge: &mut Bridge, port: u16, instance_token: Option<&str>, data_dir: &Path) {
     stop_bridge(bridge, port, instance_token);
     #[cfg(windows)]
@@ -1152,6 +1163,11 @@ fn main() {
             if let Some(("theme-changed", theme @ ("light" | "dark"))) = req.body().split_once(':') {
                 let _ = proxy.send_event(UserEvent::ThemeChanged { light: theme == "light" });
             }
+            // Fixed pages only, so that nothing on a page can choose what is opened.
+            #[cfg(windows)]
+            if let Some(url) = help_link(req.body()) {
+                let _ = Command::new("explorer").arg(url).spawn();
+            }
             if req.body().trim() == "app-close-confirm" {
                 let _ = proxy.send_event(UserEvent::ForceClose);
             }
@@ -1230,7 +1246,16 @@ fn main() {
         match event {
             #[cfg(windows)]
             Event::UserEvent(UserEvent::PageReady { light: is_light, capture }) => {
-                preview.take();
+                let proxy = close_proxy.clone();
+                let fading = closing_until.is_none()
+                    && preview.as_ref().is_some_and(|cover| {
+                        cover.fade_out(move || {
+                            let _ = proxy.send_event(UserEvent::PreviewGone);
+                        })
+                    });
+                if !fading {
+                    preview.take();
+                }
                 instance::mark_ready(window.hwnd());
                 if closing_until.is_some() {
                     let proxy = close_proxy.clone();
@@ -1254,6 +1279,10 @@ fn main() {
                 }
                 startup_captured = true;
                 save_theme_marker(&theme_marker, is_light);
+            }
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::PreviewGone) => {
+                preview.take();
             }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::ThemeChanged { light: is_light }) => {

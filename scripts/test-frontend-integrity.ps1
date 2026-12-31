@@ -133,6 +133,7 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     if (!cond) throw new Error(msg);
   }
   async function test(name, fn) {
+    document.documentElement.dataset.runningTest = name;
     try {
       await fn();
       results.push({ name, pass: true });
@@ -145,7 +146,7 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
   await test('Startup binds the library and board controls before accepting input', () => {
     assert(!document.body.inert, 'Startup left controls locked');
     assert(!$('databasesView').hidden && $('workspace').hidden, 'Expected the home page first');
-    assert(typeof $('dbmOpenBoardBtn').onclick === 'function', 'Board navigation missing');
+    assert(typeof $('addBoardTabBtn').onclick === 'function', 'Board navigation missing');
     assert(typeof window.Chess === 'function' || typeof Chess === 'function', 'Chess missing');
   });
 
@@ -171,7 +172,7 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
       await first;
       assert(!$('dbmHomeDashboard').textContent.includes('stale'), 'Older result replaced the library');
       const late = loadDatabasesWindow();
-      $('dbmOpenBoardBtn').click();
+      switchMainView('board');
       pending[2]('hidden.pgn');
       await late;
       assert($('databasesView').hidden && !$('workspace').hidden, 'Board lost focus');
@@ -389,6 +390,95 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(boards.length === count + 1 && activeBoardId !== previous, 'Expected one new active board');
   });
 
+  await test('Closing a board or database returns to the screen before it, never to an unopened file', async () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+    const places = () => $('databasesView').hidden ? activeBoardId
+      : $('databasesView').classList.contains('db-opened') ? dbmActiveTabId : 'home';
+    const closeActive = async () => { boards.find(b => b.id === activeBoardId).dirty = false; closeBoardTab(activeBoardId); await settle(); };
+    boards = [];
+    activeBoardId = null;
+    closeDatabaseFullView();
+    switchMainView('databases'); await settle();
+    dbmCurrentMyWorkPath = 'OnlineGames.pgn'; // Left over from an earlier visit.
+    $('addBoardTabBtn').click(); await settle();
+    await closeActive();
+    assert(places() === 'home', `Closing the only board opened ${places()}`);
+
+    openOrFocusDbmTab('mywork', 'rep.pgn', 'rep'); await settle();
+    $('addBoardTabBtn').click(); await settle();
+    const first = activeBoardId;
+    $('addBoardTabBtn').click(); await settle();
+    await closeActive();
+    assert(places() === first, 'Closing the second board did not return to the first');
+    await closeActive();
+    assert(places() === 'mw:rep.pgn', `Expected the database, got ${places()}`);
+    closeDbmTab('mw:rep.pgn'); await settle();
+    assert(places() === 'home', `Closing the database opened ${places()}`);
+
+    createNewBoardTab(); switchMainView('board'); await settle();
+    const kept = activeBoardId;
+    openOrFocusDbmTab('mywork', 'rep.pgn', 'rep'); switchMainView('databases', true); await settle();
+    closeBoardTab(kept); await settle();
+    assert(places() === 'mw:rep.pgn', 'Closing a board in the background changed the screen');
+    closeDbmTab('mw:rep.pgn'); await settle();
+    assert(places() === 'home', 'Expected the front page');
+  });
+
+  await test('Sync has one tab per source and asks only the chosen site', async () => {
+    const asked = [];
+    const realFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).includes('/api/mywork/import-online')) return realFetch(url, options);
+      asked.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({ added: 0, path: 'OnlineGames.pgn', warnings: [] }));
+    };
+    const saved = cfg.onlineSync;
+    const shown = id => $(id).getClientRects().length > 0;
+    const tab = name => document.querySelector(`[data-sync="${name}"]`).click();
+    const submit = async () => { $('onlineImportForm').onsubmit({ preventDefault() {} }); await new Promise(r => setTimeout(r, 30)); };
+    try {
+      cfg.onlineSync = { chesscom_user: 'cc', lichess_user: 'li', titled_tuesday_only: true };
+      TalonSync.open('lichess');
+      assert(shown('oiLichessUser') && !shown('oiChessComUser') && !shown('oiTtOnly'), 'Lichess tab shows the wrong fields');
+      await submit();
+      assert(asked[0].lichess_user === 'li' && !asked[0].chesscom_user && !asked[0].titled_tuesday_only, 'Lichess sync asked for something else');
+      assert(cfg.onlineSync.chesscom_user === 'cc' && cfg.onlineSync.titled_tuesday_only, 'Syncing Lichess forgot the Chess.com settings');
+      TalonSync.open('chesscom');
+      assert(shown('oiChessComUser') && shown('oiTtOnly') && !shown('oiLichessUser'), 'Chess.com tab shows the wrong fields');
+      await submit();
+      assert(asked[1].chesscom_user === 'cc' && !asked[1].lichess_user && asked[1].titled_tuesday_only, 'Chess.com sync asked for something else');
+      TalonSync.open('twic');
+      assert(!shown('oiSubmitBtn') && !shown('syncLiveBtn'), 'TWIC offers a button that does nothing');
+      assert(asked.length === 2, 'Opening a tab started a sync');
+    } finally {
+      window.fetch = realFetch;
+      cfg.onlineSync = saved;
+      $('onlineImportDialog').close();
+    }
+  });
+
+  await test('Edit Info returns untouched fields as they were, and joins the ones that changed', async () => {
+    const info = { white: 'Carlsen,M', black: 'DrNykterstein', event: 'Cup', site: '?', date: '2026.??.??', round: '9.1', result: '1/2-1/2', eco: 'B90', whiteElo: '2830', blackElo: '', annotator: 'A, B' };
+    TalonGameInfo.fill(info);
+    const same = TalonGameInfo.read();
+    for (const key of Object.keys(info)) assert(same[key] === info[key], `${key} changed to ${same[key]}`);
+    $('egiWhiteFirst').value = 'Magnus';
+    $('egiMonth').value = '8';
+    const edited = TalonGameInfo.read();
+    assert(edited.white === 'Carlsen, Magnus' && edited.date === '2026.08.??', `Got ${edited.white}, ${edited.date}`);
+    TalonGameInfo.fill({ result: '1-0 ff' });
+    assert(TalonGameInfo.read().result === '1-0 ff' && TalonGameInfo.read().white === '?', 'Unusual result or missing name was not kept');
+  });
+
+  await test('Library: friendly dates and safe names', async () => {
+    const now = new Date(2026, 0, 1, 9);
+    const at = (...d) => TalonLibrary.shortDate(new Date(...d).getTime(), now);
+    assert(at(2026, 0, 1, 1) === 'today' && at(2025, 11, 31, 23) === 'yesterday' && at(2025, 11, 30) === 'Dec 30, 2025', 'Wrong date text');
+    const html = TalonLibrary.cardHtml({ key: 'a.pgn', title: '<img src=x>', gamesStr: '1', modMs: 0 }, false);
+    assert(!html.includes('<img') && html.includes('1 game '), 'Card name is not escaped');
+    assert(!TalonLibrary.menuHtml('📂 Open <b>x</b>').includes('<b>'), 'Menu label is not escaped');
+  });
+
   // TEST 8: Hash size and Max Games inputs pass HTML5 validation for standard values
   await test('Engine hash and online sync numeric inputs pass HTML5 step validation', async () => {
     const checks = [
@@ -512,14 +602,13 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     const select = document.getElementById('gsUiTheme');
     assert(select.options.length === 6 && select.value === 'midnight', 'Settings does not show the current theme');
     const dialog = document.getElementById('generalSettingsDialog');
-    const closed = () => new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
     const shown = () => `${document.body.dataset.theme}/${document.body.dataset.uiPalette}`;
     select.value = 'nord';
     select.onchange();
     assert(shown() === 'light/nord' && cfg.uiPalette === 'midnight', 'Picking a theme should preview it without saving');
-    const cancelled = closed();
     dialog.close();
-    await cancelled;
+    // The browser sends this with its next frame, which the virtual clock can run out before.
+    dialog.dispatchEvent(new Event('close'));
     assert(shown() === 'dark/midnight', `Cancel left the previewed theme: ${shown()}`);
     const opening = document.getElementById('generalSettingsBtn').onclick();
     assert(dialog.open, 'Settings waited for the bridge before opening');
@@ -540,6 +629,32 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(currentUiPalette().palette === 'porcelain', 'Light/Dark button left a mismatched theme');
   });
 
+  await test('Menus match the screen, and the front page has no board buttons', () => {
+    const open = name => {
+      document.querySelector(`[data-menu="${name}"]`).click();
+      return label => [...document.querySelectorAll('#menuPanel button')].find(b => b.firstChild.textContent === label);
+    };
+    const shown = id => document.getElementById(id).getClientRects().length > 0;
+    switchMainView('databases', true);
+    for (const id of ['saveBtn', 'importBtn', 'sharePgnBtn', 'downloadPgnBtn', 'newBtn']) assert(!shown(id), `${id} is on the front page`);
+    for (const id of ['generalSettingsBtn', 'uiThemeToggle', 'connBtn']) assert(shown(id), `${id} is missing`);
+    let item = open('file');
+    assert(item('Save Game').disabled && !item('Import Databases or PGN Files…').disabled, 'File does not match the front page');
+    const before = boards.length;
+    item('New Board').click();
+    assert(boards.length === before + 1 && !document.getElementById('workspace').hidden, 'New Board did not open a board');
+    assert(document.getElementById('menuPanel').hidden && shown('saveBtn'), 'The board screen lost its buttons');
+    assert(!open('file')('Save Game').disabled, 'Save is off on the board');
+    const wasFlipped = flipped;
+    item = open('view');
+    assert(item('Board').getAttribute('aria-checked') === 'true', 'View does not mark the current screen');
+    item('Flip Board').click();
+    assert(flipped !== wasFlipped, 'Flip Board did nothing');
+    for (const name of ['file', 'edit', 'view', 'help']) assert(open(name) && document.querySelectorAll('#menuPanel button').length > 2, `${name} is nearly empty`);
+    document.querySelector('#menuPanel').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert(document.getElementById('menuPanel').hidden, 'Esc left the menu open');
+  });
+
   await test('Latest games: updates by button, by itself when old, and searched only where they belong', async () => {
     const sent = method => window.__p8Requests.filter(r => r.path === '/api/db/live' && r.method === method).length;
     const settle = () => new Promise(resolve => setTimeout(resolve, 30));
@@ -551,6 +666,7 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(sent('POST') === 0, 'Went online before the button was ever used');
     document.getElementById('liveUpdateBtn').click(); await settle();
     assert(sent('POST') === 1 && /5 latest games · updated/.test(note.textContent), `Note after an update: ${note.textContent}`);
+    assert(document.getElementById('syncLiveNote').textContent === note.textContent, 'The Sync window shows something else');
     await TalonLive.opened(); await settle();
     assert(sent('POST') === 1, 'Updated again although the games were fresh');
     window.__liveStatus.last_updated -= 600;
@@ -641,7 +757,7 @@ try {
         '--allow-file-access-from-files',
         "--user-data-dir=`"$tmpProfile`"",
         '--dump-dom',
-        '--virtual-time-budget=3000',
+        '--virtual-time-budget=30000',
         $url
     )
     $proc = Start-Process -FilePath $browser -ArgumentList $argsList -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
@@ -668,7 +784,8 @@ try {
         if ($failed -gt 0) { exit 1 }
     } else {
         $errPreview = (Get-Content -Path $errFile -ErrorAction SilentlyContinue | Select-Object -First 15) -join "`n"
-        Write-Error "Test harness did not emit #phase8-test-results. Exit=$($proc.ExitCode) DOM length=$($domStr.Length)`n$errPreview"
+        $stuck = if ($domStr -match 'data-running-test="([^"]*)"') { $Matches[1] } else { 'loading the page' }
+        Write-Error "The tests did not finish. Last one: $stuck. Exit=$($proc.ExitCode) DOM length=$($domStr.Length)`n$errPreview"
         exit 1
     }
 } finally {

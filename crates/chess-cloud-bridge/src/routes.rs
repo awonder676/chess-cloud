@@ -2750,7 +2750,8 @@ async fn post_import_pick(
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let mode = req.mode;
-    let paths = tokio::task::spawn_blocking(move || import_jobs::open_native_picker(&mode))
+    let over_talon = state.owner.is_some();
+    let paths = tokio::task::spawn_blocking(move || crate::picker::open(&mode, over_talon))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
