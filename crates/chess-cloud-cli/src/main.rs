@@ -8,7 +8,7 @@ use chess_cloud_core::{
 };
 use chess_cloud_db::{
     build_from_cbh, discover_chess_databases, export_cbh_to_pgn_safe, import_pgn_file,
-    retag_categories, update_twic_range, BuildOptions, CategoryFilter, CategoryFlags,
+    merge_recent, retag_categories, update_twic_range, BuildOptions, CategoryFilter, CategoryFlags,
     ConflictPolicy, DbMeta, DbReader,
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -159,6 +159,13 @@ enum DbCommands {
         /// Maximum ply depth to index (default: 40)
         #[arg(long, default_value_t = 40)]
         max_ply: usize,
+    },
+
+    /// Merge the recently added games into the big position index (needs about 7 GB free for 17 million games)
+    Merge {
+        /// Index directory (default: data/db)
+        #[arg(long, default_value = "data/db")]
+        out: PathBuf,
     },
 
     /// Re-compute category flags (Human/Engine/Blitz/Rapid/ICCF/Online) across all indexed games without re-indexing moves
@@ -722,6 +729,14 @@ async fn main() -> Result<()> {
                 );
             }
 
+            DbCommands::Merge { out } => {
+                if merge_recent(&out, None)? {
+                    println!("Merged the recent games into the big index in {}.", out.display());
+                } else {
+                    println!("Nothing to merge in {}.", out.display());
+                }
+            }
+
             DbCommands::Retag { out } => {
                 let n = retag_categories(&out)?;
                 println!("Re-tagged category bitmasks for {n} games in {}.", out.display());
@@ -787,6 +802,9 @@ async fn main() -> Result<()> {
                 println!("Database: {}", db.display());
                 println!("  Total games : {}", meta.total_games);
                 println!("  Max ply     : {}", meta.max_ply);
+                if let Some(parts) = &meta.parts {
+                    println!("  Recent games: {}", parts.games - parts.big_games);
+                }
                 println!("  Shards      : {}", meta.shards);
                 println!("  Built at    : {}", meta.built_at);
                 println!("  Updated at  : {}", meta.updated_at);

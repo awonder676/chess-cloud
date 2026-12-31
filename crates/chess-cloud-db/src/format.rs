@@ -1,9 +1,9 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub const NUM_SHARDS: usize = 256;
@@ -214,6 +214,28 @@ pub struct DbMeta {
     pub updated_at: DateTime<Utc>,
     pub twic_issues: Vec<u32>,
     pub sources: Vec<String>,
+    /// Missing until the first update; then the files count in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Parts>,
+}
+
+/// 1 has only `shards/`, 2 has `Parts`.
+pub const DB_VERSION: u32 = 2;
+
+/// How much of each file counts, and which position indexes are in use.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Parts {
+    pub games: u64,
+    pub moves_bytes: u64,
+    pub strings: u64,
+    pub strings_bytes: u64,
+    pub fingerprints: u64,
+    /// Index of the games with ids below `big_games`.
+    pub big: String,
+    pub big_games: u64,
+    /// Index of the games added since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<String>,
 }
 
 impl DbMeta {
@@ -221,15 +243,33 @@ impl DbMeta {
         let path = dir.join("meta.json");
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        Ok(serde_json::from_str(&text)?)
+        let meta: Self = serde_json::from_str(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        if meta.version > DB_VERSION {
+            bail!("This database was made by a newer version of Talon. Please update Talon.");
+        }
+        Ok(meta)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join("meta.json");
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, text)?;
-        Ok(())
+        write_atomically(&path, text.as_bytes())
     }
+}
+
+/// Writes beside the old file and swaps it in, so a crash leaves the previous version intact.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    // On the disk first, or a power cut could leave an empty file under the real name.
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
 /// Append-only string interner backed by `strings.bin` + `strings.idx`.
@@ -254,47 +294,6 @@ impl StringInterner {
         };
         // Reserve id 0 as empty string.
         s.intern("")?;
-        Ok(s)
-    }
-
-    pub fn open_append(dir: &Path) -> Result<Self> {
-        let bin_path = dir.join("strings.bin");
-        let idx_path = dir.join("strings.idx");
-        let mut map = HashMap::new();
-        let mut next_id = 0u32;
-
-        if bin_path.exists() && idx_path.exists() {
-            let data_bytes = std::fs::read(&bin_path)?;
-            let idx_bytes = std::fs::read(&idx_path)?;
-            let count = idx_bytes.len() / STRING_IDX_SIZE;
-            map.reserve(count);
-            for i in 0..count {
-                let off = i * STRING_IDX_SIZE;
-                let s_off = u64::from_le_bytes(idx_bytes[off..off + 8].try_into().unwrap()) as usize;
-                let s_len =
-                    u32::from_le_bytes(idx_bytes[off + 8..off + 12].try_into().unwrap()) as usize;
-                if s_off + s_len <= data_bytes.len() {
-                    let s = String::from_utf8_lossy(&data_bytes[s_off..s_off + s_len]).into_owned();
-                    map.insert(s, i as u32);
-                }
-            }
-            next_id = count as u32;
-        }
-
-        let mut data_file = OpenOptions::new().create(true).append(true).open(&bin_path)?;
-        let data_offset = data_file.seek(SeekFrom::End(0))?;
-        let idx_file = OpenOptions::new().create(true).append(true).open(&idx_path)?;
-
-        let mut s = Self {
-            map,
-            data: BufWriter::with_capacity(256 * 1024, data_file),
-            idx: BufWriter::with_capacity(64 * 1024, idx_file),
-            next_id,
-            data_offset,
-        };
-        if s.next_id == 0 {
-            s.intern("")?;
-        }
         Ok(s)
     }
 
@@ -363,20 +362,4 @@ pub fn game_dedup_hash(
         }
     }
     h
-}
-
-pub fn load_dedup_set(dir: &Path) -> Result<std::collections::HashSet<u64>> {
-    let path = dir.join("dedup.bin");
-    let mut set = std::collections::HashSet::new();
-    if !path.exists() {
-        return Ok(set);
-    }
-    let meta = std::fs::metadata(&path)?;
-    set.reserve((meta.len() / 8) as usize);
-    let mut reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
-    let mut buf = [0u8; 8];
-    while reader.read_exact(&mut buf).is_ok() {
-        set.insert(u64::from_le_bytes(buf));
-    }
-    Ok(set)
 }

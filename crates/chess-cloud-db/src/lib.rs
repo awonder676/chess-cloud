@@ -1,14 +1,17 @@
 pub mod builder;
 pub mod categories;
 pub mod format;
+pub mod index;
+pub mod live;
 pub mod migration;
 pub mod reader;
+mod tally;
 pub mod twic;
+pub mod update;
 
 pub use builder::{
     build_from_cbh, build_from_cbh_cancellable, build_from_cbh_with_progress, export_cbh_to_pgn,
-    import_pgn_file, import_pgn_file_cancellable, import_pgn_reader, import_pgn_reader_cancellable,
-    retag_categories, BuildOptions, BuildStats, ImportStats,
+    BuildOptions, BuildStats, ImportStats,
 };
 pub use categories::{classify_game, CategoryFilter, CategoryFlags};
 pub use format::{DbMeta, GameRecord, RESULT_BLACK_WIN, RESULT_DRAW, RESULT_UNKNOWN, RESULT_WHITE_WIN};
@@ -22,3 +25,7 @@ pub use reader::{
     PlayersResponse, PrepareResponse,
 };
 pub use twic::{update_twic_issue, update_twic_range, TwicUpdateStats};
+pub use update::{
+    clean_up, import_pgn_file, import_pgn_file_cancellable, import_pgn_reader,
+    import_pgn_reader_cancellable, merge_recent, retag_categories,
+};

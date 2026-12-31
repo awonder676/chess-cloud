@@ -1,8 +1,9 @@
 use crate::categories::{CategoryFilter, CategoryFlags};
-use crate::format::{
-    shard_for_hash, DbMeta, DirEntry, GameRecord, Posting, DIR_ENTRY_SIZE, GAME_RECORD_SIZE,
-    NUM_SHARDS, POSTING_SIZE, RESULT_BLACK_WIN, RESULT_DRAW, RESULT_WHITE_WIN, STRING_IDX_SIZE,
-};
+use crate::format::{DbMeta, GameRecord, GAME_RECORD_SIZE, STRING_IDX_SIZE};
+use crate::index::{PositionIndex, Postings, SHARDS};
+use crate::live::LiveDb;
+use crate::tally::{average_elo, MoveTally, TopGames};
+use crate::update::{hold_open, map_len};
 use anyhow::{anyhow, Context, Result};
 use gigachess::database::moves2_to_san_movetext;
 use gigachess::fen::parse_fen;
@@ -14,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 /// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
 #[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     let nb = needle_lower.as_bytes();
     if nb.is_empty() {
         return true;
@@ -32,6 +33,19 @@ fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     }
     hb.windows(nb.len())
         .any(|w| w.iter().zip(nb.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+/// The move played from a position, if the game reached it. `Some(None)` means it ended there.
+pub(crate) fn next_move_from(moves: &[u8], target: u64) -> Option<Option<u16>> {
+    let mut board = gigachess::Board::startpos();
+    for bytes in moves.chunks_exact(2) {
+        let word = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if board.zobrist() == target {
+            return Some(Some(word));
+        }
+        board.play(Move::from_word(word)).ok()?;
+    }
+    (board.zobrist() == target).then_some(None)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,50 +145,52 @@ pub struct LookupResponse {
     pub games: Vec<LookupGame>,
 }
 
-struct ShardMmap {
-    dir: Mmap,
-    post: Mmap,
-}
-
 /// Memory-mapped, thread-safe reader for sub-50ms position & opening-tree lookups across 17M+ games.
 pub struct DbReader {
-    dir: PathBuf,
     pub meta: DbMeta,
     games: Mmap,
     moves: Mmap,
     strings_bin: Mmap,
     strings_idx: Mmap,
-    shards: Vec<OnceLock<Option<ShardMmap>>>,
+    big: PositionIndex,
+    recent: Option<PositionIndex>,
     players_index: OnceLock<Vec<PlayerStatEntry>>,
     prep_cache: Mutex<Option<PrepCacheEntry>>,
+    /// Keeps the files above from being removed by a later merge. Dropped last.
+    _open: Option<File>,
 }
 
 impl DbReader {
     pub fn open(dir: &Path) -> Result<Self> {
+        let open = hold_open(dir);
         let meta = DbMeta::load(dir)?;
-        let map_file = |name: &str| -> Result<Mmap> {
-            let p = dir.join(name);
-            let f = File::open(&p).with_context(|| format!("failed to open {}", p.display()))?;
-            // Safety: index files are immutable while opened by DbReader.
-            unsafe { Mmap::map(&f).with_context(|| format!("failed to mmap {}", p.display())) }
+        let parts = meta.parts.as_ref();
+        let map_file = |name: &str, len: Option<u64>| -> Result<Mmap> {
+            let path = dir.join(name);
+            let len = match len {
+                Some(len) => len,
+                None => std::fs::metadata(&path)
+                    .with_context(|| format!("failed to open {}", path.display()))?
+                    .len(),
+            };
+            map_len(&path, len)
         };
-
-        let games = map_file("games.bin")?;
-        let moves = map_file("moves.bin")?;
-        let strings_bin = map_file("strings.bin")?;
-        let strings_idx = map_file("strings.idx")?;
-        let shards = (0..NUM_SHARDS).map(|_| OnceLock::new()).collect();
-
+        let names = STRING_IDX_SIZE as u64;
+        let records = GAME_RECORD_SIZE as u64;
         Ok(Self {
-            dir: dir.to_path_buf(),
+            games: map_file("games.bin", parts.map(|p| p.games * records))?,
+            moves: map_file("moves.bin", parts.map(|p| p.moves_bytes))?,
+            strings_bin: map_file("strings.bin", parts.map(|p| p.strings_bytes))?,
+            strings_idx: map_file("strings.idx", parts.map(|p| p.strings * names))?,
+            big: PositionIndex::open(dir, parts.map_or(SHARDS, |p| &p.big))?,
+            recent: parts
+                .and_then(|p| p.recent.as_deref())
+                .map(|name| PositionIndex::open(dir, name))
+                .transpose()?,
             meta,
-            games,
-            moves,
-            strings_bin,
-            strings_idx,
-            shards,
             players_index: OnceLock::new(),
             prep_cache: Mutex::new(None),
+            _open: open,
         })
     }
 
@@ -189,6 +205,34 @@ impl DbReader {
             return None;
         }
         Some(GameRecord::from_bytes(&self.games[off..off + GAME_RECORD_SIZE]))
+    }
+
+    /// Ids of every game dated `from_day` (`yyyymmdd`) or later, with its day.
+    /// New games can sit anywhere in the file, so this reads all records in parallel.
+    pub(crate) fn games_since(&self, from_day: u32) -> Vec<(u32, u32)> {
+        let chunk_records = 65_536usize;
+        self.games[..self.total_games() as usize * GAME_RECORD_SIZE]
+            .par_chunks(chunk_records * GAME_RECORD_SIZE)
+            .enumerate()
+            .flat_map_iter(|(chunk, bytes)| {
+                bytes
+                    .chunks_exact(GAME_RECORD_SIZE)
+                    .enumerate()
+                    .filter_map(move |(i, b)| {
+                        let year = u16::from_le_bytes([b[28], b[29]]) as u32;
+                        let day = year * 10_000 + b[38] as u32 * 100 + b[39] as u32;
+                        (day >= from_day).then_some(((chunk * chunk_records + i) as u32, day))
+                    })
+            })
+            .collect()
+    }
+
+    /// Raw two-byte moves of a game.
+    pub(crate) fn raw_moves(&self, rec: &GameRecord) -> &[u8] {
+        let start = rec.moves_offset as usize;
+        self.moves
+            .get(start..start + rec.moves_len as usize * 2)
+            .unwrap_or(&[])
     }
 
     #[inline]
@@ -208,43 +252,34 @@ impl DbReader {
         }
     }
 
-    fn get_shard(&self, shard_id: usize) -> Option<&ShardMmap> {
-        self.shards[shard_id]
-            .get_or_init(|| {
-                let dp = self.dir.join("shards").join(format!("shard_{shard_id:02x}.dir"));
-                let pp = self.dir.join("shards").join(format!("shard_{shard_id:02x}.post"));
-                let df = File::open(dp).ok()?;
-                let pf = File::open(pp).ok()?;
-                if df.metadata().ok()?.len() == 0 || pf.metadata().ok()?.len() == 0 {
-                    return None;
-                }
-                unsafe {
-                    Some(ShardMmap {
-                        dir: Mmap::map(&df).ok()?,
-                        post: Mmap::map(&pf).ok()?,
-                    })
-                }
-            })
-            .as_ref()
+    fn postings(&self, zobrist: u64) -> Postings<'_> {
+        Postings::new(
+            self.big.find(zobrist),
+            self.recent.as_ref().map_or(&[], |r| r.find(zobrist)),
+        )
     }
 
-    fn binary_search_dir(dir_bytes: &[u8], target: u64) -> Option<DirEntry> {
-        let n = dir_bytes.len() / DIR_ENTRY_SIZE;
-        let mut lo = 0usize;
-        let mut hi = n;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let off = mid * DIR_ENTRY_SIZE;
-            let z = u64::from_le_bytes(dir_bytes[off..off + 8].try_into().unwrap());
-            if z < target {
-                lo = mid + 1;
-            } else if z > target {
-                hi = mid;
-            } else {
-                return Some(DirEntry::from_bytes(&dir_bytes[off..off + DIR_ENTRY_SIZE]));
-            }
-        }
-        None
+    fn lookup_game(&self, id: u32) -> Option<LookupGame> {
+        let rec = self.get_record(id)?;
+        Some(LookupGame {
+            id,
+            white: self.get_string(rec.white_id).to_string(),
+            black: self.get_string(rec.black_id).to_string(),
+            white_elo: rec.white_elo,
+            black_elo: rec.black_elo,
+            result: rec.result_str().to_string(),
+            event: self.get_string(rec.event_id).to_string(),
+            site: self.get_string(rec.site_id).to_string(),
+            year: rec.year,
+            eco: rec.eco_string(),
+            moves: (rec.moves_len + 1) / 2,
+            category: CategoryFlags::primary_label(rec.flags).to_string(),
+        })
+    }
+
+    /// The move a game played from a position it reached. `Some(None)` means it ended there.
+    fn next_move_from(&self, rec: &GameRecord, target: u64) -> Option<Option<u16>> {
+        next_move_from(self.raw_moves(rec), target)
     }
 
     /// Look up a FEN position with instant category/Elo/year filtering.
@@ -257,184 +292,12 @@ impl DbReader {
         max_games: usize,
         max_scan: usize,
     ) -> Result<LookupResponse> {
-        let t0 = std::time::Instant::now();
-        let board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
-        let zobrist = board.zobrist();
-
-        let shard_id = shard_for_hash(zobrist);
-        let Some(shard) = self.get_shard(shard_id) else {
-            return Ok(LookupResponse {
-                total_games: self.total_games(),
-                matched_games: 0,
-                sampled: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                moves: Vec::new(),
-                games: Vec::new(),
-            });
-        };
-
-        let Some(de) = Self::binary_search_dir(&shard.dir, zobrist) else {
-            return Ok(LookupResponse {
-                total_games: self.total_games(),
-                matched_games: 0,
-                sampled: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                moves: Vec::new(),
-                games: Vec::new(),
-            });
-        };
-
-        let count = de.count as usize;
-        let stride = if max_scan > 0 && count > max_scan {
-            (count / max_scan).max(1)
-        } else {
-            1
-        };
-        let sampled = stride > 1;
-
-        #[derive(Default)]
-        struct MoveAgg {
-            games: u64,
-            w: u64,
-            d: u64,
-            l: u64,
-            elo_sum: u64,
-            elo_cnt: u64,
-        }
-
-        let mut agg: HashMap<u16, MoveAgg> = HashMap::with_capacity(32);
-        let mut matched_scanned: u64 = 0;
-
-        // Keep top `max_games` by (avg_elo, year) using a small sorted Vec.
-        let mut top_games: Vec<(u32, u32)> = Vec::with_capacity(max_games + 1); // (score, game_id)
-        let mut min_top_score = 0u32;
-
-        let base_off = de.postings_offset as usize;
-        let mut idx = 0usize;
-        while idx < count {
-            let p_off = base_off + idx * POSTING_SIZE;
-            if p_off + POSTING_SIZE > shard.post.len() {
-                break;
-            }
-            let posting = Posting::from_bytes(&shard.post[p_off..p_off + POSTING_SIZE]);
-            if let Some(rec) = self.get_record(posting.game_id) {
-                if filter.matches(&rec) {
-                    matched_scanned += 1;
-                    let entry = agg.entry(posting.move_word).or_default();
-                    entry.games += 1;
-                    match rec.result {
-                        RESULT_WHITE_WIN => entry.w += 1,
-                        RESULT_DRAW => entry.d += 1,
-                        RESULT_BLACK_WIN => entry.l += 1,
-                        _ => {}
-                    }
-                    let elo = match (rec.white_elo, rec.black_elo) {
-                        (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u64,
-                        (w, 0) if w > 0 => w as u64,
-                        (0, b) if b > 0 => b as u64,
-                        _ => 0,
-                    };
-                    if elo > 0 {
-                        entry.elo_sum += elo;
-                        entry.elo_cnt += 1;
-                    }
-
-                    if max_games > 0 {
-                        // Combined recency + strength relevance score:
-                        // Recent strong games (e.g. 2025-2026 2700+) rank on top while still surfacing
-                        // elite 2750+ classics cleanly.
-                        let elo_term = (elo as u32).min(3150);
-                        let recency_bonus = (rec.year.saturating_sub(1990) as u32).min(60) * 35;
-                        let score = elo_term.saturating_add(recency_bonus);
-                        if top_games.len() < max_games || score > min_top_score {
-                            if !top_games.iter().any(|&(_, gid)| gid == posting.game_id) {
-                                top_games.push((score, posting.game_id));
-                                top_games.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                                if top_games.len() > max_games {
-                                    top_games.pop();
-                                }
-                                min_top_score = top_games.last().map(|x| x.0).unwrap_or(0);
-                            }
-                        }
-                    }
-                }
-            }
-            idx += stride;
-        }
-
-        let scale = stride as u64;
-        let mut moves: Vec<LookupMove> = agg
-            .into_iter()
-            .filter_map(|(word, st)| {
-                let mv = Move::from_word(word);
-                let san = move_to_san(&board, mv)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| mv.to_uci_string());
-                let uci = mv.to_uci_string();
-                let decided = st.w + st.d + st.l;
-                let (w_pct, d_pct, l_pct) = if decided > 0 {
-                    let w = ((st.w * 100) / decided) as u8;
-                    let d = ((st.d * 100) / decided) as u8;
-                    let l = 100u8.saturating_sub(w).saturating_sub(d);
-                    (w, d, l)
-                } else {
-                    (33, 34, 33)
-                };
-                let avg_elo = if st.elo_cnt > 0 {
-                    (st.elo_sum / st.elo_cnt) as u16
-                } else {
-                    0
-                };
-                Some(LookupMove {
-                    san,
-                    uci,
-                    games: st.games * scale,
-                    w: w_pct,
-                    d: d_pct,
-                    l: l_pct,
-                    elo: avg_elo,
-                    last_year: 0,
-                })
-            })
-            .collect();
-
-        moves.sort_unstable_by(|a, b| b.games.cmp(&a.games));
-
-        let games: Vec<LookupGame> = top_games
-            .into_iter()
-            .filter_map(|(_, gid)| {
-                let rec = self.get_record(gid)?;
-                Some(LookupGame {
-                    id: gid,
-                    white: self.get_string(rec.white_id).to_string(),
-                    black: self.get_string(rec.black_id).to_string(),
-                    white_elo: rec.white_elo,
-                    black_elo: rec.black_elo,
-                    result: rec.result_str().to_string(),
-                    event: self.get_string(rec.event_id).to_string(),
-                    site: self.get_string(rec.site_id).to_string(),
-                    year: rec.year,
-                    eco: rec.eco_string(),
-                    moves: (rec.moves_len + 1) / 2,
-                    category: CategoryFlags::primary_label(rec.flags).to_string(),
-                })
-            })
-            .collect();
-
-        Ok(LookupResponse {
-            total_games: self.total_games(),
-            matched_games: matched_scanned * scale,
-            sampled,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            moves,
-            games,
-        })
+        self.lookup_with_continuation(fen, None, filter, max_games, max_scan, None)
     }
 
-    /// Look up a FEN position, with a 0-disk-cost smart continuation fallback past `max_ply` (move 20).
-    /// When the Zobrist index has 0 hits (e.g. ply > 40) and `anchor_fen` is supplied (an earlier
-    /// indexed position along the current line), scans the candidate games from `anchor_fen` in
-    /// `moves.bin` to follow deep theory all the way to move 40-100+ in <5ms.
+    /// Everything known about a position: the big and the recent index, and the finished games
+    /// of `live`. Past `max_ply` (move 20), where the index has nothing, it replays the games
+    /// that reached `anchor_fen`, an earlier position of the same line.
     pub fn lookup_with_continuation(
         &self,
         fen: &str,
@@ -442,197 +305,82 @@ impl DbReader {
         filter: &CategoryFilter,
         max_games: usize,
         max_scan: usize,
+        live: Option<&LiveDb>,
     ) -> Result<LookupResponse> {
-        let resp = self.lookup(fen, filter, max_games, max_scan)?;
-        if resp.matched_games > 0 {
-            return Ok(resp);
-        }
-        let Some(anc) = anchor_fen.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(resp);
-        };
         let t0 = std::time::Instant::now();
-        let target_board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
-        let target_z = target_board.zobrist();
-        let Ok(anchor_board) = parse_fen(anc) else {
-            return Ok(resp);
-        };
-        let anchor_z = anchor_board.zobrist();
-        if anchor_z == target_z {
-            return Ok(resp);
-        }
-        let Some(shard) = self.get_shard(shard_for_hash(anchor_z)) else {
-            return Ok(resp);
-        };
-        let Some(de) = Self::binary_search_dir(&shard.dir, anchor_z) else {
-            return Ok(resp);
-        };
+        let board = parse_fen(fen).map_err(|e| anyhow!("invalid FEN: {e}"))?;
+        let target = board.zobrist();
+        let mut tally = MoveTally::default();
+        let mut top = TopGames::new(max_games);
 
-        // Cap candidate scan to 4,000 filtered games (at move 20 there are typically 5-200)
-        const MAX_CANDIDATE_GAMES: usize = 4_000;
-        let count = de.count as usize;
-        let base_off = de.postings_offset as usize;
-
-        #[derive(Default)]
-        struct MoveAgg {
-            games: u64,
-            w: u64,
-            d: u64,
-            l: u64,
-            elo_sum: u64,
-            elo_cnt: u64,
-        }
-        let mut agg: HashMap<u16, MoveAgg> = HashMap::with_capacity(16);
-        let mut seen_games: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut top_games: Vec<(u32, u32)> = Vec::with_capacity(max_games + 1);
-        let mut min_top_score = 0u32;
-        let mut matched_total: u64 = 0;
-
-        for idx in 0..count {
-            if seen_games.len() >= MAX_CANDIDATE_GAMES {
-                break;
-            }
-            let p_off = base_off + idx * POSTING_SIZE;
-            if p_off + POSTING_SIZE > shard.post.len() {
-                break;
-            }
-            let posting = Posting::from_bytes(&shard.post[p_off..p_off + POSTING_SIZE]);
+        let postings = self.postings(target);
+        let stride = match max_scan {
+            0 => 1,
+            max => (postings.len() / max).max(1),
+        };
+        for i in (0..postings.len()).step_by(stride) {
+            let posting = postings.get(i);
             let Some(rec) = self.get_record(posting.game_id) else {
                 continue;
             };
-            if !filter.matches(&rec) || !seen_games.insert(posting.game_id) {
-                continue;
+            if filter.matches(&rec) {
+                tally.add(Some(posting.move_word), &rec);
+                top.add(posting.game_id, &rec);
             }
-            let byte_start = rec.moves_offset as usize;
-            let n_moves = rec.moves_len as usize;
-            let byte_end = byte_start.saturating_add(n_moves * 2);
-            if byte_end > self.moves.len() {
-                continue;
-            }
-            let raw = &self.moves[byte_start..byte_end];
-            let mut b = gigachess::Board::startpos();
-            let mut found_next: Option<Option<u16>> = None;
-            for ply in 0..n_moves {
-                let word = u16::from_le_bytes([raw[ply * 2], raw[ply * 2 + 1]]);
-                let mv = Move::from_word(word);
-                if b.play(mv).is_err() {
+        }
+        tally.scale(stride as u64);
+
+        let anchor = anchor_fen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| parse_fen(s).ok())
+            .map(|b| b.zobrist())
+            .filter(|&anchor| anchor != target && tally.games == 0);
+        if let Some(anchor) = anchor {
+            // At move 20 there are typically 5 to 200 games.
+            const MAX_CANDIDATE_GAMES: usize = 4_000;
+            let postings = self.postings(anchor);
+            let mut seen: HashSet<u32> = HashSet::new();
+            for i in 0..postings.len() {
+                if seen.len() >= MAX_CANDIDATE_GAMES {
                     break;
                 }
-                if b.zobrist() == target_z {
-                    let next_word = if ply + 1 < n_moves {
-                        Some(u16::from_le_bytes([
-                            raw[(ply + 1) * 2],
-                            raw[(ply + 1) * 2 + 1],
-                        ]))
-                    } else {
-                        None
-                    };
-                    found_next = Some(next_word);
-                    break;
+                let id = postings.get(i).game_id;
+                let Some(rec) = self.get_record(id) else {
+                    continue;
+                };
+                if !filter.matches(&rec) || !seen.insert(id) {
+                    continue;
                 }
-            }
-            let Some(next_opt) = found_next else {
-                continue;
-            };
-            matched_total += 1;
-            let elo = match (rec.white_elo, rec.black_elo) {
-                (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u64,
-                (w, 0) if w > 0 => w as u64,
-                (0, b) if b > 0 => b as u64,
-                _ => 0,
-            };
-            if let Some(next_w) = next_opt {
-                let entry = agg.entry(next_w).or_default();
-                entry.games += 1;
-                match rec.result {
-                    RESULT_WHITE_WIN => entry.w += 1,
-                    RESULT_DRAW => entry.d += 1,
-                    RESULT_BLACK_WIN => entry.l += 1,
-                    _ => {}
-                }
-                if elo > 0 {
-                    entry.elo_sum += elo;
-                    entry.elo_cnt += 1;
-                }
-            }
-            if max_games > 0 {
-                let score = (elo as u32)
-                    .min(3150)
-                    .saturating_add((rec.year.saturating_sub(1990) as u32).min(60) * 35);
-                if top_games.len() < max_games || score > min_top_score {
-                    top_games.push((score, posting.game_id));
-                    top_games.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                    if top_games.len() > max_games {
-                        top_games.pop();
-                    }
-                    min_top_score = top_games.last().map(|x| x.0).unwrap_or(0);
+                if let Some(next) = self.next_move_from(&rec, target) {
+                    tally.add(next, &rec);
+                    top.add(id, &rec);
                 }
             }
         }
 
-        let mut moves: Vec<LookupMove> = agg
-            .into_iter()
-            .map(|(word, st)| {
-                let mv = Move::from_word(word);
-                let san = move_to_san(&target_board, mv)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| mv.to_uci_string());
-                let uci = mv.to_uci_string();
-                let decided = st.w + st.d + st.l;
-                let (w_pct, d_pct, l_pct) = if decided > 0 {
-                    let w = ((st.w * 100) / decided) as u8;
-                    let d = ((st.d * 100) / decided) as u8;
-                    let l = 100u8.saturating_sub(w).saturating_sub(d);
-                    (w, d, l)
-                } else {
-                    (33, 34, 33)
-                };
-                let avg_elo = if st.elo_cnt > 0 {
-                    (st.elo_sum / st.elo_cnt) as u16
-                } else {
-                    0
-                };
-                LookupMove {
-                    san,
-                    uci,
-                    games: st.games,
-                    w: w_pct,
-                    d: d_pct,
-                    l: l_pct,
-                    elo: avg_elo,
-                    last_year: 0,
-                }
-            })
-            .collect();
-        moves.sort_unstable_by(|a, b| b.games.cmp(&a.games));
-
-        let games: Vec<LookupGame> = top_games
-            .into_iter()
-            .filter_map(|(_, gid)| {
-                let rec = self.get_record(gid)?;
-                Some(LookupGame {
-                    id: gid,
-                    white: self.get_string(rec.white_id).to_string(),
-                    black: self.get_string(rec.black_id).to_string(),
-                    white_elo: rec.white_elo,
-                    black_elo: rec.black_elo,
-                    result: rec.result_str().to_string(),
-                    event: self.get_string(rec.event_id).to_string(),
-                    site: self.get_string(rec.site_id).to_string(),
-                    year: rec.year,
-                    eco: rec.eco_string(),
-                    moves: (rec.moves_len + 1) / 2,
-                    category: CategoryFlags::primary_label(rec.flags).to_string(),
-                })
-            })
-            .collect();
+        let mut total_games = self.total_games();
+        if let Some(live) = live {
+            total_games += live.finished().count() as u64;
+            for (game, next) in live.reached(target, filter) {
+                tally.add(next, &game.rec);
+                top.add(game.id, &game.rec);
+            }
+        }
 
         Ok(LookupResponse {
-            total_games: self.total_games(),
-            matched_games: matched_total,
-            sampled: false,
+            total_games,
+            matched_games: tally.games,
+            sampled: stride > 1,
+            moves: tally.into_moves(&board, false),
+            games: top
+                .into_ids()
+                .filter_map(|id| match live.and_then(|l| l.get(id)) {
+                    Some(game) => Some(game.to_lookup()),
+                    None => self.lookup_game(id),
+                })
+                .collect(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            moves,
-            games,
         })
     }
 
@@ -836,23 +584,7 @@ impl DbReader {
             .into_iter()
             .skip(offset)
             .take(limit)
-            .filter_map(|(_, gid)| {
-                let rec = self.get_record(gid)?;
-                Some(LookupGame {
-                    id: gid,
-                    white: self.get_string(rec.white_id).to_string(),
-                    black: self.get_string(rec.black_id).to_string(),
-                    white_elo: rec.white_elo,
-                    black_elo: rec.black_elo,
-                    result: rec.result_str().to_string(),
-                    event: self.get_string(rec.event_id).to_string(),
-                    site: self.get_string(rec.site_id).to_string(),
-                    year: rec.year,
-                    eco: rec.eco_string(),
-                    moves: (rec.moves_len + 1) / 2,
-                    category: CategoryFlags::primary_label(rec.flags).to_string(),
-                })
-            })
+            .filter_map(|(_, gid)| self.lookup_game(gid))
             .collect();
 
         BrowseResponse {
@@ -1200,20 +932,8 @@ impl DbReader {
         let game_ids = self.get_player_game_ids(&ids, norm_color);
         let total_player_games = game_ids.len() as u64;
 
-        #[derive(Default)]
-        struct MoveAgg {
-            games: u64,
-            w: u64,
-            d: u64,
-            l: u64,
-            elo_sum: u64,
-            elo_cnt: u64,
-            last_year: u16,
-        }
-
-        let mut agg: HashMap<u16, MoveAgg> = HashMap::with_capacity(32);
+        let mut tally = MoveTally::default();
         let mut matched_games_list: Vec<(u32, u32)> = Vec::new(); // (sort_key, game_id)
-        let mut matched_total: u64 = 0;
 
         for gid in game_ids {
             let Some(rec) = self.get_record(gid) else {
@@ -1222,76 +942,16 @@ impl DbReader {
             if !filter.matches(&rec) {
                 continue;
             }
-            let byte_start = rec.moves_offset as usize;
-            let n_moves = rec.moves_len as usize;
-            let byte_end = byte_start.saturating_add(n_moves * 2);
-            if byte_end > self.moves.len() {
-                continue;
-            }
-            let raw = &self.moves[byte_start..byte_end];
-
-            let next_word: Option<Option<u16>> = if is_start {
-                if n_moves > 0 {
-                    Some(Some(u16::from_le_bytes([raw[0], raw[1]])))
-                } else {
-                    Some(None)
-                }
+            let next = if is_start {
+                Some(self.raw_moves(&rec).first_chunk().map(|b| u16::from_le_bytes(*b)))
             } else {
-                let mut b = gigachess::Board::startpos();
-                let mut found = None;
-                for ply in 0..n_moves {
-                    let word = u16::from_le_bytes([raw[ply * 2], raw[ply * 2 + 1]]);
-                    let mv = Move::from_word(word);
-                    if b.play(mv).is_err() {
-                        break;
-                    }
-                    if b.zobrist() == target_z {
-                        let nw = if ply + 1 < n_moves {
-                            Some(u16::from_le_bytes([
-                                raw[(ply + 1) * 2],
-                                raw[(ply + 1) * 2 + 1],
-                            ]))
-                        } else {
-                            None
-                        };
-                        found = Some(nw);
-                        break;
-                    }
-                }
-                found
+                self.next_move_from(&rec, target_z)
             };
-
-            let Some(nw_opt) = next_word else {
+            let Some(next) = next else {
                 continue;
             };
-            matched_total += 1;
-
-            let elo = match (rec.white_elo, rec.black_elo) {
-                (w, b) if w > 0 && b > 0 => ((w as u32 + b as u32) / 2) as u64,
-                (w, 0) if w > 0 => w as u64,
-                (0, b) if b > 0 => b as u64,
-                _ => 0,
-            };
-
-            if let Some(nw) = nw_opt {
-                let entry = agg.entry(nw).or_default();
-                entry.games += 1;
-                match rec.result {
-                    RESULT_WHITE_WIN => entry.w += 1,
-                    RESULT_DRAW => entry.d += 1,
-                    RESULT_BLACK_WIN => entry.l += 1,
-                    _ => {}
-                }
-                if elo > 0 {
-                    entry.elo_sum += elo;
-                    entry.elo_cnt += 1;
-                }
-                if rec.year > entry.last_year {
-                    entry.last_year = rec.year;
-                }
-            }
-
-            let sort_key = ((rec.year as u32) << 16) | (elo as u32).min(65535);
+            tally.add(next, &rec);
+            let sort_key = ((rec.year as u32) << 16) | average_elo(&rec).min(65535);
             matched_games_list.push((sort_key, gid));
         }
 
@@ -1300,61 +960,12 @@ impl DbReader {
             matched_games_list.truncate(max_games);
         }
 
-        let mut moves: Vec<LookupMove> = agg
-            .into_iter()
-            .map(|(word, st)| {
-                let mv = Move::from_word(word);
-                let san = move_to_san(&target_board, mv)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| mv.to_uci_string());
-                let uci = mv.to_uci_string();
-                let decided = st.w + st.d + st.l;
-                let (w_pct, d_pct, l_pct) = if decided > 0 {
-                    let w = ((st.w * 100) / decided) as u8;
-                    let d = ((st.d * 100) / decided) as u8;
-                    let l = 100u8.saturating_sub(w).saturating_sub(d);
-                    (w, d, l)
-                } else {
-                    (33, 34, 33)
-                };
-                let avg_elo = if st.elo_cnt > 0 {
-                    (st.elo_sum / st.elo_cnt) as u16
-                } else {
-                    0
-                };
-                LookupMove {
-                    san,
-                    uci,
-                    games: st.games,
-                    w: w_pct,
-                    d: d_pct,
-                    l: l_pct,
-                    elo: avg_elo,
-                    last_year: st.last_year,
-                }
-            })
-            .collect();
-        moves.sort_unstable_by(|a, b| b.games.cmp(&a.games));
+        let matched_total = tally.games;
+        let moves = tally.into_moves(&target_board, true);
 
         let games: Vec<LookupGame> = matched_games_list
             .into_iter()
-            .filter_map(|(_, gid)| {
-                let rec = self.get_record(gid)?;
-                Some(LookupGame {
-                    id: gid,
-                    white: self.get_string(rec.white_id).to_string(),
-                    black: self.get_string(rec.black_id).to_string(),
-                    white_elo: rec.white_elo,
-                    black_elo: rec.black_elo,
-                    result: rec.result_str().to_string(),
-                    event: self.get_string(rec.event_id).to_string(),
-                    site: self.get_string(rec.site_id).to_string(),
-                    year: rec.year,
-                    eco: rec.eco_string(),
-                    moves: (rec.moves_len + 1) / 2,
-                    category: CategoryFlags::primary_label(rec.flags).to_string(),
-                })
-            })
+            .filter_map(|(_, gid)| self.lookup_game(gid))
             .collect();
 
         Ok(PrepareResponse {
@@ -1448,7 +1059,7 @@ impl DbReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{StringInterner, RESULT_WHITE_WIN};
+    use crate::format::{StringInterner, NUM_SHARDS, RESULT_WHITE_WIN};
     use chrono::Utc;
     use std::io::{BufWriter, Write};
 
@@ -1575,6 +1186,7 @@ mod tests {
             updated_at: Utc::now(),
             twic_issues: Vec::new(),
             sources: vec!["synthetic".to_string()],
+            parts: None,
         };
         meta.save(&dir).unwrap();
 

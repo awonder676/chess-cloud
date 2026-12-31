@@ -1,8 +1,9 @@
-use crate::builder::{import_pgn_reader, ImportStats};
+use crate::builder::ImportStats;
 use crate::format::DbMeta;
+use crate::update::import_twic;
 use anyhow::{anyhow, Context, Result};
 use flate2::read::DeflateDecoder;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{Cursor, Read};
 use std::path::Path;
 use tracing::info;
 
@@ -88,7 +89,7 @@ pub async fn update_twic_issue(
     let url = format!("https://theweekinchess.com/zips/twic{issue}g.zip");
     info!(issue, %url, "Downloading TWIC archive");
     let client = reqwest::Client::builder()
-        .user_agent("chess-cloud/0.1 (+https://github.com/awonder676/chess-cloud)")
+        .user_agent("chess-database-client")
         .build()?;
     let resp = client.get(&url).send().await.with_context(|| format!("GET {url} failed"))?;
     if !resp.status().is_success() {
@@ -96,23 +97,7 @@ pub async fn update_twic_issue(
     }
     let bytes = resp.bytes().await?;
     let pgn_bytes = extract_pgn_from_zip(&bytes)?;
-    let source_label = format!("TWIC {issue}");
-    let stats = import_pgn_reader(
-        BufReader::new(Cursor::new(pgn_bytes)),
-        out_dir,
-        max_ply,
-        0,
-        &source_label,
-    )?;
-
-    let mut meta = DbMeta::load(out_dir)?;
-    if !meta.twic_issues.contains(&issue) {
-        meta.twic_issues.push(issue);
-        meta.twic_issues.sort_unstable();
-        meta.save(out_dir)?;
-    }
-
-    Ok(Some(stats))
+    import_twic(Cursor::new(pgn_bytes), out_dir, max_ply, issue).map(Some)
 }
 
 /// Download and incrementally import an inclusive range of TWIC issues (e.g. `1590..=1600`).
