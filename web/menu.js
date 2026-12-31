@@ -175,6 +175,7 @@ window.TalonMenu = (() => {
     ]],
     ['Board', [
       ['← →', 'Previous or next move'],
+      ['↑ ↓', 'Move on the row above or below in the notation'],
       ['Home, End', 'Start or end of the game'],
       ['Ctrl+S', 'Save the game'],
       ['Ctrl+Shift+S', 'Save the game as'],

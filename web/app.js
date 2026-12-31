@@ -794,10 +794,15 @@ function createNewBoardTab(title = null, switchNow = true) {
 
 function unloadEngineProcess(engine = 'all') {
   if (!connected || cfg.autoUnloadEngine === false) return;
-  bridgeFetch('/engine/unload', {
+  unloadInTurn(engine);
+}
+
+// In line with the searches, so that switching off and on again ends with the engine on.
+function unloadInTurn(engine) {
+  engineQueue = engineQueue.then(() => bridgeFetch('/engine/unload', {
     method: 'POST',
     body: JSON.stringify({ engine }),
-  }).catch(() => {});
+  })).catch(() => {});
 }
 
 let pendingCloseBoardId = null;
@@ -1226,18 +1231,18 @@ function analyzeSandboxFen() {
     analyzePaused = false;
     syncEngineTogglesUi();
   }
+  clearTimeout(analyzeDebounce);
+  analyzeSeq++;
+  analyzePending = false;
   const sid = ++activeSearchGen;
-  bridgeFetch('/analyze', {
-    method: 'POST',
-    body: JSON.stringify({
-      fen,
-      moves: [],
-      multipv: cfg.sfMultipv || 3,
-      stockfish_multipv: cfg.sfMultipv || 3,
-      lc0_multipv: cfg.lc0Multipv || 3,
-      engines,
-      search_id: sid,
-    }),
+  askEngine('/analyze', {
+    fen,
+    moves: [],
+    multipv: cfg.sfMultipv || 3,
+    stockfish_multipv: cfg.sfMultipv || 3,
+    lc0_multipv: cfg.lc0Multipv || 3,
+    engines,
+    search_id: sid,
   }).catch(() => {});
 }
 
@@ -1632,18 +1637,17 @@ function toggleThreatMode() {
     analyzePaused = false;
     syncEngineTogglesUi();
   }
+  clearTimeout(analyzeDebounce);
+  analyzeSeq++;
   analyzePending = false;
   const sid = ++activeSearchGen;
-  bridgeFetch('/analyze', {
-    method: 'POST',
-    body: JSON.stringify({
-      fen: nullFen,
-      moves: [],
-      multipv: cfg.sfMultipv || 3,
-      stockfish_multipv: cfg.sfMultipv || 3,
-      engines: ['stockfish'],
-      search_id: sid,
-    }),
+  askEngine('/analyze', {
+    fen: nullFen,
+    moves: [],
+    multipv: cfg.sfMultipv || 3,
+    stockfish_multipv: cfg.sfMultipv || 3,
+    engines: ['stockfish'],
+    search_id: sid,
   }).catch(() => {});
   renderEnginePane('stockfish');
   const sideLbl = wasBlack ? `White (${parts[5]}.)` : `Black (${parts[5]}...)`;
@@ -1659,6 +1663,10 @@ function renderEngineArrows() {
       parts.push(arrowSvg(sfTop.slice(0, 2), sfTop.slice(2, 4), '#ef4444', 0.85));
     }
     $('arrows').innerHTML = parts.join('');
+    return;
+  }
+  if (cfg.engineArrows === false) {
+    $('arrows').innerHTML = '';
     return;
   }
   if (sfTop && sfTop.length >= 4) {
@@ -3043,6 +3051,7 @@ async function loadDatabase(force = false) {
       $('dbStatusBadge').textContent = `${matched} / ${total}${ms}${samp}`;
       $('dbStatusBadge').classList.add('live');
       renderDbResults(data.moves || [], data.games || []);
+      if (!data.matched_games) TalonDatabases.explainEmpty(queryFen, () => seq === dbLookupSeq && activeBoardId === originBoardId);
       return;
     }
   } catch (err) {
@@ -3255,6 +3264,7 @@ $('lc0WeightsSelect')?.addEventListener('change', async () => {
 });
 
 function connectBridge() {
+  engineQueue = Promise.resolve();
   clearTimeout(wsReconnectTimer);
   if (ws) {
     ws.onopen = null;
@@ -3309,9 +3319,11 @@ function connectBridge() {
           if (!compareState.active) break;
           if (evt.search_id != null && evt.search_id !== compareSearchGen) break;
         } else {
-          if (analyzePaused || analyzePending) break;
+          if (analyzePaused) break;
           // Exact search-generation check: drops stale packets even when the first PV move happens to be legal!
-          if (evt.search_id != null && evt.search_id !== activeSearchGen) break;
+          // The first lines often arrive before the answer to /analyze, so only lines without an id wait for it.
+          if (evt.search_id != null ? evt.search_id !== activeSearchGen : analyzePending) break;
+          if (evt.search_id != null) heardSearchGen = evt.search_id;
           // Belt-and-suspenders legality guard (cached per FEN4 so 60 packets/sec never re-runs legalMoves!).
           const firstUci = evt.info.pv[0];
           if (!firstUci || firstUci.length < 4) break;
@@ -3393,12 +3405,48 @@ function activeEngineList() {
 let analyzeSeq = 0;
 let activeSearchGen = 0;
 let compareSearchGen = 0;
+let heardSearchGen = 0; // The last search that sent a line.
+let engineQueue = Promise.resolve();
+let engineQueueSeq = 0;
+let quietTimer = null;
+
+// Engine requests go out one at a time and only the newest one waits. Sent all at once, an older position
+// could reach the engine last, and it would then analyze a position that is no longer on the board.
+function askEngine(path, body) {
+  const seq = ++engineQueueSeq;
+  const answer = engineQueue.then(() => seq === engineQueueSeq
+    ? bridgeFetch(path, { method: 'POST', body: body && JSON.stringify(body), signal: AbortSignal.timeout(30000) })
+    : null);
+  engineQueue = answer.catch(() => {});
+  return answer;
+}
+
+// A safety net: an engine that is on but sends nothing is asked again, and then started afresh.
+function watchForQuietEngine(gen, body, tries = 0) {
+  clearTimeout(quietTimer);
+  if (tries > 2) return;
+  quietTimer = setTimeout(async () => {
+    const waiting = () => gen === activeSearchGen && heardSearchGen !== gen && connected && !analyzePaused;
+    if (!waiting() || !chess.legalMoves().length) return;
+    try {
+      if (tries) {
+        body.engines.forEach(unloadInTurn);
+        await engineQueue;
+        if (!waiting()) return;
+      }
+      await askEngine('/analyze', body);
+    } catch {}
+    if (waiting()) watchForQuietEngine(gen, body, tries + 1);
+  }, 2500 * 2 ** tries);
+}
+
 let wsLegalCacheFen = '';
 let wsLegalCacheSet = new Set();
 
 function scheduleAnalyze() {
   const mySeq = ++analyzeSeq;
   const mySearchGen = ++activeSearchGen;
+  clearTimeout(quietTimer);
   engineLines = { stockfish: {}, lc0: {} };
   renderEnginePane('stockfish');
   renderEnginePane('lc0');
@@ -3407,7 +3455,7 @@ function scheduleAnalyze() {
   if (analyzePaused) {
     analyzePending = false;
     clearTimeout(analyzeDebounce);
-    bridgeFetch('/stop', { method: 'POST' }).catch(() => {});
+    askEngine('/stop').catch(() => {});
     return;
   }
   const engines = activeEngineList();
@@ -3418,27 +3466,26 @@ function scheduleAnalyze() {
     try {
       if (!engines.length) {
         if (mySeq === analyzeSeq) analyzePending = false;
-        const st = await bridgeFetch('/stop', { method: 'POST' });
-        applyBridgeStatus(st);
+        const st = await askEngine('/stop');
+        if (st) applyBridgeStatus(st);
         return;
       }
       const movesUci = currentMovesUci();
       const hasNull = movesUci.includes('0000');
-      const st = await bridgeFetch('/analyze', {
-        method: 'POST',
-        body: JSON.stringify({
-          fen: hasNull ? chess.fen() : (startFen === Chess.START_FEN ? 'startpos' : startFen),
-          moves: hasNull ? [] : movesUci,
-          multipv: cfg.sfMultipv || cfg.multipv || 3,
-          stockfish_multipv: cfg.sfMultipv || 3,
-          lc0_multipv: cfg.lc0Multipv || 3,
-          engines,
-          search_id: mySearchGen,
-        }),
-      });
+      const body = {
+        fen: hasNull ? chess.fen() : (startFen === Chess.START_FEN ? 'startpos' : startFen),
+        moves: hasNull ? [] : movesUci,
+        multipv: cfg.sfMultipv || cfg.multipv || 3,
+        stockfish_multipv: cfg.sfMultipv || 3,
+        lc0_multipv: cfg.lc0Multipv || 3,
+        engines,
+        search_id: mySearchGen,
+      };
+      const st = await askEngine('/analyze', body);
       if (mySeq === analyzeSeq) {
         analyzePending = false;
-        applyBridgeStatus(st);
+        if (st) applyBridgeStatus(st);
+        watchForQuietEngine(mySearchGen, body);
       }
     } catch {
       if (mySeq === analyzeSeq) analyzePending = false;
@@ -3615,10 +3662,35 @@ if ($('themeSelect')) {
 }
 
 // Dynamic board sizing when panes resize
+const ONE_COLUMN_WIDTH = 700; // Below this the page shows one pane at a time. The same number is in styles.css.
+const HALF_SCREEN_WIDTH = 1100; // Up to this the panes have their own sizes, and the board fills its pane.
+const HALF_SPLITS = { splitV: 'splitVHalf', splitHL: 'splitHLHalf', splitHR: 'splitHRHalf' };
+
+const isHalfScreen = () => window.innerWidth <= HALF_SCREEN_WIDTH;
+const isComparing = () => typeof compareState !== 'undefined' && compareState.active;
+
+// The setting that holds a divider's position in this kind of window.
+function splitKey(key) {
+  if (isComparing()) return key === 'splitV' ? 'splitVCompare' : key;
+  return isHalfScreen() ? HALF_SPLITS[key] || key : key;
+}
+
+// At half screen the board's column can be widened, but the other one keeps enough room to be used.
+const widestColumn = () => Math.min(72, 100 - 30000 / $('workspace').clientWidth);
+
+
 function fitBoardToPane() {
-  if (window.innerWidth <= 960) return;
   const pane = $('paneBoard');
   if (!pane) return;
+  if (window.innerWidth <= ONE_COLUMN_WIDTH) {
+    pane.style.maxHeight = '';
+    document.documentElement.style.removeProperty('--board');
+    return;
+  }
+  // In a small window the column is too narrow for the board to fill its pane. The pane below gets what is left.
+  const splitter = pane.nextElementSibling;
+  const trim = isHalfScreen() && !isComparing() && splitter?.classList.contains('splitter') && !splitter.hidden;
+  pane.style.maxHeight = trim ? `${Math.max(238, pane.clientWidth - 50)}px` : '';
   const rect = pane.getBoundingClientRect();
   if (typeof compareState !== 'undefined' && compareState.active) {
     // Twin-Board layout: fit Board A + Rail + Board B cleanly with both Engine boxes directly beneath
@@ -3693,7 +3765,11 @@ function isPaneVisible(id) {
 
 // Resizable 4-quadrant splitters (order-agnostic for drag-to-snap panes)
 function applySplits() {
-  if (window.innerWidth <= 960) return;
+  if (window.innerWidth <= ONE_COLUMN_WIDTH) {
+    for (const id of [...DEFAULT_PANE_ORDER, 'colLeft', 'colRight']) $(id).hidden = false; // The tabs choose the pane.
+    fitBoardToPane();
+    return;
+  }
   applyPaneOrder();
   const order = getEffectivePaneOrder();
   const [tlId, blId, trId, brId] = order;
@@ -3724,15 +3800,15 @@ function applySplits() {
   } else if (!showLeft) {
     $('colRight').style.flex = '1 1 100%';
   } else {
-    const isCmp = typeof compareState !== 'undefined' && compareState.active;
-    const vPct = isCmp ? (cfg.splitVCompare || 67) : cfg.splitV;
+    let vPct = cfg[splitKey('splitV')] || (isComparing() ? 67 : 46);
+    if (splitKey('splitV') === 'splitVHalf') vPct = Math.max(100 - widestColumn(), Math.min(widestColumn(), vPct));
     $('colLeft').style.flex = `0 0 ${vPct}%`;
     $('colRight').style.flex = `1 1 ${100 - vPct}%`;
   }
 
   if (visTL && visBL) {
-    $(tlId).style.flex = `0 0 ${cfg.splitHL}%`;
-    $(blId).style.flex = `1 1 ${100 - cfg.splitHL}%`;
+    $(tlId).style.flex = `0 0 ${cfg[splitKey('splitHL')] || 62}%`;
+    $(blId).style.flex = `1 1 ${100 - (cfg[splitKey('splitHL')] || 62)}%`;
   } else if (visTL) {
     $(tlId).style.flex = '1 1 100%';
   } else if (visBL) {
@@ -3740,8 +3816,8 @@ function applySplits() {
   }
 
   if (visTR && visBR) {
-    $(trId).style.flex = `0 0 ${cfg.splitHR}%`;
-    $(brId).style.flex = `1 1 ${100 - cfg.splitHR}%`;
+    $(trId).style.flex = `0 0 ${cfg[splitKey('splitHR')] || 56}%`;
+    $(brId).style.flex = `1 1 ${100 - (cfg[splitKey('splitHR')] || 56)}%`;
   } else if (visTR) {
     $(trId).style.flex = '1 1 100%';
   } else if (visBR) {
@@ -4337,6 +4413,7 @@ function closeDbmTab(id) {
 
 function openDatabaseFullView() {
   $('databasesView')?.classList.add('db-opened');
+  $('databasesView').dataset.openDb = dbmActiveTabId.replace(/^mw:/, '');
   if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
   dbmFocusPane = 'games';
 }
@@ -4467,6 +4544,10 @@ makeTableResizable($('dbmPreviewTable'), 'talon.colWidths.dbmPreview');
 makeTableResizable(document.querySelector('.dbm-table'), 'talon.colWidths.dbmList');
 makeTableResizable($('dbmPlayersTable'), 'talon.colWidths.dbmPlayers');
 makeTableResizable(document.querySelector('.imp-table'), 'talon.colWidths.impTable');
+TalonColumns.attach($('dbmPlayersTable'), 'dbmPlayers', { resize: false, watch: true });
+TalonColumns.attach(document.querySelector('.imp-table'), 'imports', { resize: false, watch: true });
+TalonColumns.attach($('vastOffersBody')?.closest('table'), 'cloudOffers', { watch: true });
+TalonColumns.attach($('vastInstancesBody')?.closest('table'), 'cloudMachines', { watch: true });
 
 // Resizable right preview pane (mini-board + full variation notation)
 (function wireDbmRightSplitter() {
@@ -5226,6 +5307,7 @@ async function loadDatabasesWindow() {
   const [status, tree] = await Promise.all([
     bridgeFetch('/api/db/status').catch(() => null).then(async s => { await TalonDatabases.load(s); return s; }),
     bridgeFetch('/api/mywork/tree').catch(() => null),
+    TalonNew.loadCounts(),
   ]);
   if (request !== dbmLoadGeneration || $('databasesView').hidden) return;
   renderMiniBoard(Chess.START_FEN);
@@ -5334,6 +5416,7 @@ async function loadDatabasesWindow() {
   mkSide(TalonLibrary.icon('library'), 'Home', 'baza', mwFiles.length + (hasRefIndex && !hiddenSet.has('baza') ? 1 : 0)
     + TalonDatabases.all().filter(db => !hiddenSet.has(db.key)).length);
   mkSide(TalonLibrary.icon('clock'), 'Recent Games', 'recent-games', recentGames.length);
+  TalonNew.addToSidebar(sideEl, mkSide, mkGroup);
 
   // 2. PINNED (Windows Quick Access / Library pins)
   if (!mkGroup('Pinned', 'pinned', pinnedList.length || '')) {
@@ -5507,6 +5590,8 @@ async function loadDatabasesWindow() {
     }
     mkSide(TalonLibrary.icon('trash'), 'Recently Deleted', 'trash', trashItems.length);
   }
+
+  if (TalonNew.show(dbmActiveSource)) return;
 
   const showDbmTableOnly = () => {
     if ($('dbmHomeDashboard')) $('dbmHomeDashboard').innerHTML = '';
@@ -6776,13 +6861,44 @@ $('filterForm').onsubmit = async e => {
   }
 };
 
+// At half screen the two dividers beside the board work together, so that dragging either one resizes it.
+// Returns what to do after each step of the drag, or null when the board is not next to this divider.
+function boardFollowsSplit(cfgKey) {
+  const [topLeft, , topRight] = getEffectivePaneOrder();
+  const left = topLeft === 'paneBoard';
+  const rowKey = left ? 'splitHL' : 'splitHR';
+  if (!isHalfScreen() || isComparing() || !(left || topRight === 'paneBoard')) return null;
+  if ($(rowKey).hidden || $('splitV').hidden || (cfgKey !== 'splitV' && cfgKey !== rowKey)) return null;
+  const page = $('workspace').clientWidth;
+  const column = $(left ? 'colLeft' : 'colRight');
+  const share = () => left ? cfg.splitVHalf || 46 : 100 - (cfg.splitVHalf || 46);
+  const startShare = column.clientWidth / page * 100;
+  const pane = $('paneBoard');
+  const rowName = HALF_SPLITS[rowKey];
+  if (cfgKey === rowKey) {
+    // Lower than the board can fill: widen its column. Back up again: give the width back.
+    return () => {
+      const needed = (cfg[rowName] / 100 * column.clientHeight + 50) / page * 100;
+      const next = Math.min(widestColumn(), Math.max(startShare, needed));
+      cfg.splitVHalf = Math.round((left ? next : 100 - next) * 10) / 10;
+    };
+  }
+  // A board that fills its column keeps filling it as the column changes.
+  if (pane.clientHeight < pane.clientWidth - 54) return null;
+  return () => {
+    const width = Math.min(widestColumn(), share()) / 100 * page;
+    cfg[rowName] = Math.round(Math.max(30, Math.min(80, (width - 50) / column.clientHeight * 100)) * 10) / 10;
+  };
+}
+
 function wireSplitter(el, axis, cfgKey, containerEl, minPct, maxPct, defaultPct) {
   if (!el || !containerEl) return;
-  const activeKey = () => (cfgKey === 'splitV' && typeof compareState !== 'undefined' && compareState.active) ? 'splitVCompare' : cfgKey;
+  const activeKey = () => splitKey(cfgKey);
   const activeBounds = () => (activeKey() === 'splitVCompare') ? { min: 40, max: 82, def: 67 } : { min: minPct, max: maxPct, def: defaultPct };
   el.addEventListener('dblclick', () => {
     const k = activeKey();
     cfg[k] = activeBounds().def;
+    if (k === 'splitHLHalf' || k === 'splitHRHalf') cfg.splitVHalf = 46; // Dragging this one may have moved it.
     writeJSON(STORAGE_CFG, cfg);
     applySplits();
   });
@@ -6790,6 +6906,7 @@ function wireSplitter(el, axis, cfgKey, containerEl, minPct, maxPct, defaultPct)
     e.preventDefault();
     el.setPointerCapture(e.pointerId);
     el.classList.add('dragging');
+    const keepBoardFull = boardFollowsSplit(cfgKey);
     const onMove = ev => {
       const r = containerEl.getBoundingClientRect();
       const raw = axis === 'x'
@@ -6797,6 +6914,7 @@ function wireSplitter(el, axis, cfgKey, containerEl, minPct, maxPct, defaultPct)
         : ((ev.clientY - r.top) / r.height) * 100;
       const b = activeBounds();
       cfg[activeKey()] = Math.round(Math.max(b.min, Math.min(b.max, raw)) * 10) / 10;
+      keepBoardFull?.();
       applySplits();
     };
     const onUp = () => {
@@ -7882,12 +8000,16 @@ function updateMasterToggleUi() {
   }
   if (sw) sw.classList.toggle('on', isOn);
   if (txt) txt.textContent = isOn ? 'On' : 'Off';
+  // While analysis is off, an engine's own switch must not look on.
+  for (const [id, enabled] of [['sfRunToggle', cfg.sfEnabled], ['lc0RunToggle', cfg.lc0Enabled]]) {
+    const on = !analyzePaused && enabled !== false;
+    $(id)?.classList.toggle('on', on);
+    $(id)?.setAttribute('aria-checked', String(on));
+  }
 }
 
 // Individual Engine Visibility & Start/Stop Switches
 function syncEngineTogglesUi() {
-  const sfOn = cfg.sfEnabled !== false;
-  const lc0On = cfg.lc0Enabled !== false;
   const sfVis = cfg.sfVisible !== false;
   const lc0Vis = lc0Shown();
 
@@ -7902,14 +8024,6 @@ function syncEngineTogglesUi() {
     $('sfPane').style.flex = '1 1 100%';
   } else if (lc0Vis) {
     $('lc0Pane').style.flex = '1 1 100%';
-  }
-  if ($('sfRunToggle')) {
-    $('sfRunToggle').classList.toggle('on', sfOn);
-    $('sfRunToggle').setAttribute('aria-checked', String(sfOn));
-  }
-  if ($('lc0RunToggle')) {
-    $('lc0RunToggle').classList.toggle('on', lc0On);
-    $('lc0RunToggle').setAttribute('aria-checked', String(lc0On));
   }
   updateMasterToggleUi();
   if (typeof window.syncEnginePaneView === 'function') window.syncEnginePaneView();
@@ -7942,7 +8056,9 @@ if ($('lc0ClosePaneBtn')) {
 }
 
 $('sfRunToggle').onclick = () => {
-  cfg.sfEnabled = cfg.sfEnabled === false;
+  // With analysis off, this switches on this engine alone.
+  if (analyzePaused && lc0Shown()) cfg.lc0Enabled = false;
+  cfg.sfEnabled = analyzePaused || cfg.sfEnabled === false;
   if (cfg.sfEnabled) cfg.sfVisible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
@@ -7958,7 +8074,9 @@ $('sfRunToggle').onclick = () => {
   scheduleAnalyze();
 };
 $('lc0RunToggle').onclick = () => {
-  cfg.lc0Enabled = cfg.lc0Enabled === false;
+  // With analysis off, this switches on this engine alone.
+  if (analyzePaused) cfg.sfEnabled = false;
+  cfg.lc0Enabled = analyzePaused || cfg.lc0Enabled === false;
   if (cfg.lc0Enabled) cfg.lc0Visible = true;
   writeJSON(STORAGE_CFG, cfg);
   syncEngineTogglesUi();
@@ -8152,7 +8270,8 @@ $('analyzeToggleBtn').onclick = async () => {
     analyzePaused = true;
     updateMasterToggleUi();
     renderBoardsBar();
-    try { await bridgeFetch('/stop', { method: 'POST' }); } catch {}
+    try { await askEngine('/stop'); } catch {}
+    if (!analyzePaused) return;
     // Unload Lc0 immediately on off/pause to free 400-800 MB RAM; it reloads lazily on resume.
     unloadEngineProcess('lc0');
   }
@@ -9759,6 +9878,13 @@ function openAppearanceDialog() {
     };
   }
 
+  $('apEngineArrows').checked = cfg.engineArrows !== false;
+  $('apEngineArrows').onchange = e => {
+    cfg.engineArrows = e.target.checked;
+    writeJSON(STORAGE_CFG, cfg);
+    renderEngineArrows();
+  };
+
   renderAppearancePreview();
   const dlg = $('appearanceDialog');
   if (dlg && !dlg.open) dlg.showModal();
@@ -10993,6 +11119,7 @@ function renderSortableGamesTable({ container, games, dbKey, fromFen, cfgHiddenK
 
   table.append(tbody);
   container.replaceChildren(table);
+  TalonColumns.attach(table, `games.${sortStateKey}`, { sort: false });
 
   if (!hiddenCols.has('notation')) {
     attachLazySnippetObserver(container, tbody, dbKey, fromFen);
@@ -11746,6 +11873,7 @@ function renderCompactLibrary(dash, ctx) {
   table.className = 'library-table';
   table.innerHTML = '<thead><tr><th></th><th>Database</th><th>Format</th><th>Games</th><th>Modified</th></tr></thead>';
   const body = table.createTBody();
+  TalonColumns.attach(table, 'library', { watch: true });
   const footer = document.createElement('div');
   footer.className = 'library-count';
   const pinned = new Set(ctx.pinnedList);

@@ -561,7 +561,7 @@ pub fn safe_resolve(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn rel_slash(root: &Path, full: &Path) -> String {
+pub fn rel_slash(root: &Path, full: &Path) -> String {
     full.strip_prefix(root)
         .unwrap_or(full)
         .to_string_lossy()
@@ -1420,7 +1420,7 @@ pub fn search_position(root: &Path, fen: &str) -> Result<Vec<MyWorkSearchHit>> {
     Ok(hits)
 }
 
-fn collect_pgn_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+pub fn collect_pgn_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with('.') {

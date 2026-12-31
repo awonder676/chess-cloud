@@ -94,6 +94,7 @@ Preserve familiar chess database workflows, especially for players coming from C
 **Prioritize:**
 - Fast keyboard navigation and responsive shortcuts
 - Clear database management (reference DBs, personal collections, filtering, sorting)
+- Every table's columns can be resized and sorted (use `web/columns.js` for new tables)
 - Familiar notation, nested variation editing, annotations, and comments
 - Easy GUI game/database importing (`.pgn`, `.cbh`, `.2cbh`)
 - Simple, reliable saving with unsaved-changes protection

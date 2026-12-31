@@ -99,6 +99,23 @@ window.TalonDatabases = (() => {
     }
   }
 
+  // The panel is empty, but maybe only because of the filters. Then it says so, with a link that
+  // shows those games until the next move and leaves the filters as they are.
+  async function explainEmpty(fen, isCurrent) {
+    const data = await bridgeFetch(`/api/db/lookup?fen=${encodeURIComponent(fen)}`).catch(() => null);
+    const box = $('matchingGames').querySelector('.empty');
+    if (!data?.matched_games || !box || !isCurrent()) return;
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.className = 'text-link';
+    show.textContent = 'Show';
+    show.onclick = () => {
+      $('dbStatusBadge').textContent = `${data.matched_games.toLocaleString()} without filters`;
+      renderDbResults(data.moves, data.games);
+    };
+    box.replaceChildren(`${data.matched_games.toLocaleString()} game${data.matched_games === 1 ? '' : 's'} hidden by your filters. `, show);
+  }
+
   // Shows a list of games that is not a database, such as what an update added.
   function showList(title, games) {
     ++dbmPreviewSeq;
@@ -114,5 +131,5 @@ window.TalonDatabases = (() => {
     renderPreviewGamesRows(games, null, true);
   }
 
-  return { showList, load, get, has, open, menu, scopeOf, scopes, preview, rowNumber, all: () => list };
+  return { explainEmpty, showList, load, get, has, open, menu, scopeOf, scopes, preview, rowNumber, all: () => list };
 })();

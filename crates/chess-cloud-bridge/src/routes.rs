@@ -7,6 +7,7 @@ use crate::twic_sync::{self, TwicHub};
 use crate::lichess_account::{self, AccountStatus, LichessAccount};
 use crate::live_sync::{Estimate, EventChoice, LiveHub, LiveStatus, Wanted};
 use crate::mywork;
+use crate::new_to_you::{self, NewHub};
 use crate::online_sync::{clean_username, split_simple_pgns, utc_start_seconds, SavedGames};
 use crate::owner::Owner;
 use crate::rentals;
@@ -52,6 +53,7 @@ pub struct AppState {
     pub live: Arc<LiveHub>,
     pub kept: Arc<KeptDbs>,
     pub twic: Arc<TwicHub>,
+    pub new_to_you: Arc<NewHub>,
     pub data_dir: PathBuf,
     pub mywork_dir: PathBuf,
     pub mywork_index: Arc<mywork::MyWorkIndex>,
@@ -87,7 +89,7 @@ impl AppState {
         self.db.read().ok().and_then(|g| g.clone())
     }
 
-    fn kept_dbs(&self) -> Vec<KeptDb> {
+    pub fn kept_dbs(&self) -> Vec<KeptDb> {
         let current = self.current_db();
         let current = current.as_ref().map(|db| db.dir.as_path());
         kept_dbs::list(&self.data_dir, current, &self.data_dir.join(STARTER_DB))
@@ -121,7 +123,7 @@ impl AppState {
         }
     }
 
-    fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), StatusCode> {
+    pub fn check_auth(&self, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), StatusCode> {
         let Some(expected) = self.auth_token.as_deref() else {
             return Ok(());
         };
@@ -320,6 +322,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/vast/tunnel/disconnect", post(post_vast_tunnel_disconnect))
         .route("/api/vast/tunnel/status", get(get_vast_tunnel_status))
         .route("/ws", get(ws_handler))
+        .merge(new_to_you::routes())
         .layer(cors)
         .with_state(state);
 
@@ -3550,6 +3553,7 @@ mod phase8_tests {
             live: Arc::new(LiveHub::new(tmp)),
             kept: Arc::default(),
             twic: Arc::new(TwicHub::new(tmp)),
+            new_to_you: Arc::new(NewHub::new(tmp)),
             data_dir: tmp.to_path_buf(),
             mywork_dir,
             mywork_index: Arc::new(mywork::MyWorkIndex::new()),

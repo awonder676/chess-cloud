@@ -254,7 +254,7 @@ impl DbReader {
         }
     }
 
-    fn postings(&self, zobrist: u64) -> Postings<'_> {
+    pub(crate) fn postings(&self, zobrist: u64) -> Postings<'_> {
         Postings::new(
             self.big.find(zobrist),
             self.recent.as_ref().map_or(&[], |r| r.find(zobrist)),
@@ -315,8 +315,7 @@ impl DbReader {
         self.lookup_with_continuation(fen, None, filter, max_games, max_scan, None)
     }
 
-    /// Everything known about a position: the big and the recent index, and the finished games
-    /// of `live`. Past `max_ply` (move 20), where the index has nothing, it replays the games
+    /// Everything known about a position: the big and the recent index, and the games of `live`. Past `max_ply` (move 20), where the index has nothing, it replays the games
     /// that reached `anchor_fen`, an earlier position of the same line.
     pub fn lookup_with_continuation(
         &self,
@@ -380,17 +379,23 @@ impl DbReader {
         }
 
         let mut total_games = self.total_games();
+        let mut unfinished = 0;
         if let Some(live) = live {
-            total_games += live.finished().count() as u64;
+            total_games += live.visible_len() as u64;
             for (game, next) in live.reached(target, filter) {
-                tally.add(next, &game.rec);
                 top.add(game.id, &game.rec);
+                if game.finished() {
+                    tally.add(next, &game.rec);
+                } else {
+                    // Listed, but without a result it says nothing about the moves.
+                    unfinished += 1;
+                }
             }
         }
 
         Ok(LookupResponse {
             total_games,
-            matched_games: tally.games,
+            matched_games: tally.games + unfinished,
             sampled: stride > 1,
             moves: tally.into_moves(&board, false),
             games: top

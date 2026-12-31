@@ -1,6 +1,7 @@
 pub mod builder;
 pub mod categories;
 pub mod format;
+pub mod ideas;
 pub mod index;
 pub mod live;
 pub mod migration;

@@ -50,6 +50,7 @@ function showOpponentReport(games, names, key) {
   const table = document.createElement('table');
   table.style.cssText = 'width:100%;text-align:right;line-height:2';
   table.innerHTML = '<thead><tr><th>Sample / ECO</th><th>Games</th><th>W–D–L</th><th>Score</th><th>Δ</th><th>Rated pairs</th><th>Est. TPR</th></tr></thead>';
+  const body = table.createTBody();
   dialog.querySelector('div').append(table);
   function review(label, rows) {
     dialog.querySelector('h3').textContent = label + ' · newest first';
@@ -73,7 +74,7 @@ function showOpponentReport(games, names, key) {
     const rated = rows.filter(r => r.expected != null);
     const delta = rated.reduce((sum,r) => sum + r.score - r.expected,0);
     const record = [1,.5,0].map(n => rows.filter(r => r.score === n).length);
-    const tr = table.insertRow();
+    const tr = body.insertRow();
     const filter = document.createElement('button');
     filter.textContent = label;
     filter.onclick = () => review(label, rows);
@@ -87,6 +88,7 @@ function showOpponentReport(games, names, key) {
       tr.insertCell().textContent = value;
     }
   }
+  TalonColumns.attach(table, 'dossier');
   review('All', all);
   dialog.showModal();
 }

@@ -418,23 +418,35 @@ impl LiveDb {
     /// Returns how many are hidden.
     pub fn hide_official(&mut self, reference: &DbReader) -> usize {
         self.state.reference_stamp = reference.meta.updated_at.to_rfc3339();
-        let Some(first) = self.games.iter().filter(|g| g.finished()).map(LiveGame::day).min() else {
+        let Some(first) = self.games.iter().map(LiveGame::day).min() else {
             return 0;
         };
         // One month of slack, because event dates in the two sources can differ.
         let from = if (first / 100) % 100 > 1 { first - 100 } else { first - 8_900 };
+        // Some broadcasts break off. Such a game is the same if the reference has it with more moves.
+        let broken: Vec<usize> = (0..self.games.len()).filter(|&i| !self.games[i].finished()).collect();
+        let mut completed: HashSet<usize> = HashSet::new();
         let mut by_opening: HashMap<u64, Vec<u32>> = HashMap::new();
         for (id, _) in reference.games_since(from) {
             if let Some(rec) = reference.get_record(id) {
+                let moves = reference.raw_moves(&rec);
+                let day = rec.year as u32 * 10_000 + rec.month as u32 * 100 + rec.day as u32;
+                completed.extend(broken.iter().filter(|&&i| {
+                    let g = &self.games[i];
+                    g.day().abs_diff(day) <= 1
+                        && moves.starts_with(&g.moves)
+                        && same_player(&g.white, reference.get_string(rec.white_id))
+                        && same_player(&g.black, reference.get_string(rec.black_id))
+                }));
                 by_opening
-                    .entry(opening_hash(reference.raw_moves(&rec)))
+                    .entry(opening_hash(moves))
                     .or_default()
                     .push(id);
             }
         }
         let mut hidden = 0;
-        for g in &mut self.games {
-            g.official = g.finished()
+        for (i, g) in self.games.iter_mut().enumerate() {
+            g.official = completed.contains(&i) || g.finished()
                 && by_opening.get(&opening_hash(&g.moves)).is_some_and(|ids| {
                     ids.iter().filter_map(|&id| reference.get_record(id)).any(|r| {
                         r.result == g.rec.result
@@ -524,16 +536,11 @@ impl LiveDb {
         })
     }
 
-    /// Finished games the reference database does not have. Only these count in statistics.
-    pub(crate) fn finished(&self) -> impl Iterator<Item = &LiveGame> {
-        self.visible().filter(|g| g.finished())
-    }
-
-    /// Finished games that reached a position, with the move played there.
+    /// Games that reached a position, with the move played there.
     pub(crate) fn reached(&self, target: u64, filter: &CategoryFilter) -> Vec<(&LiveGame, Option<u16>)> {
         self.games
             .par_iter()
-            .filter(|g| !g.official && g.finished() && filter.matches(&g.rec))
+            .filter(|g| !g.official && filter.matches(&g.rec))
             .filter_map(|g| g.next_move_from(target).map(|next| (g, next)))
             .collect()
     }
@@ -828,12 +835,11 @@ mod tests {
     }
 
     #[test]
-    fn updates_keep_the_id_and_unfinished_games_stay_out_of_statistics() {
+    fn updates_keep_the_id_and_unfinished_games_can_be_found() {
         let mut db = LiveDb::default();
         db.upsert_pgn(&pgn("k1", "Gumularz, Szymon", 2607, "*", "1. e4 c5"), &info());
         let id = db.games()[0].id;
         assert_eq!(id, LIVE_ID_BASE);
-        assert!(db.reached(Board::startpos().zobrist(), &CategoryFilter::default()).is_empty());
         // It can still be found.
         let q = LiveQuery { white: "gumul".into(), limit: 10, ..Default::default() };
         assert_eq!(db.search(&q).unwrap().games[0].game.result, "*");
@@ -907,6 +913,12 @@ mod tests {
         assert_eq!((m.san.as_str(), m.games, m.w, m.d, m.l), ("Nc6", 4, 50, 25, 25));
         assert_eq!((r.total_games, r.matched_games, r.games.len()), (4, 4, 4));
         assert_eq!(r.games[0].id, LIVE_ID_BASE);
+        // A game without a result is listed, but does not count for its move.
+        db.upsert_pgn(&pgn("k2", "Janik, Igor", 2607, "*", "1. e4 c5 2. Nf3 Nc6"), &info());
+        let r = reference
+            .lookup_with_continuation(&fen, None, &CategoryFilter::default(), 10, 0, Some(&db))
+            .unwrap();
+        assert_eq!((r.moves[0].games, r.matched_games, r.games.len()), (4, 5, 5));
         drop(reference);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -926,6 +938,9 @@ mod tests {
         // Same opening moves, different player: a different game.
         db.upsert_pgn(&pgn("k2", "Janik, Igor", 2600, "1-0", line), &info());
         assert_eq!(db.hide_official(&reference), 1);
+        // One that broke off is the same game as the complete one.
+        db.upsert_pgn(&pgn("k3", "Gumularz, Szymon", 2607, "*", "1. e4 c5 2. Nf3 Nc6"), &info());
+        assert_eq!(db.hide_official(&reference), 2);
         let q = LiveQuery { limit: 10, ..Default::default() };
         let left = db.search(&q).unwrap();
         assert_eq!((left.matched_games, left.games[0].game.white.as_str()), (1, "Janik, Igor"));
