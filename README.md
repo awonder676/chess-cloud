@@ -1,29 +1,36 @@
 # Talon
 
-**Talon** is a fast, lightweight desktop chess database manager, opening repertoire workbench, and cloud engine client for Windows, macOS, and Linux.
+**Talon** is a fast, lightweight chess database and opening preparation app with local and cloud engines. It runs on Windows, and you can build it from source on macOS and Linux.
 
-- **~0.2 s cold startup** and **~30 MB Rust backend**.
-- **Zero lock-in:** stores personal repertoires in standard `.pgn`, indexes multi-million-game reference databases into a fast binary Zobrist index, and connects to raw cloud servers at market rates.
+- Opens in about half a second and stays fast with millions of games.
+- Saves your work as standard `.pgn` files that open in any chess program.
+- Works offline without an account.
 
 ---
 
 ## Core Features
 
-### Database Manager & Multi-Million-Game Reference Tree
-- **Instant Position Lookups:** Sub-50 ms Zobrist opening tree & game lookups across 10M–17M+ game reference databases.
-- **Personal `MyWork` Workspace:** Organize repertoires and game collections in grouped database/board tabs, preview full variation trees inline, sort/filter across one or all databases, and manage files with right-click tools.
-- **Import `.cbh` / `.2cbh` & Weekly TWIC Updates:** Read-only CLI tools convert personal `.cbh`/`.2cbh` files to annotated `.pgn` or index large reference databases directly, plus pull and deduplicate weekly TWIC issues.
+### Database Manager & Reference Tree
+- Search a reference database of millions of games by position and see how each move has scored.
+- Import ChessBase `.cbh` and `.2cbh` databases or PGN files from inside the app.
+- Find games by player, with results as you type. You can ignore colors or show only classical games.
+- Download the latest tournament games from Lichess broadcasts and keep them for offline use.
+- Keep your repertoires and game collections in folders, and open several databases and boards in tabs.
 
 ### Opening Preparation & Analysis
-- **Transposition & Coverage Radar:** Live `⇄ in MyWork` indicator shows every repertoire file that reaches the current position, so you can spot transpositions and gaps immediately.
-- **Full Variation Tree & Editing:** Nested variations, move annotations, before/after comments, null moves, threat-flip, and clean in-place saving.
-- **Compare Moves Sandbox:** Compare two candidate moves side-by-side with live engine analysis to spot tactical and positional differences quickly.
-- **Sync Online Games:** 1-click import from **Chess.com** and **Lichess** APIs into a local database, including a dedicated **Titled Tuesday** filter.
+- Prepare against an opponent by browsing their games with White or Black as an opening tree.
+- See which of your own files already reach the position on the board, including by transposition.
+- Annotate games with nested variations, comments and move symbols.
+- Compare two candidate moves side by side with the engine running on both.
+- Sync your games from Chess.com and Lichess, with a filter for Titled Tuesday.
+- Use the included Stockfish or add your own UCI engines, and save a profile for each setup.
 
-### Cloud Engine Bridge
-- **1-Click Marketplace & Pareto Ranking:** Browse Vast.ai machines ranked on speed, cost, location, and fast-boot NVMe/network speed, with 1-click presets.
-- **Automatic SSH Tunnel & Billing Safety:** Connects silently in the background, includes a live **Disconnect / Stop / Destroy** control bar, auto-destroys after 60 minutes of inactivity, and cleans up managed instances when you close Talon.
-- **Stockfish + Lc0:** Pre-baked public Docker image with auto-selected Stockfish, GPU CUDA-FP16 Lc0, 1-click Contempt profiles, and automatic multi-engine CPU budgeting so concurrent engines never overload the server.
+### Cloud Engines
+- Rent a fast machine on Vast.ai from inside Talon and pay the market rate. Presets help you choose by speed and price.
+- Run Stockfish and Lc0 on the same machine, with contempt profiles for Lc0.
+- Talon reconnects by itself if the connection drops.
+- Closing Talon destroys the machines it rented so they stop costing money. You can choose to stop them or leave one running.
+- A timer ends each rental after an hour. You can add more time or turn the timer off.
 
 ---
 
@@ -44,22 +51,22 @@
 
 ## Quick Start
 
-All core features work **100% offline with zero setup**:
-
-1. Download the newest version from the [Releases](https://github.com/awonder676/chess-cloud/releases) page: run the setup, or extract the zip anywhere.
+1. Download the newest version from the [Releases](https://github.com/awonder676/chess-cloud/releases) page. Run the setup, or extract the zip anywhere.
 2. Open **Talon** from the Start menu, or double-click **`Talon.exe`** in the extracted folder.
-3. Stockfish is included. Add other engines from the engine menu.
-4. Import a `.cbh`/`.2cbh` reference database or connect a Vast.ai / SSH server anytime — neither is required to use Talon.
+3. Start analyzing. Stockfish is included.
+4. Import your databases or connect a cloud engine whenever you want. Talon works without either.
 
 ### Importing `.cbh` / `.2cbh` Databases & TWIC
-Included in the release zip is **`chess-cloud-cli.exe`** plus `scripts/convert-cbh-folder.ps1`:
-- **Large Reference DBs:** Index `.cbh`/`.2cbh` files directly into Talon's fast binary Zobrist DB:
+Click **Import** on the databases screen and pick your files. A very large reference database can take 10 to 20 minutes to import.
+
+Talon also comes with a command-line tool, **`chess-cloud-cli.exe`**. Run these from the extracted Talon folder.
+
+- Index a large reference database:
   ```powershell
   .\chess-cloud-cli.exe db build-cbh "YourRefDB.2cbh" --out data\db --threads 8
   ```
-  *Expected time:* **~10–20 minutes** for a 10M–17M game database on a modern NVMe SSD.
-- **Personal Repertoires & Folders:** Convert a single file with `db cbh-to-pgn`, or batch-convert an entire folder in seconds with `.\scripts\convert-cbh-folder.ps1`.
-- **Weekly TWIC Updates:**
+- Convert a whole folder of ChessBase files to PGN with `.\scripts\convert-cbh-folder.ps1`.
+- Add weekly TWIC issues to your reference database:
   ```powershell
   .\chess-cloud-cli.exe db update-twic 1600 1610 --out data\db
   ```
@@ -84,14 +91,14 @@ To build and verify a clean Windows release package:
 .\scripts\package-release.ps1
 ```
 
-Contributors and AI coding agents should also review **[AGENTS.md](AGENTS.md)** for Talon's product vision, clean-machine requirements, and engineering principles.
+Contributors and AI coding agents should also review **[AGENTS.md](AGENTS.md)** for Talon's product vision and engineering principles.
 
 | Crate / Path | Purpose |
 | --- | --- |
-| `crates/chess-cloud-desktop` | Native desktop shell with instant startup and unsaved-board close protection |
-| `crates/chess-cloud-bridge` | Local & cloud Rust HTTP/WS server |
-| `crates/chess-cloud-db` | Fast binary Zobrist reference database engine + `.cbh`/`.2cbh`/`.pgn`/TWIC indexer |
-| `crates/chess-cloud-cli` | CLI for database indexing, `.cbh` → `.pgn` conversion, TWIC updates, and Vast.ai control |
-| `crates/chess-cloud-core` | Shared UCI parser, Lc0 Contempt profiles, Vast.ai models, and protocol types |
-| `web/` | Zero-build desktop & mobile chess analysis/database UI |
-| `docker/` | Pre-baked cloud engine Docker image |
+| `crates/chess-cloud-desktop` | Desktop app window |
+| `crates/chess-cloud-bridge` | Local and cloud server |
+| `crates/chess-cloud-db` | Reference database and importers |
+| `crates/chess-cloud-cli` | Command-line tool |
+| `crates/chess-cloud-core` | Code shared by the other crates |
+| `web/` | User interface |
+| `docker/` | Cloud engine Docker image |
