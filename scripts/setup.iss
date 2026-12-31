@@ -38,7 +38,9 @@ AppMutex={#AppName} is open
 CloseApplications=no
 
 [Tasks]
-Name: desktopicon; Description: "Create a &desktop shortcut"
+Name: desktopicon; Description: "Create a &desktop shortcut"; Check: not HasDesktopIcon
+; It may open another copy of Talon, and uninstalling removes shortcuts made here.
+Name: replaceicon; Description: "Replace the Talon shortcut on the &desktop with this copy"; Check: HasDesktopIcon; Flags: unchecked
 
 [InstallDelete]
 ; Interface files that a newer version no longer has.
@@ -50,7 +52,7 @@ Source: "{#Source}\*"; DestDir: "{app}"; Excludes: "\data,\portable.txt"; Flags:
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\Talon.exe"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Talon.exe"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Talon.exe"; Tasks: desktopicon replaceicon
 
 [Run]
 Filename: "{app}\Talon.exe"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
@@ -59,6 +61,11 @@ Filename: "{app}\Talon.exe"; Description: "Open {#AppName}"; Flags: nowait posti
 const
   WebView2Key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2Page = 'https://developer.microsoft.com/microsoft-edge/webview2/';
+
+function HasDesktopIcon: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{autodesktop}\{#AppName}.lnk'));
+end;
 
 function HasWebView2: Boolean;
 var
