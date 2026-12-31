@@ -3,8 +3,10 @@ use crate::format::DbMeta;
 use crate::update::import_twic;
 use anyhow::{anyhow, Context, Result};
 use flate2::read::DeflateDecoder;
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use tracing::info;
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +75,48 @@ fn extract_pgn_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>> {
     Err(anyhow!("no .pgn file found inside TWIC zip archive"))
 }
 
+/// The PGN of one issue, from its address.
+/// `progress` is told how much has arrived, from 0 to 1, if the site says how much there is.
+pub async fn download(client: &reqwest::Client, url: &str, progress: impl Fn(f32)) -> Result<Vec<u8>> {
+    let mut resp = client.get(url).send().await.with_context(|| format!("GET {url} failed"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("{url} returned HTTP {}", resp.status()));
+    }
+    let size = resp.content_length();
+    let mut zip = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        zip.extend_from_slice(&chunk);
+        if let Some(size) = size.filter(|&s| s > 0) {
+            progress(zip.len() as f32 / size as f32);
+        }
+    }
+    extract_pgn_from_zip(&zip)
+}
+
+/// Adds one issue. If this is stopped, even by a power cut, the database stays as it was.
+pub fn import_issue(
+    pgn: &[u8],
+    dir: &Path,
+    max_ply: usize,
+    issue: u32,
+    cancel: Option<&AtomicBool>,
+) -> Result<ImportStats> {
+    // Some issues are in the older Windows encoding.
+    let text = match std::str::from_utf8(pgn) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => pgn.iter().map(|&b| b as char).collect::<String>().into(),
+    };
+    import_twic(Cursor::new(text.as_bytes()), dir, max_ply, issue, cancel)
+}
+
+/// The highest issue number a page of the site links to.
+pub fn newest_issue(page: &str) -> Option<u32> {
+    page.split("/zips/twic")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("g.zip")?.0.parse().ok())
+        .max()
+}
+
 /// Download and incrementally import a single TWIC issue (e.g. 1600) with deduplication.
 pub async fn update_twic_issue(
     issue: u32,
@@ -91,13 +135,8 @@ pub async fn update_twic_issue(
     let client = reqwest::Client::builder()
         .user_agent("chess-database-client")
         .build()?;
-    let resp = client.get(&url).send().await.with_context(|| format!("GET {url} failed"))?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("TWIC issue {issue} returned HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().await?;
-    let pgn_bytes = extract_pgn_from_zip(&bytes)?;
-    import_twic(Cursor::new(pgn_bytes), out_dir, max_ply, issue).map(Some)
+    let pgn = download(&client, &url, |_| {}).await?;
+    import_issue(&pgn, out_dir, max_ply, issue, None).map(Some)
 }
 
 /// Download and incrementally import an inclusive range of TWIC issues (e.g. `1590..=1600`).

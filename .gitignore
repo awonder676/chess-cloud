@@ -8,6 +8,7 @@ crates/chess-cloud-desktop/target
 .env
 .env.local
 .vast_api_key
+.lichess_account
 vast_lifecycle.json
 desktop_settings.json
 *.log

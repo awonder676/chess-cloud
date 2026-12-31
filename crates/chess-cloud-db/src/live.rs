@@ -106,6 +106,8 @@ pub struct SyncState {
     pub rounds: HashMap<String, RoundState>,
     /// Sections of one event, by event name.
     pub groups: HashMap<String, Vec<String>>,
+    /// Rounds of tournaments that the user asked for by name. Their games are never dropped.
+    pub asked_for: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -124,6 +126,8 @@ pub struct TourState {
 pub struct RoundState {
     pub last_modified: String,
     pub done: bool,
+    /// Downloaded without a rating limit.
+    pub all: bool,
     pub seen: i64,
 }
 
@@ -152,6 +156,8 @@ pub struct LiveQuery {
     pub sort: String,
     pub fen: String,
     pub ignore_colors: bool,
+    /// Also games that the reference database has by now.
+    pub official: bool,
     pub limit: usize,
 }
 
@@ -443,6 +449,10 @@ impl LiveDb {
 
     /// Forgets old bookkeeping and keeps the store bounded.
     pub fn prune(&mut self, now: i64) {
+        self.prune_to(now, MAX_GAMES);
+    }
+
+    fn prune_to(&mut self, now: i64, max_games: usize) {
         const DAY: i64 = 86_400;
         self.state.tours.retain(|_, t| now - t.seen < 60 * DAY);
         self.state.rounds.retain(|_, r| now - r.seen < 60 * DAY);
@@ -450,9 +460,16 @@ impl LiveDb {
         self.state
             .groups
             .retain(|_, ids| ids.iter().any(|id| tours.contains_key(id)));
-        let excess = self.games.len().saturating_sub(MAX_GAMES);
+        // Tournaments that the user asked for stay, and do not push out other games either.
+        let asked = &self.state.asked_for;
+        let stays = |g: &LiveGame| asked.contains(&*g.round_id);
+        let mut excess = self.games.iter().filter(|g| !stays(g)).count().saturating_sub(max_games);
         if excess > 0 {
-            self.games.drain(..excess);
+            self.games.retain(|g| {
+                let goes = excess > 0 && !stays(g);
+                excess -= goes as usize;
+                !goes
+            });
             self.by_key = (self.games.iter().enumerate())
                 .map(|(i, g)| (g.key.clone(), i))
                 .collect();
@@ -474,7 +491,7 @@ impl LiveDb {
             .games
             .par_iter()
             .filter(|g| {
-                !g.official
+                (q.official || !g.official)
                     && q.filter.matches(&g.rec)
                     && (result.is_empty() || result == "any" || g.rec.result_str() == result)
                     && g.rec.eco.starts_with(eco.as_bytes())
@@ -491,7 +508,7 @@ impl LiveDb {
             _ => hits.sort_by_key(|g| std::cmp::Reverse((!g.finished(), g.day(), g.avg_elo()))),
         }
         Ok(LiveSearchResponse {
-            total_games: self.visible_len(),
+            total_games: if q.official { self.len() } else { self.visible_len() },
             matched_games: hits.len(),
             games: hits
                 .iter()
@@ -682,6 +699,30 @@ impl LiveDb {
         Ok(db)
     }
 
+    /// How many games a saved store holds, without reading them.
+    pub fn count_in(path: &Path) -> Result<usize> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(path)?;
+        let mut head = [0u8; 12];
+        file.read_exact(&mut head)?;
+        if &head[..8] != MAGIC {
+            bail!("not a latest-games file");
+        }
+        let state = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        file.seek(SeekFrom::Current(state as i64))?;
+        let mut count = [0u8; 4];
+        file.read_exact(&mut count)?;
+        Ok(u32::from_le_bytes(count) as usize)
+    }
+
+    /// How many games of these rounds are here in full, so that they will not be sent again.
+    pub fn games_of_done_rounds<'a>(&self, rounds: impl Iterator<Item = &'a str>) -> usize {
+        let rounds: std::collections::HashSet<&str> = rounds
+            .filter(|id| self.state.rounds.get(*id).is_some_and(|r| r.done && r.all))
+            .collect();
+        self.games.iter().filter(|g| rounds.contains(&*g.round_id)).count()
+    }
+
     /// Reads the store. A missing file is an empty store.
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
@@ -722,6 +763,21 @@ pub fn reference_covers_until(reference: &DbReader, from_day: u32, today: u32) -
 mod tests {
     use super::*;
     use crate::update::import_pgn_reader;
+
+    #[test]
+    fn a_tournament_that_was_asked_for_is_never_dropped() {
+        let mut db = LiveDb::default();
+        for n in 1..=6 {
+            let pgn = format!("[Event \"E\"]\n[GameURL \"https://lichess.org/broadcast/a/b/r/game{n}\"]\n[White \"W{n}\"]\n[Black \"B\"]\n[WhiteElo \"2500\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n");
+            let info = EventInfo { round_id: format!("round{}", n % 2), ..info() };
+            assert!(matches!(db.upsert_pgn(&pgn, &info), Upsert::Added));
+        }
+        db.state.asked_for.insert("round1".into());
+        db.prune_to(0, 1);
+        let mut left: Vec<&str> = db.games.iter().map(|g| &*g.white).collect();
+        left.sort();
+        assert_eq!(left, ["W1", "W3", "W5", "W6"]);
+    }
 
     fn info() -> EventInfo {
         EventInfo {

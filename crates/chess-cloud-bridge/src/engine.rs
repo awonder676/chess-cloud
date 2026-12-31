@@ -205,6 +205,9 @@ impl UciEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        // Below normal priority: other programs go first when the processor is busy.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_4000);
         // Prevent OpenBLAS/OpenMP inside CPU Lc0 from spawning nproc threads per worker
         // and choking Stockfish or other processes sharing the same box.
         if cfg.id == EngineId::Lc0 {

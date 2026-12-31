@@ -444,8 +444,9 @@ pub(crate) fn import_twic<R: BufRead>(
     dir: &Path,
     max_ply: usize,
     issue: u32,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ImportStats> {
-    update(reader, dir, max_ply, 0, &format!("TWIC {issue}"), Some(issue), None)
+    update(reader, dir, max_ply, 0, &format!("TWIC {issue}"), Some(issue), cancel)
 }
 
 fn update<R: BufRead>(

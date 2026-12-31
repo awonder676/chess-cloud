@@ -222,6 +222,16 @@ nav { display: flex; align-items: center; gap: 4px; }
 .sync-dialog .note { margin: 0 0 6px; min-height: 16px; }
 .sync-dialog label.sync-check { display: flex; align-self: end; padding-bottom: 6px; align-items: center; gap: 8px; cursor: pointer; }
 .sync-check input { width: auto; margin: 0; }
+.sync-counts { list-style: none; margin: 6px 0 0; padding: 0; max-height: 96px; overflow-y: auto; font-size: 12px; }
+.sync-counts li { display: flex; justify-content: space-between; gap: 12px; padding: 1px 4px 1px 0; }
+.sync-counts li span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sync-counts li span:last-child { flex: none; color: var(--muted); }
+.sync-dialog progress { display: block; width: 100%; height: 6px; margin-top: 8px; accent-color: var(--accent); }
+.sync-dialog progress[hidden] { display: none; }
+.sync-dialog .sync-account { margin: auto 0 0; padding-top: 8px; }
+.sync-dialog .sync-account:not([hidden]) + footer { margin-top: 0; }
+.sync-account button { padding: 0; border: none; background: none; color: var(--mint); font-size: inherit; }
+.sync-account button:hover { text-decoration: underline; }
 
 /* File, Edit, View and Help */
 .menu-bar { display: flex; align-items: center; gap: 1px; }
@@ -840,6 +850,7 @@ body.not-hide-comments .comment { display: none !important; }
 body[data-theme="light"] .board-home-tab:hover { background: #e2e8f0; color: #111827; }
 body[data-theme="light"] .board-home-tab.active { background: #e0e7ff; color: #3730a3; border-color: #a5b4fc; }
 .board-tab-group {
+  --grp-color: color-mix(in srgb, var(--grp-base, #7c3aed) 48%, #3f4653); /* Slightly muted; a lower number is calmer */
   display: inline-flex; align-items: center; gap: 3px; flex: none;
   padding: 1px 4px 1px 2px; border-radius: 7px;
   border-bottom: 2px solid var(--grp-color, #7c3aed);
@@ -1385,6 +1396,7 @@ body.vertical-tabs .boards-bar.collapsed-bar {
 #dbmPreviewTable tbody tr:not(.virt-spacer) { height: 24px; }
 #dbmPreviewTable tbody tr:not(.virt-spacer) td { padding: 0 5px; height: 24px; line-height: 23px; box-sizing: border-box; }
 #dbmPreviewTable tbody tr.virt-spacer, #dbmPreviewTable tbody tr.virt-spacer:hover { background: transparent !important; border: none !important; pointer-events: none; }
+.dbm-table tbody tr:has(.db-select-check:checked) { background: var(--accent-soft); }
 .dbm-table tbody tr.active-row { background: #2563eb40; }
 .dbm-preview-left { flex: 1; min-width: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .dbm-preview-right {
@@ -1768,14 +1780,8 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash { flex: none; padding: 0 12px; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .dbm-home-dash:empty { display: none; padding: 0; }
 #databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-db-grid,
-#databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-grid-more {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 10px;
-  padding: 8px 12px;
-}
+#databasesView[data-home-layout="A"]:not(.db-opened).show-list-mode .home-dbs-grid-sec .home-grid-more,
+#databasesView.show-list-mode .home-bulk-bar { display: none; }
 .dbm-sub-pill {
   display: inline-block;
   margin-left: 6px;
@@ -1897,6 +1903,11 @@ body.vertical-tabs:has(> #boardsBar.collapsed-bar) { grid-template-columns: 30px
 body.vertical-tabs > #boardsBar.collapsed-bar > .sidebar-resizer { display: none; }
 body.vertical-tabs > #boardsBar.collapsed-bar .tabs-orient-btn { padding: 2px; }
 
+/* Recent Games and Recently Deleted only use the table, so it starts at the top. */
+#databasesView .dbm-home-dash:empty { display: none; }
+/* The All Databases tab already leads back. This button is for when the tabs are minimized. */
+body:not(:has(> #boardsBar.collapsed-bar)) #dbmBackBtn { display: none; }
+
 /* Compact database library */
 #databasesView[data-home-layout="B"]:not(.db-opened) :is(#dbmSidebar,#dbmSidebarResizer,#dbmSidebarExpandBtn,#dbmViewModeToggle){display:none}
 #databasesView[data-home-layout="B"] .dbm-home-dash { padding: 16px max(14px, (100% - 1060px)/2); }
@@ -1917,6 +1928,9 @@ body.vertical-tabs > #boardsBar.collapsed-bar .tabs-orient-btn { padding: 2px; }
 .library-count { margin:12px 0; color:var(--muted); }
 #findPlayerGames { color:var(--mint); }
 #filterDialog { width:min(94vw,550px); padding:20px; }
+/* One size for both tabs, with or without More filters. The middle scrolls when it must. */
+#filterForm { display:flex; flex-direction:column; height:min(92vh - 42px, 548px); }
+#fTabFields, #fTabPosition { flex:1; min-height:0; overflow-y:auto; }
 #filterDialog h2 { font-size:18px; }
 #filterDialog label { margin-top:12px; }
 #filterDialog :is(input,select) { border-radius:5px; padding:8px; }
@@ -1928,8 +1942,8 @@ body.vertical-tabs > #boardsBar.collapsed-bar .tabs-orient-btn { padding: 2px; }
 #filterDialog #fScopeSelect { display:none; }
 #filterDialog #filterError:empty { display:none; }
 .live-row { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:14px; }
-.live-row #liveNote, #syncLiveNote { color:var(--muted); font-size:12px; }
-#liveNote.live-problem, #syncLiveNote.live-problem { color:var(--ice); }
+.live-row #liveNote, #syncLiveNote, #twicNote { color:var(--muted); font-size:12px; }
+#liveNote.live-problem, #syncLiveNote.live-problem, #twicNote.live-problem { color:var(--ice); }
 .live-row button { display:flex; align-items:center; gap:6px; flex:none; border:1px solid var(--line); }
 .live-row button svg { width:14px; height:14px; }
 #filterDialog footer { display:flex; gap:8px; justify-content:flex-end; }
@@ -1976,17 +1990,19 @@ body[data-theme="light"] .games-table td.g-not.loaded { color: #1f2937; }
   pointer-events: none;
   z-index: 9999;
 }
+/* Floats over the page, so selecting never moves the cards. */
 .home-bulk-bar {
+  position: fixed; z-index: 60; bottom: 20px; left: 50%; transform: translateX(-50%);
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--accent);
-  background: rgba(99, 102, 241, 0.10);
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
   font-size: 12px;
+  white-space: nowrap;
 }
 .home-bulk-bar[hidden] { display: none; }
 .home-bulk-count { margin-right: 4px; color: var(--fg); }
@@ -1997,9 +2013,6 @@ body[data-theme="light"] .games-table td.g-not.loaded { color: #1f2937; }
   gap: 10px;
   margin-top: 10px;
   padding: 8px 12px;
-  border-radius: 6px;
-  border: 1px dashed var(--border);
-  background: var(--panel-2);
 }
 .home-grid-more[hidden] { display: none; }
 
@@ -2011,9 +2024,10 @@ body[data-theme="light"] .games-table td.g-not.loaded { color: #1f2937; }
   padding: 0;
   overflow: hidden;
 }
+/* One size for every tab and step. The middle scrolls. */
 .imp-modal {
   width: 100%;
-  max-height: 86vh;
+  height: min(86vh, 560px);
   display: flex;
   flex-direction: column;
 }
@@ -2072,6 +2086,7 @@ body[data-theme="light"] .imp-sug-chip:hover { background: #e0e7ff; border-color
 .imp-body {
   padding: 12px 18px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -2079,6 +2094,7 @@ body[data-theme="light"] .imp-sug-chip:hover { background: #e0e7ff; border-color
   gap: 10px;
 }
 .imp-foot {
+  min-height: 53px;
   padding: 10px 18px;
   border-top: 1px solid var(--border);
   display: flex;

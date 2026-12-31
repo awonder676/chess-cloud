@@ -6,7 +6,7 @@
 
 ## 1. Quick Start & Key Features
 
-- **Databases Home (`All Databases`):**
+- **Databases Home (`Home`):**
   - Open any `.pgn` database standalone in its own tab (no forced board tabs).
   - **Right-click any database** for:
     - **Open** · **🌲 Opening Reference Tree** (opens a temporary 0-RAM opening tree for just that DB on a new board)
@@ -77,7 +77,7 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
 ### Talon → ChessBase (Export back to ChessBase)
 
 - **Whole Database:**
-  - In `All Databases`, right-click any database → **⬇ Export `.pgn` File** (or grab the `.pgn` directly from `data/MyWork/`), then double-click or drag the `.pgn` into ChessBase.
+  - On `Home`, right-click any database → **⬇ Export `.pgn` File** (or grab the `.pgn` directly from `data/MyWork/`), then double-click or drag the `.pgn` into ChessBase.
   - Or right-click → **📋 Copy Database (PGN)** to copy the raw PGN text to your clipboard to share or paste.
 - **Single Game / Study:**
   - Click **📋 PGN** in the Notation toolbar (copies the full annotated PGN with variations, comments, NAGs, and `[%cal]`/`[%csl]` arrows) → in ChessBase press `Ctrl+V` on an open board or database.

@@ -2,17 +2,20 @@ use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::engine_profiles::{self, EngineProfile};
 use crate::host_keys::{self, HostKey, Known};
 use crate::import_jobs;
-use crate::live_sync::{LiveHub, LiveStatus};
+use crate::kept_dbs::{self, KeptDb, KeptDbs};
+use crate::twic_sync::{self, TwicHub};
+use crate::lichess_account::{self, AccountStatus, LichessAccount};
+use crate::live_sync::{Estimate, EventChoice, LiveHub, LiveStatus, Wanted};
 use crate::mywork;
-use crate::online_sync::{split_simple_pgns, utc_start_seconds, SavedGames};
+use crate::online_sync::{clean_username, split_simple_pgns, utc_start_seconds, SavedGames};
 use crate::owner::Owner;
 use crate::rentals;
 use crate::vast;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chess_cloud_core::{
@@ -24,6 +27,7 @@ use chess_cloud_db::{CategoryFilter, CategoryFlags, DbReader};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
@@ -46,6 +50,8 @@ pub struct AppState {
     pub lc0: Arc<UciEngine>,
     pub db: Arc<std::sync::RwLock<Option<Arc<DbReader>>>>,
     pub live: Arc<LiveHub>,
+    pub kept: Arc<KeptDbs>,
+    pub twic: Arc<TwicHub>,
     pub data_dir: PathBuf,
     pub mywork_dir: PathBuf,
     pub mywork_index: Arc<mywork::MyWorkIndex>,
@@ -79,6 +85,25 @@ pub struct CurrentPosition {
 impl AppState {
     pub fn current_db(&self) -> Option<Arc<DbReader>> {
         self.db.read().ok().and_then(|g| g.clone())
+    }
+
+    fn kept_dbs(&self) -> Vec<KeptDb> {
+        let current = self.current_db();
+        let current = current.as_ref().map(|db| db.dir.as_path());
+        kept_dbs::list(&self.data_dir, current, &self.data_dir.join(STARTER_DB))
+    }
+
+    /// The reference, unless it is the sample.
+    fn own_reference(&self) -> Option<Arc<DbReader>> {
+        self.current_db().filter(|db| !is_starter(self, db))
+    }
+
+    /// The database a request is about: a replaced one by its key, or else the reference.
+    fn db_of(&self, key: u32) -> anyhow::Result<Arc<DbReader>> {
+        match key {
+            0 => self.current_db().ok_or_else(|| anyhow::anyhow!("database index not attached")),
+            key => self.kept.get(key, || self.kept_dbs()),
+        }
     }
 
     pub async fn status(&self) -> BridgeStatus {
@@ -238,8 +263,19 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/db/prepare", get(get_db_prepare))
         .route("/api/db/snippets", post(post_db_snippets))
         .route("/api/db/game/{id}", get(get_db_game))
-        .route("/api/db/live", get(get_live_status).post(post_live_update))
+        .route("/api/db/live", get(get_live_status).post(post_live_update).delete(delete_live_update))
+        .route("/api/db/live/events", get(get_live_events))
+        .route("/api/db/live/estimate", get(get_live_estimate))
+        .route("/api/db/others", get(get_other_dbs))
+        .route("/api/db/twic", get(get_twic).post(post_twic).delete(delete_twic))
+        .route("/api/db/twic/games", get(get_twic_games))
         .route("/api/db/live/search", get(get_live_search))
+        .route(
+            "/api/db/live/account",
+            get(get_lichess_account).post(post_lichess_sign_in).delete(delete_lichess_account),
+        )
+        .route("/lichess-sign-in", get(get_lichess_sign_in))
+        .route("/lichess-signed-in", get(get_lichess_signed_in))
         .route("/api/mywork/tree", get(get_mywork_tree))
         .route("/api/mywork/folder", post(post_mywork_folder))
         .route("/api/mywork/file", get(get_mywork_file).post(post_mywork_file))
@@ -857,6 +893,8 @@ struct DbLookupQuery {
     limit: Option<usize>,
     /// Count finished latest games too. On unless switched off.
     live: Option<bool>,
+    #[serde(default)]
+    db: u32,
 }
 
 async fn get_db_status(
@@ -870,6 +908,7 @@ async fn get_db_status(
     Ok(Json(DbStatus {
         meta: db.meta.clone(),
         starter: is_starter(&state, &db),
+        key: kept_dbs::key_of(&db.dir),
     }))
 }
 
@@ -882,6 +921,7 @@ struct DbStatus {
     meta: chess_cloud_db::DbMeta,
     /// This is the sample database, which can be deleted from the library.
     starter: bool,
+    key: u32,
 }
 
 fn is_starter(state: &AppState, db: &DbReader) -> bool {
@@ -925,13 +965,11 @@ async fn get_db_lookup(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<DbLookupQuery>,
-) -> Result<Json<chess_cloud_db::LookupResponse>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.current_db() else {
-        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
-    };
+    let db = state.db_of(q.db).map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     let filter = CategoryFilter {
         include: q
             .include
@@ -952,7 +990,8 @@ async fn get_db_lookup(
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let fen = q.fen;
     let anchor_fen = q.anchor_fen;
-    let live = q.live.unwrap_or(true).then(|| Arc::clone(&state.live));
+    let key = q.db;
+    let live = (key == 0 && q.live.unwrap_or(true)).then(|| Arc::clone(&state.live));
     let resp = tokio::task::spawn_blocking(move || {
         if let Some(live) = &live {
             live.sync_with_reference(&db);
@@ -970,11 +1009,13 @@ async fn get_db_lookup(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(resp))
+    with_key(resp, key)
 }
 
 #[derive(Debug, Deserialize)]
 struct DbBrowseQuery {
+    #[serde(default)]
+    db: u32,
     player: Option<String>,
     ignore_colors: Option<bool>,
     white: Option<String>,
@@ -992,17 +1033,107 @@ struct DbBrowseQuery {
     limit: Option<usize>,
 }
 
+/// Puts the database's key in the upper half of its game ids, so that a game opened from the list
+/// is looked up in the right database.
+fn with_key(resp: impl serde::Serialize, key: u32) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut resp = serde_json::to_value(resp).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    for game in resp["games"].as_array_mut().into_iter().flatten().filter(|_| key != 0) {
+        let id = game["id"].as_u64().unwrap_or(0);
+        game["id"] = ((key as u64) << 32 | id).into();
+    }
+    Ok(Json(resp))
+}
+
+#[derive(serde::Serialize)]
+struct OtherDbs {
+    kept: Vec<KeptDb>,
+    broadcast_games: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TwicQuery {
+    /// Also ask the site for its newest issue.
+    check: bool,
+}
+
+/// How the TWIC games stand here, and with `check` on the site.
+async fn get_twic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TwicQuery>,
+) -> Result<Json<twic_sync::Status>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let problem = if q.check { state.twic.check().await.err() } else { None };
+    let mut status = state.twic.status(state.own_reference().as_deref());
+    if let Some(err) = problem {
+        status.progress.error = Some(err.to_string());
+    }
+    Ok(Json(status))
+}
+
+async fn post_twic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    wanted: Option<Json<twic_sync::Wanted>>,
+) -> Result<Json<twic_sync::Status>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let own = state.own_reference();
+    let wanted = wanted.map(|w| w.0).unwrap_or_default();
+    state.twic.start(Arc::clone(&state.db), own.clone(), Arc::clone(&state.live), wanted);
+    Ok(Json(state.twic.status(own.as_deref())))
+}
+
+async fn delete_twic(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<twic_sync::Status>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    state.twic.stop();
+    Ok(Json(state.twic.status(state.own_reference().as_deref())))
+}
+
+#[derive(Debug, Deserialize)]
+struct TwicGamesQuery {
+    db: u32,
+    first: u32,
+    count: u32,
+}
+
+/// The games of the last update.
+async fn get_twic_games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TwicGamesQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.check_auth(&headers, None).map_err(|s| (s, "unauthorized".to_string()))?;
+    let db = state.db_of(q.db).map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let games = tokio::task::spawn_blocking(move || db.games_added(q.first, q.count, 10_000))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    with_key(games, q.db)
+}
+
+/// The databases shown beside the reference and the user's own files. Opens none of them.
+async fn get_other_dbs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<OtherDbs>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    tokio::task::spawn_blocking(move || {
+        Json(OtherDbs { kept: state.kept_dbs(), broadcast_games: state.live.saved_games() })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn get_db_browse(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<DbBrowseQuery>,
-) -> Result<Json<chess_cloud_db::BrowseResponse>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.current_db() else {
-        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
-    };
+    let key = q.db;
+    let db = state.db_of(q.db).map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     let filter = CategoryFilter {
         include: q.include.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0),
         exclude: q.exclude.as_deref().map(CategoryFlags::parse_csv).unwrap_or(0)
@@ -1030,7 +1161,7 @@ async fn get_db_browse(
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(resp))
+    with_key(resp, key)
 }
 
 async fn get_live_status(
@@ -1051,17 +1182,124 @@ async fn get_live_status(
 async fn post_live_update(
     State(state): State<AppState>,
     headers: HeaderMap,
+    wanted: Option<Json<Wanted>>,
 ) -> Result<Json<LiveStatus>, (StatusCode, String)> {
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    state.live.start(state.current_db());
+    state.live.start(state.current_db(), wanted.map(|w| w.0).unwrap_or_default());
     get_live_status(State(state), headers).await
+}
+
+async fn delete_live_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LiveStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    state.live.stop();
+    get_live_status(State(state), headers).await
+}
+
+#[derive(Debug, Deserialize)]
+struct EstimateQuery {
+    event: String,
+}
+
+async fn get_live_estimate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EstimateQuery>,
+) -> Result<Json<Estimate>, (StatusCode, String)> {
+    state.check_auth(&headers, None).map_err(|s| (s, "unauthorized".to_string()))?;
+    if q.event.is_empty() || !q.event.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err((StatusCode::BAD_REQUEST, "unknown event".to_string()));
+    }
+    state.live.estimate(&q.event).await.map(Json).map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+}
+
+async fn get_live_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<EventChoice>>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    state.live.choices().await.map(Json).map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+}
+
+async fn get_lichess_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AccountStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    Ok(Json(state.live.account.status()))
+}
+
+async fn post_lichess_sign_in(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AccountStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    state
+        .live
+        .account
+        .start(state.bind_port)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    get_lichess_account(State(state), headers).await
+}
+
+async fn delete_lichess_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AccountStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    state
+        .live
+        .account
+        .sign_out()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    get_lichess_account(State(state), headers).await
+}
+
+/// Opened in the user's browser, which has no password for Talon. It only leads on to Lichess, and
+/// only after Sign in was pressed.
+async fn get_lichess_sign_in(State(state): State<AppState>) -> Response {
+    match state.live.account.sign_in_page() {
+        Some(url) => ([(header::CACHE_CONTROL, "no-store")], Redirect::to(&url)).into_response(),
+        None => (StatusCode::NOT_FOUND, "Start the sign-in in Talon.").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SignedInQuery {
+    #[serde(default)]
+    state: String,
+    code: Option<String>,
+}
+
+async fn get_lichess_signed_in(State(state): State<AppState>, Query(q): Query<SignedInQuery>) -> Response {
+    let result = state.live.account.finish(&q.state, q.code.as_deref()).await;
+    let safety = [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'"),
+    ];
+    (safety, Html(lichess_account::closing_page(&result))).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct LiveSearchQuery {
+    official: bool,
     fen: String,
     white: String,
     black: String,
@@ -1100,7 +1338,8 @@ async fn get_live_search(
         sort: q.sort,
         fen: q.fen,
         ignore_colors: q.ignore_colors,
-        limit: q.limit.unwrap_or(200).clamp(1, 1000),
+        official: q.official,
+        limit: q.limit.unwrap_or(200).clamp(1, 10_000),
     };
     let live = Arc::clone(&state.live);
     let db = state.current_db();
@@ -1119,17 +1358,14 @@ async fn get_live_search(
 async fn get_db_game(
     State(state): State<AppState>,
     headers: HeaderMap,
-    AxumPath(id): AxumPath<u32>,
+    AxumPath(id): AxumPath<u64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let db = state.current_db();
-    let live = Arc::clone(&state.live);
-    let pgn = tokio::task::spawn_blocking(move || match db {
-        _ if id >= LIVE_ID_BASE => live.read().game_pgn(id),
-        Some(db) => db.game_pgn(id),
-        None => Err(anyhow::anyhow!("database index not attached")),
+    let pgn = tokio::task::spawn_blocking(move || match ((id >> 32) as u32, id as u32) {
+        (0, id) if id >= LIVE_ID_BASE => state.live.read().game_pgn(id),
+        (key, id) => state.db_of(key)?.game_pgn(id),
     })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1230,7 +1466,7 @@ async fn get_db_prepare(
 
 #[derive(Debug, Deserialize)]
 struct DbSnippetsReq {
-    game_ids: Vec<u32>,
+    game_ids: Vec<u64>,
     from_fen: Option<String>,
     plies: Option<usize>,
 }
@@ -1243,16 +1479,25 @@ async fn post_db_snippets(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let db = state.current_db();
-    let hub = Arc::clone(&state.live);
     let plies = req.plies.unwrap_or(14);
     let snippets = tokio::task::spawn_blocking(move || {
         let from = req.from_fen.as_deref();
-        let (live, saved): (Vec<u32>, Vec<u32>) =
-            req.game_ids.iter().copied().partition(|&id| id >= LIVE_ID_BASE);
-        let mut out = db.map_or_else(Default::default, |db| db.game_snippets(&saved, from, plies));
-        if !live.is_empty() {
-            out.extend(hub.read().snippets(&live, from, plies));
+        let mut by_db: HashMap<u32, Vec<u32>> = HashMap::new();
+        for id in req.game_ids {
+            by_db.entry((id >> 32) as u32).or_default().push(id as u32);
+        }
+        let mut out: HashMap<u64, String> = HashMap::new();
+        for (key, ids) in by_db {
+            let live = |id: &u32| key == 0 && *id >= LIVE_ID_BASE;
+            let (live, saved): (Vec<u32>, Vec<u32>) = ids.into_iter().partition(live);
+            let mut found = match state.db_of(key) {
+                Ok(db) => db.game_snippets(&saved, from, plies),
+                Err(_) => Default::default(),
+            };
+            if !live.is_empty() {
+                found.extend(state.live.read().snippets(&live, from, plies));
+            }
+            out.extend(found.into_iter().map(|(id, text)| ((key as u64) << 32 | id as u64, text)));
         }
         out
     })
@@ -1893,12 +2138,14 @@ async fn fetch_chesscom_games(
 /// The newest `max_games` Lichess games that match the filter.
 async fn fetch_lichess_games(
     client: &reqwest::Client,
+    account: &LichessAccount,
     user: &str,
     max_games: usize,
     time_class: &str,
 ) -> Result<Vec<String>, String> {
     let mut url = format!(
-        "https://lichess.org/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false"
+        "{}/api/games/user/{user}?max={max_games}&pgnInJson=false&opening=true&clocks=false&evals=false",
+        account.base()
     );
     if time_class != "all" {
         let perf = match time_class {
@@ -1910,11 +2157,15 @@ async fn fetch_lichess_games(
         url.push_str(&format!("&perfType={perf}"));
     }
     // Lichess streams about 20 games per second, so the time allowed grows with the limit.
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/x-chess-pgn")
-        .timeout(std::time::Duration::from_secs(60 + max_games as u64 / 8))
-        .send()
+    let request = || {
+        client
+            .get(&url)
+            .header("Accept", "application/x-chess-pgn")
+            .timeout(std::time::Duration::from_secs(60 + max_games as u64 / 8))
+    };
+    let _turn = account.turn.lock().await;
+    let (resp, _) = account
+        .send(request)
         .await
         .map_err(|e| format!("Lichess could not be reached: {e}."))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1947,13 +2198,18 @@ async fn post_mywork_import_online(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(clean_username)
+        .transpose()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
         .map(|s| s.to_ascii_lowercase());
     let li_user = req
         .lichess_user
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(clean_username)
+        .transpose()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     if cc_user.is_none() && li_user.is_none() {
         return Err((
@@ -1981,6 +2237,10 @@ async fn post_mywork_import_online(
         .unwrap_or("all")
         .to_ascii_lowercase();
     let tt_only = req.titled_tuesday_only.unwrap_or(false);
+
+    // One sync at a time. Two at once would both see a game as missing, and save it twice.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE_AT_A_TIME.lock().await;
 
     // Read what is already saved, so only games missing from the database are added.
     // An unreadable file must stop the sync: treating it as empty would duplicate every game.
@@ -2025,7 +2285,7 @@ async fn post_mywork_import_online(
         }
     }
     if let Some(user) = li_user.filter(|_| !tt_only) {
-        match fetch_lichess_games(&client, &user, max_games, &time_class).await {
+        match fetch_lichess_games(&client, &state.live.account, &user, max_games, &time_class).await {
             Ok(games) => {
                 sites_read += 1;
                 for pgn in games {
@@ -2780,9 +3040,12 @@ async fn get_import_suggestions(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.check_auth(&headers, None)?;
     let suggestions = chess_cloud_db::suggest_chessbase_dirs();
+    // PGN files are added to the reference in use, and never to the samples.
+    let current = state.current_db().filter(|db| !is_starter(&state, db));
+    let ref_dir = current.map_or_else(|| state.data_dir.join("db"), |db| db.dir.clone());
     Ok(Json(serde_json::json!({
         "suggestions": suggestions,
-        "default_ref_db_dir": state.data_dir.join("db").to_string_lossy(),
+        "default_ref_db_dir": ref_dir.to_string_lossy(),
         "current_mywork_dir": state.mywork_dir.to_string_lossy(),
         "db_attached": state.current_db().is_some(),
     })))
@@ -2907,10 +3170,7 @@ async fn post_import_attach_ref_db(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let total_games = reader.total_games();
-    if let Ok(mut guard) = state.db.write() {
-        *guard = Some(Arc::new(reader));
-    }
-    let _ = import_jobs::persist_db_dir_setting(&state.data_dir, &dir);
+    import_jobs::attach(&state.data_dir, &state.db, reader);
     Ok(Json(serde_json::json!({
         "ok": true,
         "path": dir.to_string_lossy(),
@@ -2996,11 +3256,7 @@ struct SaveEngineProfileReq {
 }
 
 fn default_req_hash() -> u32 { 128 }
-fn default_req_threads() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).max(1) as u32)
-        .unwrap_or(4)
-}
+fn default_req_threads() -> u32 { engine_profiles::default_threads() }
 fn default_req_multipv() -> u32 { 3 }
 
 async fn post_engine_profile(
@@ -3292,6 +3548,8 @@ mod phase8_tests {
             lc0,
             db: Arc::new(std::sync::RwLock::new(None)),
             live: Arc::new(LiveHub::new(tmp)),
+            kept: Arc::default(),
+            twic: Arc::new(TwicHub::new(tmp)),
             data_dir: tmp.to_path_buf(),
             mywork_dir,
             mywork_index: Arc::new(mywork::MyWorkIndex::new()),
@@ -3310,6 +3568,30 @@ mod phase8_tests {
             vast_api_key: Some("mock-api-key".to_string()),
             vast_tunnel: Arc::new(Mutex::new(vast::TunnelState::default())),
             destroy_vast_on_shutdown: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lichess_download_that_breaks_off_saves_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let game = "[Site \"https://lichess.org/abcdefgh\"]\n\n1. e4 *\n";
+        let whole = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{game}", game.len());
+        let cut = format!("HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n{game}");
+        let missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string();
+        for (reply, wanted) in [(whole, Ok(1)), (cut, Err("interrupted")), (missing, Err("no player"))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await;
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let account = LichessAccount::new(&std::env::temp_dir().join("talon_no_account"), &base);
+            let got = fetch_lichess_games(&reqwest::Client::new(), &account, "a", 5, "all").await;
+            match wanted {
+                Ok(n) => assert_eq!(got.map(|games| games.len()), Ok(n)),
+                Err(text) => assert!(got.unwrap_err().contains(text)),
+            }
         }
     }
 

@@ -51,7 +51,7 @@
 
 ## Quick Start
 
-1. Download the newest version from the [Releases](https://github.com/awonder676/chess-cloud/releases) page. Run the setup, or extract the zip anywhere.
+1. Download the newest version from the [Releases](https://github.com/awonder676/Talon/releases) page. Run the setup, or extract the zip anywhere.
 2. Open **Talon** from the Start menu, or double-click **`Talon.exe`** in the extracted folder.
 3. Start analyzing. Stockfish is included.
 4. Import your databases or connect a cloud engine whenever you want. Talon works without either.
@@ -80,8 +80,8 @@ For full setup instructions, see **[GUIDE.md](GUIDE.md)**.
 Requires [Rust](https://rustup.rs/):
 
 ```bash
-git clone https://github.com/awonder676/chess-cloud.git
-cd chess-cloud
+git clone https://github.com/awonder676/Talon.git
+cd Talon
 cargo build --release -p chess-cloud-bridge -p chess-cloud-cli
 cargo build --release --manifest-path crates/chess-cloud-desktop/Cargo.toml
 ```

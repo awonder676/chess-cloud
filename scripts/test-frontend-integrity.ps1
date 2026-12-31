@@ -109,10 +109,28 @@ $preScript = @'
       if (path === '/api/mywork/search') {
         return new Response(JSON.stringify({ hits: [], total_hits: 0, next_moves: [], ready: true, indexed_games: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
+      if (path === '/api/db/others') {
+        return new Response(JSON.stringify(window.__others || { kept: [], broadcast_games: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/db/twic') {
+        return new Response(JSON.stringify({ running: false, target: 'reference', can_use_reference: true, newest_here: 1677, newest: 1677, missing: 0, first_update: false, total: 0, weeks: [], error: null, fraction: 0, key: 0, first: 0, count: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/db/live/estimate') {
+        return new Response(JSON.stringify({ games: 90, seconds: 10 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/db/live/events') {
+        return new Response(JSON.stringify([{ id: 'ev1', name: 'Open', playing: true }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
       if (path === '/api/db/live') {
         const s = window.__liveStatus || {};
-        if (method === 'POST') Object.assign(s, { running: false, added: 3, games: 5, error: null, last_updated: Date.now() / 1000 });
+        if (method === 'POST') Object.assign(s, { events: [{ name: 'Open', added: 3, updated: 0 }], running: false, added: 3, games: 5, error: null, last_updated: Date.now() / 1000 });
         return new Response(JSON.stringify({ running: false, added: 0, games: 0, events_done: 0, events_total: 0, waiting: false, error: null, last_updated: null, ...s }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/db/live/account') {
+        const a = window.__lichess ||= { name: null, waiting: false, error: null };
+        if (method === 'POST') a.waiting = true;
+        if (method === 'DELETE') a.name = null;
+        return new Response(JSON.stringify(a), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (path === '/api/db/live/search') {
         return new Response(JSON.stringify({ total_games: 5, matched_games: 1, elapsed_ms: 0, games: [{ id: 0xF0000001, white: 'LiveW', black: 'LiveB', result: '*', moves: 9, event: 'Live Event', date: '2026.12.30', live: true }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -457,6 +475,40 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     }
   });
 
+  await test('Lichess sign-in is offered, shows the account, and signs out', async () => {
+    const pages = [];
+    const realOpen = window.open;
+    const ipc = window.ipc;
+    window.ipc = undefined;
+    window.open = url => pages.push(url);
+    const button = $('lichessSignBtn');
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+    try {
+      TalonSync.open('chesscom');
+      assert(!button.getClientRects().length, 'Shown for Chess.com');
+      TalonSync.open('lichess');
+      await wait(30);
+      assert(button.getClientRects().length && button.textContent === 'Sign in to Lichess for faster downloads', 'Not offered');
+      button.click();
+      await wait(30);
+      assert(pages.length === 1 && pages[0].endsWith('/lichess-sign-in'), `Opened ${pages}`);
+      assert($('lichessNote').textContent.includes('browser'), 'Does not say to go to the browser');
+      Object.assign(window.__lichess, { name: 'Someone', waiting: false });
+      await wait(1100);
+      assert($('lichessNote').textContent === 'Signed in to Lichess as Someone.' && button.textContent === 'Sign out', 'Account not shown');
+      const box = $('onlineImportDialog');
+      assert(box.scrollHeight <= box.clientHeight, 'The Sync window needs scrolling');
+      button.click();
+      await wait(30);
+      assert(!$('lichessNote').textContent && button.textContent.startsWith('Sign in'), 'Did not sign out');
+      assert(pages.length === 1, 'Signing out opened a page');
+    } finally {
+      window.open = realOpen;
+      window.ipc = ipc;
+      $('onlineImportDialog').close();
+    }
+  });
+
   await test('Edit Info returns untouched fields as they were, and joins the ones that changed', async () => {
     const info = { white: 'Carlsen,M', black: 'DrNykterstein', event: 'Cup', site: '?', date: '2026.??.??', round: '9.1', result: '1/2-1/2', eco: 'B90', whiteElo: '2830', blackElo: '', annotator: 'A, B' };
     TalonGameInfo.fill(info);
@@ -678,6 +730,65 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
 
     assert((await TalonLive.search('all', { white: 'Live' })).length === 1, 'Latest games missing from a full search');
     assert((await TalonLive.search('path:rep.pgn', {})).length === 0 && (await TalonLive.search('selected', {})).length === 0, 'Latest games shown in a search of chosen databases');
+  });
+
+  await test('Broadcast options: nothing downloads by itself, choices are sent, and the button stops', async () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+    const sent = method => window.__p8Requests.filter(r => r.path === '/api/db/live' && r.method === method);
+    const before = sent('POST').length;
+    window.__liveStatus = { games: 5, last_updated: 1 };
+    TalonSync.open('broadcasts'); await settle();
+    assert(sent('POST').length === before, 'Opening the Sync tab started a download');
+    const event = document.getElementById('liveEvent'), max = document.getElementById('liveMax'), button = document.getElementById('syncLiveBtn');
+    assert(event.options.length === 2, 'Events not offered');
+    event.value = 'ev1'; max.value = '500';
+    button.click(); await settle();
+    const body = sent('POST').at(-1).body;
+    assert(body.event === 'ev1' && body.max_games === 500, `Sent ${JSON.stringify(body)}`);
+    assert(/Open.*3 new/.test(document.getElementById('syncLiveEvents').textContent), 'What was downloaded is not listed');
+    window.__liveStatus = { running: true, games: 5 };
+    await TalonLive.opened(false);
+    assert(button.textContent === 'Stop' && !button.disabled && event.disabled, 'No way to stop a download');
+    button.click(); await settle();
+    assert(sent('DELETE').length === 1, 'Stop did nothing');
+    window.__liveStatus = { games: 5 };
+    await new Promise(resolve => setTimeout(resolve, 700));
+    assert(button.textContent === 'Get games', 'Button stuck after stopping');
+    document.getElementById('onlineImportDialog').close();
+    cfg.liveMax = null;
+  });
+
+  await test('Former references and broadcasts are databases of their own', async () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+    window.__others = { kept: [{ key: 77, name: 'Old Base', path: 'C:/x/db', games: 1200 }], broadcast_games: 5 };
+    window.__liveStatus = { games: 5 };
+    try {
+      switchMainView('databases', true);
+      closeDatabaseFullView();
+      await loadDatabasesWindow();
+      const cards = document.getElementById('homeDashboard') || document.getElementById('databasesView');
+      assert(/Old Base/.test(cards.textContent) && /Lichess Broadcasts/.test(cards.textContent), 'Databases missing from Home');
+      const labels = TalonDatabases.menu('kept:77').map(i => i.label || '');
+      assert(labels.some(l => /Use as Reference/.test(l)) && !labels.some(l => /Delete/.test(l)), 'Wrong menu for a former reference');
+      TalonDatabases.open('kept:77'); await settle();
+      const asked = window.__p8Requests.at(-1);
+      assert(window.__p8Requests.some(r => r.path === '/api/db/browse' && /db=77\b/.test(r.query)), `Former reference not asked for: ${JSON.stringify(asked)}`);
+      assert(document.getElementById('dbmSubTabPlayers').hidden, 'Players offered for the wrong database');
+      TalonDatabases.open('broadcasts'); await settle();
+      assert(/Lichess Broadcasts/.test(document.getElementById('dbmPreviewTitle').textContent) && /LiveW/.test(document.getElementById('dbmPreviewGames').textContent), 'Broadcast games not listed');
+      assert(document.querySelector('.active-db')?.textContent.includes('Lichess Broadcasts'), 'Tab not marked');
+      populateFilterScopes();
+      assert(document.getElementById('fScopeSelect').value === 'latest', 'Search does not start in the open database');
+      assert(TalonDatabases.rowNumber({ id: 77 * 2 ** 32 + 4 }) === 5, 'Wrong game number');
+      window.__others = { kept: [], broadcast_games: 0 };
+      await loadDatabasesWindow();
+      assert(!dbmOpenTabs.some(t => t.kind === 'other'), 'Tabs of missing databases stay open');
+    } finally {
+      window.__others = null;
+      closeDbmTab('mw:kept:77');
+      closeDbmTab('mw:broadcasts');
+      switchMainView('board');
+    }
   });
 
   await test('Dropped cloud tunnel: the page says so, then says when it is back', async () => {

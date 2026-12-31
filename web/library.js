@@ -4,7 +4,7 @@ window.TalonLibrary = (() => {
 
   // Menu labels are written with a leading symbol. Each is shown as a line icon instead.
   const MENU_ICONS = {
-    '📂': 'folder', '📁': 'folder', '👤': 'person', '👁': 'eye', '🌲': 'tree', '📌': 'pin', '✕ Unpin': 'pin',
+    '📂': 'folder', '👑': 'star', '📁': 'folder', '👤': 'person', '👁': 'eye', '🌲': 'tree', '📌': 'pin', '✕ Unpin': 'pin',
     '🗑': 'trash', '📥': 'upload', '🎯': 'target', '☁': 'cloud', '⬇': 'download', '⚙': 'gear', '⭐': 'star',
   };
   function menuHtml(label) {
@@ -35,11 +35,10 @@ window.TalonLibrary = (() => {
           ${isDefaultRef ? `<span class="home-dbc-mark is-ref" title="Default Reference Database">${icon('star')}</span>` : ''}
           ${db.isPinned ? `<span class="home-dbc-mark" title="Pinned">${icon('pin')}</span>` : ''}
         </div>
-        <div class="home-dbc-meta">${escHtml(db.gamesStr)} ${db.gamesStr === '1' ? 'game' : 'games'} · ${db.isRef ? 'reference' : dateHtml(db.modMs)}</div>
+        <div class="home-dbc-meta">${escHtml(db.gamesStr)} ${db.gamesStr === '1' ? 'game' : 'games'} · ${db.note || (db.isRef ? 'reference' : dateHtml(db.modMs))}</div>
       </div>
       <div class="home-dbc-actions">
-        <button type="button" data-act-players>Players</button>
-        <button type="button" data-act-tree>Tree</button>
+        ${db.isOther ? '' : '<button type="button" data-act-players>Players</button><button type="button" data-act-tree>Tree</button>'}
         <button type="button" data-act-hide title="${db.isHidden ? 'Unhide database' : 'Hide database (find it later under More, Hidden)'}">${icon('eye')}</button>
       </div>`;
   }

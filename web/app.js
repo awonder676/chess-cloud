@@ -26,7 +26,7 @@ let cfg = Object.assign({
   multipv: 3,
   sfMultipv: 3,
   lc0Multipv: 3,
-  sfThreads: 8,
+  sfThreads: null, // Null until someone picks a number. See sfThreadCount.
   sfHash: null,
   lc0Threads: 2,
   sfEnabled: true,
@@ -527,8 +527,8 @@ function renderBoardsBar() {
   const homeBtn = document.createElement('button');
   homeBtn.type = 'button';
   homeBtn.className = 'board-home-tab' + (onDbHome ? ' active' : '');
-  homeBtn.title = 'Return to All Databases homepage';
-  homeBtn.innerHTML = `${TalonLibrary.icon('library')}All Databases`;
+  homeBtn.title = 'Return to Home';
+  homeBtn.innerHTML = `${TalonLibrary.icon('library')}Home`;
   homeBtn.onclick = () => {
     closeDatabaseFullView();
     switchMainView('databases');
@@ -555,15 +555,18 @@ function renderBoardsBar() {
 
   for (const [dbPath, grpBoards] of grouped.entries()) {
     const isBaza = dbPath === '__baza__';
-    const grpName = isBaza ? getRefDbLabel() : dbPath.split('/').pop().replace(/\.pgn$/i, '');
+    const other = TalonDatabases.get(dbPath);
+    const isMyWork = !isBaza && !other;
+    const grpName = isBaza ? getRefDbLabel() : other?.title || dbPath.split('/').pop().replace(/\.pgn$/i, '');
+    const openTab = () => openOrFocusDbmTab(isBaza ? 'baza' : other ? 'other' : 'mywork', isBaza ? null : dbPath, grpName);
     const isViewingThisDb = !$('databasesView')?.hidden
       && $('databasesView')?.classList.contains('db-opened')
-      && (isBaza ? !dbmCurrentMyWorkPath : dbmCurrentMyWorkPath === dbPath);
+      && (isBaza ? !dbmCurrentMyWorkPath && !dbmOtherKey : (dbmCurrentMyWorkPath || dbmOtherKey) === dbPath);
     const collapsed = boardCollapsedGroups.has(dbPath);
     const wrap = document.createElement('div');
     wrap.className = 'board-tab-group';
-    wrap.style.setProperty('--grp-color', isBaza ? '#3b82f6' : boardGroupColor(grpName));
-    if (!isBaza) {
+    wrap.style.setProperty('--grp-base', isBaza ? '#3b82f6' : boardGroupColor(grpName));
+    if (isMyWork) {
       wrap.ondragover = e => {
         if (!draggedBoardTabId && !draggedMultiGameEntries?.length && !draggedDbGames?.length) return;
         e.preventDefault();
@@ -603,7 +606,7 @@ function renderBoardsBar() {
     pill.className = 'board-group-pill' + (isViewingThisDb ? ' active-db' : '');
     pill.title = isBaza
       ? `Click to open ${getRefDbLabel()}`
-      : `${dbPath} · Click to open database · Click × to close tab`;
+      : `${other?.path || dbPath} · Click to open database · Click × to close tab`;
     const pillLbl = document.createElement('span');
     pillLbl.innerHTML = renderDbIconHtml(isBaza ? 'baza' : dbPath, grpName, true)
       + escHtml((collapsed && grpBoards.length) ? `${grpName} (${grpBoards.length})` : grpName);
@@ -631,8 +634,7 @@ function renderBoardsBar() {
     pill.append(pillLbl, pillClose);
     pill.onclick = () => {
       switchMainView('databases', true);
-      if (isBaza) openOrFocusDbmTab('baza', null, getRefDbLabel());
-      else openOrFocusDbmTab('mywork', dbPath, grpName);
+      openTab();
     };
     pill.onauxclick = e => {
       if (e.button === 1) {
@@ -644,11 +646,10 @@ function renderBoardsBar() {
       const items = [
         { label: `📂 Open ${grpName} Database`, action: () => {
           switchMainView('databases');
-          if (isBaza) openOrFocusDbmTab('baza', null, getRefDbLabel());
-          else openOrFocusDbmTab('mywork', dbPath, grpName);
+          openTab();
         } },
       ];
-      if (!isBaza) {
+      if (isMyWork) {
         items.push({ label: `＋ New Board in ${grpName}`, action: () => {
           const nb = createNewBoardTab('New Game', true);
           setActiveMyWorkFile(dbPath, null);
@@ -3172,8 +3173,17 @@ function renderSessionTimer() {
   }
 }
 
+// Lc0 only takes up space where it exists: on this PC, or on the connected cloud machine.
+let lc0Installed = false;
+const lc0Shown = () => lc0Installed && cfg.lc0Visible !== false;
+
 function applyBridgeStatus(st) {
   bridgeStatus = st;
+  const hasLc0 = Boolean(st.lc0) && st.lc0.last_error !== 'not configured';
+  if (hasLc0 !== lc0Installed) {
+    lc0Installed = hasLc0;
+    syncEngineTogglesUi();
+  }
   const tag = isCloudMode() ? ' (Cloud)' : ' (Local)';
   $('sfName').textContent = (st.stockfish?.name || 'Stockfish') + tag;
   $('sfLed').className = 'led ' + (st.stockfish?.available ? (st.stockfish.running ? 'running' : 'warn') : 'err');
@@ -3376,7 +3386,7 @@ async function showCloudLinkNotice(sock) {
 function activeEngineList() {
   const list = [];
   if (cfg.sfEnabled !== false && cfg.sfVisible !== false) list.push('stockfish');
-  if (cfg.lc0Enabled !== false && cfg.lc0Visible !== false) list.push('lc0');
+  if (cfg.lc0Enabled !== false && lc0Shown()) list.push('lc0');
   return list;
 }
 
@@ -4265,11 +4275,12 @@ if ($('dbmMergeSelBtn')) {
 }
 
 let dbmCurrentMyWorkPath = null;
+let dbmOtherKey = null; // The TalonDatabases entry on screen, if it is one of those.
 let dbmCurrentMyWorkGames = [];
 let dbmFocusPane = 'dblist';
 
 // --- Firefox-Style Grouped Database Tabs ---
-const dbmOpenTabs = []; // { id, kind: 'baza'|'mywork', group: 'Reference'|'MyWork', label, path }
+const dbmOpenTabs = []; // { id, kind: 'baza'|'mywork'|'other', group: 'Reference'|'MyWork', label, path }
 let dbmActiveTabId = '__home__';
 const dbmCollapsedGroups = new Set();
 
@@ -4279,7 +4290,7 @@ function renderDbmTabsBar() {
 
 function openOrFocusDbmTab(kind, path, label) {
   const id = kind === 'baza' ? 'baza' : `mw:${path}`;
-  const group = kind === 'baza' ? 'Reference' : 'MyWork';
+  const group = kind === 'baza' ? 'Reference' : kind === 'other' ? 'Other' : 'MyWork';
   if (!dbmOpenTabs.some(t => t.id === id)) {
     dbmOpenTabs.push({ id, kind, group, label, path });
   }
@@ -4297,13 +4308,16 @@ function activateDbmTab(id) {
     return;
   }
   dbmActiveTabId = tab.id;
+  const isOther = tab.kind === 'other';
+  dbmOtherKey = isOther ? tab.path : null;
+  dbmCurrentMyWorkPath = tab.kind === 'mywork' ? tab.path : null;
   openDatabaseFullView();
   renderDbmTabsBar();
-  if (tab.kind === 'baza') {
-    dbmCurrentMyWorkPath = null;
+  $('dbmSubTabPlayers').hidden = isOther;
+  if (isOther && dbmActiveSubTab === 'players') switchDbmSubTab('games');
+  if (tab.kind === 'baza' || isOther) {
     loadBazaPreview();
   } else {
-    dbmCurrentMyWorkPath = tab.path;
     loadMyWorkDatabasePreview(tab.path, true);
   }
   if (typeof dbmActiveSubTab !== 'undefined' && dbmActiveSubTab === 'players' && typeof loadDbmPlayersList === 'function') {
@@ -4583,7 +4597,7 @@ function makeDbmGameRow(g, isMyWorkPath, tbody) {
   const tr = document.createElement('tr');
   tr.style.height = `${DBM_ROW_H}px`;
   const mwPath = isMyWorkPath || g._myworkPath || null;
-  const num = mwPath ? ((g.index ?? 0) + 1) : g.live ? 'New' : ((g.id ?? 0) + 1);
+  const num = mwPath ? ((g.index ?? 0) + 1) : TalonDatabases.rowNumber(g);
   const rowKey = mwPath ? `${mwPath}#${g.index}` : `baza#${g.id}`;
   if (dbmVirtState.activeKey === rowKey) tr.classList.add('active-row');
   const vcs = g.vcs || (g.pgn ? summarizePgnVcs(g.pgn).vcs : '');
@@ -4896,6 +4910,7 @@ function filterAndRenderMyWorkGames(fullView = false) {
 async function loadMyWorkDatabasePreview(relPath, fullView = false, forceReload = false) {
   const seq = ++dbmPreviewSeq;
   dbmCurrentMyWorkPath = relPath;
+  dbmOtherKey = null;
   if (!forceReload && myWorkGamesCache.has(relPath)) {
     dbmCurrentMyWorkGames = myWorkGamesCache.get(relPath);
     putMyWorkGamesCache(relPath, dbmCurrentMyWorkGames);
@@ -4973,6 +4988,7 @@ if ($('dbmNewDbBtn')) {
 }
 
 const dbmSelectedDbs = new Set();
+let syncDbListChecks = () => {}; // Updates the buttons for the checked rows of the list.
 let dbmAllMyWorkPaths = [];
 
 function toggleHideDatabases(dbKeys, forceHide = null) {
@@ -4996,12 +5012,12 @@ function toggleHideDatabases(dbKeys, forceHide = null) {
   writeJSON(STORAGE_CFG, cfg);
   if (hidCount > 0) {
     const label = hidCount === 1
-      ? `"${keys[0] === 'baza' ? getRefDbShortLabel() : keys[0].split('/').pop().replace(/\.pgn$/i, '')}"`
+      ? `"${TalonDatabases.get(keys[0])?.title || (keys[0] === 'baza' ? getRefDbShortLabel() : keys[0]).split('/').pop().replace(/\.pgn$/i, '')}"`
       : `${hidCount} databases`;
     toast(`Hidden ${label} (view anytime under More, Hidden)`);
   } else if (unhidCount > 0) {
     const label = unhidCount === 1
-      ? `"${keys[0] === 'baza' ? getRefDbShortLabel() : keys[0].split('/').pop().replace(/\.pgn$/i, '')}"`
+      ? `"${TalonDatabases.get(keys[0])?.title || (keys[0] === 'baza' ? getRefDbShortLabel() : keys[0]).split('/').pop().replace(/\.pgn$/i, '')}"`
       : `${unhidCount} databases`;
     toast(`Unhid ${label}`);
   }
@@ -5024,7 +5040,7 @@ async function deleteStarterDb() {
 }
 
 async function trashDatabases(dbKeys, labelOverride = null) {
-  const keys = (Array.isArray(dbKeys) ? dbKeys : [dbKeys]).filter(k => k && k !== 'baza');
+  const keys = (Array.isArray(dbKeys) ? dbKeys : [dbKeys]).filter(k => k && k !== 'baza' && !TalonDatabases.has(k));
   if (!keys.length) {
     toast('No MyWork PGN databases selected to delete');
     return;
@@ -5208,7 +5224,7 @@ async function loadDatabasesWindow() {
   const listEl = $('dbmDbList');
   const request = ++dbmLoadGeneration;
   const [status, tree] = await Promise.all([
-    bridgeFetch('/api/db/status').catch(() => null),
+    bridgeFetch('/api/db/status').catch(() => null).then(async s => { await TalonDatabases.load(s); return s; }),
     bridgeFetch('/api/mywork/tree').catch(() => null),
   ]);
   if (request !== dbmLoadGeneration || $('databasesView').hidden) return;
@@ -5250,15 +5266,19 @@ async function loadDatabasesWindow() {
     cachedDbCatalog.refCount = refCount;
   }
   const hiddenSet = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
-  const hiddenCount = mwFiles.filter(f => hiddenSet.has(f.path)).length + (hasRefIndex && hiddenSet.has('baza') ? 1 : 0);
-  const pinnedList = (Array.isArray(cfg.pinnedDbs) ? cfg.pinnedDbs : []).filter(k => (k === 'baza' && hasRefIndex) || mwByPath.has(k));
+  const hiddenCount = mwFiles.filter(f => hiddenSet.has(f.path)).length + (hasRefIndex && hiddenSet.has('baza') ? 1 : 0)
+    + TalonDatabases.all().filter(db => hiddenSet.has(db.key)).length;
+  const isKnown = k => (k === 'baza' && hasRefIndex) || mwByPath.has(k) || TalonDatabases.has(k);
+  const pinnedList = (Array.isArray(cfg.pinnedDbs) ? cfg.pinnedDbs : []).filter(isKnown);
   const pinnedSet = new Set(pinnedList);
-  const recentDbs = (Array.isArray(cfg.recentDbs) ? cfg.recentDbs : []).filter(x => x && ((x.key === 'baza' && hasRefIndex) || mwByPath.has(x.key)));
+  const recentDbs = (Array.isArray(cfg.recentDbs) ? cfg.recentDbs : []).filter(x => x && isKnown(x.key));
   const recentGames = Array.isArray(cfg.recentGames) ? cfg.recentGames : [];
 
   const openDbByKey = (dbKey) => {
     if (dbKey === 'baza') {
       openOrFocusDbmTab('baza', null, refTitle);
+    } else if (TalonDatabases.has(dbKey)) {
+      TalonDatabases.open(dbKey);
     } else {
       const f = mwByPath.get(dbKey);
       const label = f ? f.name.replace(/\.pgn$/i, '') : dbKey.split('/').pop().replace(/\.pgn$/i, '');
@@ -5267,6 +5287,7 @@ async function loadDatabasesWindow() {
   };
   const labelForDbKey = (dbKey) => {
     if (dbKey === 'baza') return refTitle;
+    if (TalonDatabases.has(dbKey)) return TalonDatabases.get(dbKey).title;
     const f = mwByPath.get(dbKey);
     return f ? f.name.replace(/\.pgn$/i, '') : dbKey.split('/').pop().replace(/\.pgn$/i, '');
   };
@@ -5310,7 +5331,8 @@ async function loadDatabasesWindow() {
   };
 
   // 1. LIBRARY
-  mkSide(TalonLibrary.icon('library'), 'All Databases', 'baza', mwFiles.length + (hasRefIndex && !hiddenSet.has('baza') ? 1 : 0));
+  mkSide(TalonLibrary.icon('library'), 'Home', 'baza', mwFiles.length + (hasRefIndex && !hiddenSet.has('baza') ? 1 : 0)
+    + TalonDatabases.all().filter(db => !hiddenSet.has(db.key)).length);
   mkSide(TalonLibrary.icon('clock'), 'Recent Games', 'recent-games', recentGames.length);
 
   // 2. PINNED (Windows Quick Access / Library pins)
@@ -5637,7 +5659,7 @@ async function loadDatabasesWindow() {
     }
     const bulkDelBtn = $('dbmBulkDeleteBtn');
     if (bulkDelBtn) {
-      const trashable = [...dbmSelectedDbs].filter(k => k !== 'baza');
+      const trashable = [...dbmSelectedDbs].filter(k => k !== 'baza' && !TalonDatabases.has(k));
       bulkDelBtn.hidden = !canBulk || trashable.length === 0;
       if (trashable.length > 0) {
         bulkDelBtn.innerHTML = `${TalonLibrary.icon('trash')}Delete (${trashable.length})`;
@@ -5645,6 +5667,7 @@ async function loadDatabasesWindow() {
       }
     }
   };
+  syncDbListChecks = syncSelectAllCb;
   if ($('dbmSelectAllDbs')) {
     $('dbmSelectAllDbs').onchange = () => {
       const want = $('dbmSelectAllDbs').checked;
@@ -5679,12 +5702,14 @@ async function loadDatabasesWindow() {
       syncSelectAllCb();
     };
     tr.onclick = () => {
+      if (Date.now() - homeLastMarqueeEndTs < 150) return;
       dbmFocusPane = 'dblist';
       for (const r of listEl.querySelectorAll('tr')) r.classList.remove('active-row');
       tr.classList.add('active-row');
       onSelect();
     };
     tr.oncontextmenu = e => {
+      if (TalonDatabases.has(dbKey)) return showContextMenu(e, TalonDatabases.menu(dbKey));
       const toggleHide = () => {
         const list = new Set(Array.isArray(cfg.hiddenDbs) ? cfg.hiddenDbs : []);
         if (list.has(dbKey)) list.delete(dbKey);
@@ -5778,6 +5803,13 @@ async function loadDatabasesWindow() {
     autoLoaded = true;
   }
 
+  const others = TalonDatabases.all().filter(db => dbmActiveSource === 'hidden' ? hiddenSet.has(db.key)
+    : !hiddenSet.has(db.key) && (dbmActiveSource === 'baza' || (dbmActiveSource === 'ref' && db.id)));
+  for (const db of others) {
+    addDbRow(db.key, db.title, db.games.toLocaleString(), '—', '—', '—', 'TALON', db.path,
+      () => { dbmCurrentMyWorkPath = null; }, () => TalonDatabases.open(db.key));
+  }
+
   const baseMw = mwFiles.filter(f => {
     if (dbmActiveSource === 'hidden') return hiddenSet.has(f.path);
     if (hiddenSet.has(f.path)) return false;
@@ -5822,7 +5854,7 @@ async function loadDatabasesWindow() {
       autoLoaded = true;
     }
   }
-  if (!showBaza && !filteredMw.length) {
+  if (!showBaza && !others.length && !filteredMw.length) {
     const emptyMsg = dbmActiveSource === 'ref'
       ? 'No local reference database attached yet. Index a ChessBase (.cbh/.2cbh) or PGN database with chess-cloud-cli to enable instant reference lookups.'
       : dbmActiveSource === 'hidden'
@@ -5848,6 +5880,21 @@ async function loadDatabasesWindow() {
         isPinned: pinnedSet.has('baza'),
         isHidden: hiddenSet.has('baza'),
         onOpen: () => openOrFocusDbmTab('baza', null, refTitle),
+      });
+    }
+    for (const db of others) {
+      dashDbs.push({
+        key: db.key,
+        title: db.title,
+        games: db.games,
+        gamesStr: db.games.toLocaleString(),
+        sizeStr: '—',
+        fmt: 'TALON',
+        isOther: true,
+        note: db.id && !db.twic ? 'former reference' : 'from Sync',
+        isPinned: pinnedSet.has(db.key),
+        isHidden: hiddenSet.has(db.key),
+        onOpen: () => TalonDatabases.open(db.key),
       });
     }
     for (const f of filteredMw) {
@@ -5886,6 +5933,7 @@ async function loadDatabasesWindow() {
 }
 
 async function loadBazaPreview() {
+  if (dbmOtherKey) return TalonDatabases.preview(dbmOtherKey);
   const seq = ++dbmPreviewSeq;
   dbmCurrentMyWorkPath = null;
   const player = $('dbmSearchPlayer')?.value.trim() || '';
@@ -6410,17 +6458,18 @@ function renderSetupBoard() {
   el.replaceChildren(frag);
 }
 
-function populateFilterScopes() {
+function populateFilterScopes(wanted = '') {
   const opened = !$('databasesView').hidden && $('databasesView').classList.contains('db-opened');
   const hasRef = Boolean(cachedDbCatalog?.hasRefIndex);
-  const opts = [new Option('My Work (' + dbmAllMyWorkPaths.length + ' PGNs)', 'all-mywork'), new Option('Latest games', 'latest')];
+  const opts = [new Option('My Work (' + dbmAllMyWorkPaths.length + ' PGNs)', 'all-mywork'), new Option('Lichess Broadcasts', 'latest')];
   if (hasRef) {
     opts.push(new Option('Reference · ' + getRefDbLabel(), 'baza'));
     opts.push(new Option('All databases including reference', 'all'));
   }
+  opts.push(...TalonDatabases.scopes());
   if (dbmSelectedDbs.size) opts.push(new Option('Selected databases (' + dbmSelectedDbs.size + ')', 'selected'));
   for (const path of dbmAllMyWorkPaths) opts.push(new Option(path, 'path:' + path));
-  const selected = opened ? (dbmCurrentMyWorkPath ? 'path:' + dbmCurrentMyWorkPath : 'baza')
+  const selected = wanted ? wanted : opened ? (dbmCurrentMyWorkPath ? 'path:' + dbmCurrentMyWorkPath : dbmOtherKey ? TalonDatabases.scopeOf(dbmOtherKey) : 'baza')
     : dbmSelectedDbs.size ? 'selected' : 'all-mywork';
   const select = $('fScopeSelect');
   select.replaceChildren(...opts);
@@ -6461,7 +6510,7 @@ async function fetchMyWorkGamesForPath(relPath, signal) {
   return games;
 }
 
-async function openFilterDialog(player = '') {
+async function openFilterDialog(player = '', scope = '') {
   if (typeof player !== 'string') player = '';
   if ($('filterDialog').open) return;
   $('filterError').textContent = '';
@@ -6471,7 +6520,7 @@ async function openFilterDialog(player = '') {
     if ($('filterDialog').open) return;
     dbmAllMyWorkPaths = catalog.mwFiles.map(file => file.path);
   }
-  populateFilterScopes();
+  populateFilterScopes(scope);
   $('fWhite').value = player || activeDbFilter.white || '';
   $('fIgnoreColors').checked = !!player || !!activeDbFilter.ignoreColors;
   $('fBlack').value = player ? '' : activeDbFilter.black || '';
@@ -6568,11 +6617,16 @@ $('filterForm').onsubmit = async e => {
   const status = $('filterError');
   try {
     const selectedKeys = new Set(dbmSelectedDbs);
-    const wantBaza = scope === 'baza' || scope === 'all' || (scope === 'selected' && selectedKeys.has('baza'));
-    const mwPaths = singlePath ? [singlePath] : scope === 'baza' || scope === 'latest' ? [] : scope === 'selected'
-      ? [...selectedKeys].filter(k => k !== 'baza')
+    const inScope = key => scope === key || (scope === 'selected' && selectedKeys.has(key));
+    // The reference is 0, and each former one has its own number.
+    const refs = TalonDatabases.all().filter(db => db.id && inScope(db.key)).map(db => db.id);
+    if (scope === 'all' || inScope('baza')) refs.unshift(0);
+    const wantBaza = refs.length > 0;
+    const liveScope = inScope('broadcasts') ? 'latest' : scope;
+    const mwPaths = singlePath ? [singlePath] : scope === 'baza' || scope === 'latest' || TalonDatabases.has(scope) ? [] : scope === 'selected'
+      ? [...selectedKeys].filter(k => k !== 'baza' && !TalonDatabases.has(k))
       : dbmAllMyWorkPaths.slice();
-    if (!mwPaths.length && !wantBaza && scope !== 'latest' && scope !== 'all-mywork') {
+    if (!mwPaths.length && !wantBaza && liveScope !== 'latest' && scope !== 'all-mywork') {
       status.textContent = 'No PGNs in this scope. Choose another database or import a PGN.';
       return;
     }
@@ -6584,6 +6638,7 @@ $('filterForm').onsubmit = async e => {
       $('dbmSearchPlayer').value = '';
       $('dbmSearchEvent').value = '';
       dbmCurrentMyWorkPath = singleMwPath;
+      dbmOtherKey = null;
       dbmCurrentMyWorkGames = singleMwPath ? myWorkGamesCache.get(singleMwPath) || [] : [];
       dbmActiveTabId = '__results__';
       openDatabaseFullView();
@@ -6596,7 +6651,7 @@ $('filterForm').onsubmit = async e => {
       if (!fen) { $('filterError').textContent = 'Enter a FEN or set up a position.'; return; }
       try {
 
-        const rows = await TalonLive.search(scope, { fen, minElo: Number($('fMinElo').value) || 0 }, request.signal);
+        const rows = await TalonLive.search(liveScope, { fen, minElo: Number($('fMinElo').value) || 0 }, request.signal);
         let totalBaza = 0;
         let bazaMs = 0;
 
@@ -6622,23 +6677,24 @@ $('filterForm').onsubmit = async e => {
           }
         }
 
-        if (wantBaza) {
+        for (const db of refs) {
           const q = new URLSearchParams({
             fen,
             min_elo: String(Number($('fMinElo').value) || 0),
             exclude: 'fics',
             limit: '80',
             live: 'false',
+            db,
           });
           const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`, { signal: request.signal });
-          totalBaza = data.matched_games || 0;
-          bazaMs = data.elapsed_ms || 0;
+          totalBaza += data.matched_games || 0;
+          bazaMs += data.elapsed_ms || 0;
           for (const g of (data.games || [])) rows.push(g);
         }
 
         if (request.signal.aborted || !dialog.open) return;
         const scopeLabel = choice.text;
-        const extra = wantBaza ? ` · ${getRefDbShortLabel()} ${totalBaza.toLocaleString()} (${bazaMs.toFixed(1)}ms)` : '';
+        const extra = wantBaza ? ` · ${TalonDatabases.get(scope)?.title || getRefDbShortLabel()} ${totalBaza.toLocaleString()} (${bazaMs.toFixed(1)}ms)` : '';
         openResultsPane(`Position Search [${scopeLabel}]: ${rows.length.toLocaleString()} game${rows.length === 1 ? '' : 's'}${extra}`, rows, singlePath);
         toast(`Found ${rows.length.toLocaleString()} matching game${rows.length === 1 ? '' : 's'} in ${scopeLabel}`);
       } catch (err) {
@@ -6661,7 +6717,7 @@ $('filterForm').onsubmit = async e => {
     };
 
     try {
-      const rows = await TalonLive.search(scope, filter, request.signal);
+      const rows = await TalonLive.search(liveScope, filter, request.signal);
       let referenceTotal = 0;
       let referenceShown = 0;
       let completed = 0;
@@ -6680,13 +6736,14 @@ $('filterForm').onsubmit = async e => {
         }
       }
 
-      if (wantBaza) {
+      for (const db of refs) {
         if (request.signal.aborted) return;
         status.textContent = 'Searching reference database…';
         const q = new URLSearchParams({
           limit: '200',
           min_elo: String(filter.minElo || 0),
           sort: filter.sort || 'relevance',
+          db,
         });
         if (filter.ignoreColors) q.set('ignore_colors', 'true');
         if (filter.white) q.set('white', filter.white);
@@ -6697,8 +6754,9 @@ $('filterForm').onsubmit = async e => {
         if (filter.minYear) q.set('min_year', String(filter.minYear));
         if (filter.maxYear) q.set('max_year', String(filter.maxYear));
         const data = await bridgeFetch(`/api/db/browse?${q.toString()}`, { signal: request.signal });
-        referenceShown = data.games?.length || 0;
-        referenceTotal = data.matched_games ?? referenceShown;
+        const shown = data.games?.length || 0;
+        referenceShown += shown;
+        referenceTotal += data.matched_games ?? shown;
         for (const g of (data.games || [])) rows.push(g);
       }
 
@@ -7831,7 +7889,7 @@ function syncEngineTogglesUi() {
   const sfOn = cfg.sfEnabled !== false;
   const lc0On = cfg.lc0Enabled !== false;
   const sfVis = cfg.sfVisible !== false;
-  const lc0Vis = cfg.lc0Visible !== false;
+  const lc0Vis = lc0Shown();
 
   if ($('sfPane')) $('sfPane').hidden = !sfVis;
   if ($('lc0Pane')) $('lc0Pane').hidden = !lc0Vis;
@@ -7953,7 +8011,7 @@ function openEngineParams(engineId) {
   $('sfParamsFields').hidden = !isSf;
   $('lc0ParamsFields').hidden = isSf;
   if (isSf) {
-    $('pSfThreads').value = cfg.sfThreads || 8;
+    $('pSfThreads').value = sfThreadCount();
     const effHash = cfg.sfHash || effectiveDefaultSfHashMb();
     _engParamsInitialHash = effHash;
     $('pSfHash').value = effHash;
@@ -7968,8 +8026,11 @@ $('sfParamsBtn').onclick = () => openEngineParams('stockfish');
 $('lc0ParamsBtn').onclick = () => openEngineParams('lc0');
 
 // Quick 1-click Stockfish CPU thread picker popover
+let defaultSfThreads = 0; // What the engine starts with. Known once its profile is read.
+const sfThreadCount = () => Number(cfg.sfThreads) || defaultSfThreads || 4;
 function updateSfCpuBtnLabel() {
-  if ($('sfCpuBtn')) $('sfCpuBtn').textContent = `${cfg.sfThreads || 8} CPUs`;
+  const known = cfg.sfThreads || defaultSfThreads;
+  if ($('sfCpuBtn')) $('sfCpuBtn').textContent = known ? `${known} CPU${known === 1 ? '' : 's'}` : 'CPUs';
 }
 updateSfCpuBtnLabel();
 
@@ -8006,13 +8067,13 @@ if ($('sfCpuBtn')) {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = String(p);
-      if (Number(cfg.sfThreads) === p) b.classList.add('active');
+      if (sfThreadCount() === p) b.classList.add('active');
       b.onclick = () => setStockfishThreads(p);
       grid.append(b);
     }
     const form = document.createElement('form');
     form.className = 'cpu-pop-custom';
-    form.innerHTML = `<input type="number" min="1" max="512" value="${cfg.sfThreads || 8}" placeholder="Threads"><button type="submit">Set</button>`;
+    form.innerHTML = `<input type="number" min="1" max="512" value="${sfThreadCount()}" placeholder="Threads"><button type="submit">Set</button>`;
     form.onsubmit = ev => {
       ev.preventDefault();
       setStockfishThreads(form.querySelector('input').value);
@@ -10219,11 +10280,11 @@ async function startCompareMode() {
         fen: compareState.baseFen,
         moves: [],
         multipv: 3,
-        total_threads: cfg.sfThreads || 8,
+        total_threads: sfThreadCount(),
         search_id: cSid,
       }),
     });
-    compareState.threadsEach = res.threads_each || Math.max(1, Math.floor((cfg.sfThreads || 8) / 2));
+    compareState.threadsEach = res.threads_each || Math.max(1, Math.floor(sfThreadCount() / 2));
     await ensureBoardAStockfishRunning();
     syncCompareLinkUi();
     toast(`Twin-Board Compare (${compareState.threadsEach} CPUs each)`);
@@ -11490,18 +11551,38 @@ let homeLayoutAViewMode = cfg.homeViewMode === 'list' ? 'list' : 'grid';
 let homeSelectedCardKeys = new Set();
 let homeShowAllCards = false;
 let homeLastMarqueeEndTs = 0;
+let syncHomeCards = () => {};
 const HOME_CARD_LIMIT = 24;
 
-function attachHomeCardMarquee(gridEl, onSync) {
+// What a drag box selects: the cards, or the rows of the list.
+const CARD_BOX = {
+  items: '.home-db-card[data-db-key]',
+  key: card => card.dataset.dbKey,
+  get: () => homeSelectedCardKeys,
+  set: keys => { homeSelectedCardKeys = keys; },
+};
+const ROW_BOX = {
+  items: '#dbmDbList tr:has(.db-select-check)',
+  key: row => row.querySelector('.db-select-check').dataset.dbKey,
+  get: () => dbmSelectedDbs,
+  set: keys => {
+    dbmSelectedDbs.clear();
+    for (const key of keys) dbmSelectedDbs.add(key);
+  },
+};
+
+function attachHomeCardMarquee(gridEl, onSync, target = CARD_BOX) {
   if (!gridEl || gridEl.dataset.marqueeWired) return;
   gridEl.dataset.marqueeWired = '1';
   gridEl.addEventListener('mousedown', e => {
     if (e.button !== 0) return;
-    if (e.target.closest('button, input, select, a')) return;
+    if (e.target.closest('button, input, select, a, thead, summary, .home-bulk-bar')) return;
+    if (!gridEl.querySelector(target.items)) return;
+    if (e.target === gridEl && e.offsetX >= gridEl.clientWidth) return; // The scroll bar
     const startX = e.clientX;
     const startY = e.clientY;
     const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-    const baseSelection = additive ? new Set(homeSelectedCardKeys) : new Set();
+    const baseSelection = additive ? new Set(target.get()) : new Set();
     let box = null;
     let dragging = false;
 
@@ -11512,6 +11593,8 @@ function attachHomeCardMarquee(gridEl, onSync) {
         dragging = true;
         box = document.createElement('div');
         box.className = 'home-marquee-box';
+        document.body.classList.add('marquee-dragging');
+        getSelection().removeAllRanges();
         document.body.append(box);
       }
       if (!dragging || !box) return;
@@ -11526,12 +11609,12 @@ function attachHomeCardMarquee(gridEl, onSync) {
       box.style.height = `${bottom - top}px`;
 
       const next = new Set(baseSelection);
-      for (const card of gridEl.querySelectorAll('.home-db-card[data-db-key]')) {
-        const r = card.getBoundingClientRect();
+      for (const item of gridEl.querySelectorAll(target.items)) {
+        const r = item.getBoundingClientRect();
         const hit = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
-        if (hit) next.add(card.dataset.dbKey);
+        if (hit) next.add(target.key(item));
       }
-      homeSelectedCardKeys = next;
+      target.set(next);
       onSync();
     };
 
@@ -11539,11 +11622,12 @@ function attachHomeCardMarquee(gridEl, onSync) {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       if (box) box.remove();
+      document.body.classList.remove('marquee-dragging');
       if (dragging) {
         homeLastMarqueeEndTs = Date.now();
         onSync();
-      } else if (!additive && !e.target.closest('.home-db-card') && homeSelectedCardKeys.size > 0) {
-        homeSelectedCardKeys.clear();
+      } else if (!additive && !e.target.closest(target.items) && target.get().size > 0) {
+        target.set(new Set());
         onSync();
       }
     };
@@ -11552,6 +11636,11 @@ function attachHomeCardMarquee(gridEl, onSync) {
     window.addEventListener('mouseup', onUp);
   });
 }
+
+attachHomeCardMarquee($('dbmListWrap'), () => {
+  for (const cb of document.querySelectorAll('#dbmDbList .db-select-check')) cb.checked = dbmSelectedDbs.has(cb.dataset.dbKey);
+  syncDbListChecks();
+}, ROW_BOX);
 
 function buildHomeBulkBar(getVisibleKeys, onSync) {
   const bar = document.createElement('div');
@@ -11564,7 +11653,7 @@ function buildHomeBulkBar(getVisibleKeys, onSync) {
     if (n === 0) return;
     const isHiddenView = dbmActiveSource === 'hidden';
     const selKeys = [...homeSelectedCardKeys];
-    const trashableCount = selKeys.filter(k => k !== 'baza').length;
+    const trashableCount = selKeys.filter(k => k !== 'baza' && !TalonDatabases.has(k)).length;
     bar.innerHTML = `
       <span class="home-bulk-count"><b>${n}</b> selected</span>
       <button type="button" class="outline-btn" data-bh-hide>${TalonLibrary.icon('eye')}${isHiddenView ? 'Unhide' : 'Hide'} (${n})</button>
@@ -11827,12 +11916,12 @@ function renderHomeDashboard(ctx) {
       e.stopPropagation();
       toggleHideDatabases([db.key], !db.isHidden);
     };
-    card.querySelector('[data-act-players]').onclick = e => {
+    if (!db.isOther) card.querySelector('[data-act-players]').onclick = e => {
       e.stopPropagation();
       db.onOpen();
       switchDbmSubTab('players');
     };
-    card.querySelector('[data-act-tree]').onclick = e => {
+    if (!db.isOther) card.querySelector('[data-act-tree]').onclick = e => {
       e.stopPropagation();
       openTempRefTreeBoard(db.key, db.title);
     };
@@ -11844,10 +11933,11 @@ function renderHomeDashboard(ctx) {
         const isHiddenView = dbmActiveSource === 'hidden';
         items.push(
           { label: isHiddenView ? `👁 Unhide ${selKeys.length} Selected Databases` : `👁 Hide ${selKeys.length} Selected Databases`, action: () => { homeSelectedCardKeys.clear(); toggleHideDatabases(selKeys, !isHiddenView); } },
-          { label: `🗑 Delete ${selKeys.filter(k => k !== 'baza').length} Selected PGNs (Recently Deleted)`, danger: true, action: () => trashDatabases(selKeys) },
+          { label: `🗑 Delete ${selKeys.filter(k => k !== 'baza' && !TalonDatabases.has(k)).length} Selected PGNs (Recently Deleted)`, danger: true, action: () => trashDatabases(selKeys) },
           'sep',
         );
       }
+      if (db.isOther) return showContextMenu(e, [...items, ...TalonDatabases.menu(db.key)]);
       items.push(
         { label: `📂 Open ${db.title}`, action: db.onOpen },
         { label: `👤 Browse Players & Prepare`, action: () => { db.onOpen(); switchDbmSubTab('players'); } },
@@ -12000,7 +12090,9 @@ function renderHomeDashboard(ctx) {
     syncSelA();
   };
   window.__rerenderHomeGrid = renderGrid;
-  attachHomeCardMarquee(grid, syncSelA);
+  // The whole page area takes the drag, not only the cards.
+  syncHomeCards = syncSelA;
+  attachHomeCardMarquee(dash, () => syncHomeCards());
   renderGrid();
   dbSec.append(grid, moreRow);
   frag.append(dbSec);

@@ -1,4 +1,5 @@
 use crate::host_keys::{self, HostKey, Trust};
+use crate::key_store;
 use crate::tunnel_watch::LinkNotice;
 use anyhow::{anyhow, Context, Result};
 use chess_cloud_core::{VastInstance, VastOffer};
@@ -470,13 +471,8 @@ pub fn load_api_key(env_key: Option<&str>, mywork_dir: &Path) -> Option<String> 
             return Some(t.to_string());
         }
     }
-    let path = api_key_file_path(mywork_dir);
-    let text = std::fs::read_to_string(path).ok()?;
-    if let Some(sealed) = text.trim().strip_prefix(key_store::PREFIX) {
-        // None if another person or PC saved it. Talon then asks for the key.
-        return key_store::open(sealed);
-    }
-    Some(text.trim().to_string()).filter(|s| !s.is_empty())
+    // None if another person or PC saved it. Talon then asks for the key.
+    key_store::load(&api_key_file_path(mywork_dir))
 }
 
 /// Encrypts a key that an earlier version saved as plain text.
@@ -492,86 +488,12 @@ pub fn protect_saved_api_key(mywork_dir: &Path) {
 
 pub fn save_api_key(mywork_dir: &Path, key: &str) -> Result<()> {
     let path = api_key_file_path(mywork_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let trimmed = key.trim();
     if trimmed.is_empty() {
         let _ = std::fs::remove_file(&path);
-    } else {
-        // Replaces the old file only once the new one reads back correctly.
-        let tmp = path.with_extension("tmp");
-        let text = key_store::seal(trimmed).context("Windows could not encrypt the key")?;
-        let written = std::fs::write(&tmp, text).map_err(anyhow::Error::from).and_then(|()| {
-            let back = std::fs::read_to_string(&tmp)?;
-            let back = match back.strip_prefix(key_store::PREFIX) {
-                Some(sealed) => key_store::open(sealed),
-                None => Some(back),
-            };
-            anyhow::ensure!(back.as_deref() == Some(trimmed), "the saved key did not read back");
-            Ok(std::fs::rename(&tmp, &path)?)
-        });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        written?;
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Encrypts with Windows' own protection (DPAPI). Only the same Windows account can decrypt it.
-#[cfg(windows)]
-mod key_store {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
-
-    pub const PREFIX: &str = "dpapi:";
-
-    fn run(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
-        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
-        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-        let quiet = CRYPTPROTECT_UI_FORBIDDEN;
-        unsafe {
-            let ok = if encrypt {
-                CryptProtectData(&input, null(), null(), null(), null(), quiet, &mut out)
-            } else {
-                CryptUnprotectData(&input, null_mut(), null(), null(), null(), quiet, &mut out)
-            };
-            if ok == 0 {
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-            LocalFree(out.pbData.cast());
-            Some(bytes)
-        }
-    }
-
-    pub fn seal(key: &str) -> Option<String> {
-        let bytes = run(key.as_bytes(), true)?;
-        Some(PREFIX.to_string() + &bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-    }
-
-    pub fn open(sealed: &str) -> Option<String> {
-        let bytes: Option<Vec<u8>> = (0..sealed.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(sealed.get(i..i + 2)?, 16).ok())
-            .collect();
-        String::from_utf8(run(&bytes?, false)?).ok()
-    }
-}
-
-/// Other systems have no such protection built in, so the key stays plain text there.
-#[cfg(not(windows))]
-mod key_store {
-    pub const PREFIX: &str = "dpapi:";
-
-    pub fn seal(key: &str) -> Option<String> {
-        Some(key.to_string())
-    }
-
-    pub fn open(_: &str) -> Option<String> {
-        None
-    }
+    key_store::save(&path, trimmed)
 }
 
 pub fn mask_api_key(key: &str) -> String {

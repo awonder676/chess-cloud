@@ -1,8 +1,9 @@
+use crate::kept_dbs;
 use crate::mywork::MyWorkIndex;
 use anyhow::{anyhow, Result};
 use chess_cloud_db::{
     build_from_cbh_with_progress, export_cbh_to_pgn_safe, import_pgn_file_cancellable,
-    import_pgn_to_mywork_safe, BuildOptions, ConflictPolicy, DbReader, MigrationItemReport,
+    import_pgn_to_mywork_safe, read_pgn_as_utf8, BuildOptions, ConflictPolicy, DbReader, MigrationItemReport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -44,21 +45,14 @@ fn default_true() -> bool {
     true
 }
 
-fn count_pgn_games_up_to_two(path: &Path) -> usize {
-    let Ok(f) = std::fs::File::open(path) else {
-        return 0;
-    };
-    let reader = std::io::BufReader::new(f);
-    let mut count = 0usize;
-    for line in std::io::BufRead::lines(reader).map_while(Result::ok) {
-        if line.trim_start().starts_with("[Event ") {
-            count += 1;
-            if count >= 2 {
-                break;
-            }
-        }
+/// The text of a PGN file that holds one game. `None` for a database of several games.
+fn read_single_game(path: &Path) -> Result<Option<String>> {
+    const LARGEST: u64 = 1 << 20;
+    if std::fs::metadata(path)?.len() > LARGEST {
+        return Ok(None);
     }
-    count
+    let text = read_pgn_as_utf8(path)?;
+    Ok((crate::mywork::split_pgn_games(&text).len() == 1).then_some(text))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,28 +97,37 @@ pub struct ImportJobManager {
     seq: AtomicU64,
 }
 
+/// Where a new reference database goes. It never takes the place of another database, whatever the
+/// policy, and never of a folder that holds something else.
 fn resolve_ref_db_dir(desired: &Path, policy: ConflictPolicy) -> Result<Option<PathBuf>> {
-    if !desired.join("meta.json").is_file() {
+    let is_free = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(mut files) => files.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if is_free(desired) {
         return Ok(Some(desired.to_path_buf()));
     }
-    match policy {
-        ConflictPolicy::Skip => Ok(None),
-        ConflictPolicy::Overwrite => Ok(Some(desired.to_path_buf())),
-        ConflictPolicy::Rename => {
-            let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-            let name = desired
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("db");
-            for n in 2..=9999u32 {
-                let cand = parent.join(format!("{name} (imported {n})"));
-                if !cand.exists() {
-                    return Ok(Some(cand));
-                }
-            }
-            Err(anyhow!("Too many existing reference DB folders near {}", desired.display()))
-        }
+    let is_db = desired.join("meta.json").is_file();
+    if is_db && policy == ConflictPolicy::Skip {
+        return Ok(None);
     }
+    let name = desired.file_name().and_then(|s| s.to_str()).unwrap_or("db");
+    // "db (imported 2)" is followed by "db (imported 3)".
+    let base = name.split(" (imported ").next().unwrap_or(name);
+    let parent = match is_db {
+        true => desired.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+        // The user picked a folder with other files, so the database goes inside it.
+        false => desired.to_path_buf(),
+    };
+    let base = if is_db { base } else { "Reference Database" };
+    (1..=9999u32)
+        .map(|n| match n {
+            1 => parent.join(base),
+            n => parent.join(format!("{base} (imported {n})")),
+        })
+        .find(|dir| is_free(dir))
+        .map(Some)
+        .ok_or_else(|| anyhow!("Too many reference databases near {}", desired.display()))
 }
 
 fn make_ref_staging_dir(target: &Path) -> PathBuf {
@@ -136,6 +139,20 @@ fn make_ref_staging_dir(target: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("db");
     parent.join(format!(".{name}.talon.staging.{}.{n}", std::process::id()))
+}
+
+/// Makes a database the reference. The one before it stays on disk as a normal database.
+pub fn attach(data_dir: &Path, slot: &RwLock<Option<Arc<DbReader>>>, reader: DbReader) {
+    let dir = reader.dir.clone();
+    let before = slot.write().unwrap_or_else(|e| e.into_inner()).replace(Arc::new(reader));
+    if let Some(before) = before.filter(|b| b.dir != dir) {
+        if let Err(err) = kept_dbs::remember(data_dir, &before.dir) {
+            warn!(error = %err, "Could not note the previous reference database");
+        }
+    }
+    if let Err(err) = persist_db_dir_setting(data_dir, &dir) {
+        warn!(error = %err, "Could not save which reference database to use");
+    }
 }
 
 impl ImportJobManager {
@@ -171,6 +188,13 @@ impl ImportJobManager {
             }
         }
         Some(entry.snapshot.clone())
+    }
+
+    /// For closing Talon: an import that runs on would hold it up.
+    pub fn cancel_all(&self) {
+        for job in self.inner.lock().unwrap_or_else(|e| e.into_inner()).jobs.values() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn cancel_job(&self, id: &str) -> bool {
@@ -339,10 +363,9 @@ impl ImportJobManager {
                 ext == "cbh" || ext == "2cbh"
             });
 
-            // Determine safe target directory:
-            // - CBH builds create a fresh index, so NEVER truncate an existing DB without explicit Overwrite!
-            // - Always build fresh indexes into a sibling staging dir and publish atomically after validation.
-            let target_dir_opt = if has_cbh {
+            // A ChessBase file always becomes a new database. PGN files are added to one that exists.
+            // New ones are built next to their final place and moved there once they open correctly.
+            let target_dir_opt = if has_cbh || !desired_dir.join("meta.json").is_file() {
                 match resolve_ref_db_dir(&desired_dir, req.conflict_policy) {
                     Ok(opt) => opt,
                     Err(err) => {
@@ -483,40 +506,20 @@ impl ImportJobManager {
                             drop(staged_reader);
                             let mut publish_ok = true;
                             if use_staging {
-                                let bak_dir = make_ref_staging_dir(&target_dir).with_extension("bak");
-                                let had_existing = target_dir.exists();
-                                if had_existing {
-                                    // Release any live mmap on Windows before renaming target_dir out of the way.
-                                    if let Ok(mut guard) = db_slot.write() {
-                                        *guard = None;
-                                    }
-                                    if let Err(err) = std::fs::rename(&target_dir, &bak_dir) {
-                                        warn!(error = %err, "Failed moving existing reference DB to backup");
-                                        publish_ok = false;
-                                    }
-                                }
-                                if publish_ok {
-                                    if let Err(err) = std::fs::rename(&work_dir, &target_dir) {
-                                        warn!(error = %err, "Failed publishing staged reference DB; restoring backup");
-                                        if had_existing && bak_dir.exists() {
-                                            let _ = std::fs::rename(&bak_dir, &target_dir);
-                                        }
-                                        let _ = std::fs::remove_dir_all(&work_dir);
-                                        publish_ok = false;
-                                    } else if had_existing && bak_dir.exists() {
-                                        let _ = std::fs::remove_dir_all(&bak_dir);
-                                    }
+                                // Only ever an empty folder. Fails, as it should, on any other.
+                                let _ = std::fs::remove_dir(&target_dir);
+                                if let Err(err) = std::fs::rename(&work_dir, &target_dir) {
+                                    warn!(error = %err, "Failed publishing staged reference DB");
+                                    let _ = std::fs::remove_dir_all(&work_dir);
+                                    publish_ok = false;
                                 }
                             }
                             if publish_ok {
                                 match DbReader::open(&target_dir) {
                                     Ok(reader) => {
                                         info!(path = %target_dir.display(), games = reader.total_games(), "Hot-attached newly built reference database");
-                                        if let Ok(mut guard) = db_slot.write() {
-                                            *guard = Some(Arc::new(reader));
-                                        }
+                                        attach(&data_dir, &db_slot, reader);
                                         ref_attached = true;
-                                        let _ = persist_db_dir_setting(&data_dir, &target_dir);
                                     }
                                     Err(err) => {
                                         warn!(error = %err, "Failed hot-attaching built reference database");
@@ -583,56 +586,25 @@ impl ImportJobManager {
                 let mut desired_out = sub_base.join(&desired_rel);
                 desired_out.set_extension("pgn");
 
+                // Some: one game, or a file that could not be read. None: copy the whole database.
+                let single = (mode != "cbh_to_mywork" && req.route_single_game_pgns)
+                    .then(|| read_single_game(&src).transpose())
+                    .flatten();
                 let rep = if mode == "cbh_to_mywork" {
                     export_cbh_to_pgn_safe(&src, &desired_out, req.conflict_policy, &cancel)
-                } else if req.route_single_game_pgns && count_pgn_games_up_to_two(&src) <= 1 {
+                } else if let Some(single) = single {
                     let t0 = Instant::now();
-                    match std::fs::read_to_string(&src) {
-                        Ok(raw_pgn) if !raw_pgn.trim().is_empty() => {
-                            let target_rel = "MyPGNDownloads.pgn";
-                            match crate::mywork::append_pgn(&mywork_dir, target_rel, raw_pgn.trim()) {
-                                Ok(_) => MigrationItemReport {
-                                    source: src.to_string_lossy().into_owned(),
-                                    output_path: Some(mywork_dir.join(target_rel).to_string_lossy().into_owned()),
-                                    status: "ok".to_string(),
-                                    games_imported: 1,
-                                    games_skipped: 0,
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    warnings: vec!["Routed 1-game PGN to MyPGNDownloads.pgn".to_string()],
-                                    error: None,
-                                },
-                                Err(err) => MigrationItemReport {
-                                    source: src.to_string_lossy().into_owned(),
-                                    output_path: None,
-                                    status: "failed".to_string(),
-                                    games_imported: 0,
-                                    games_skipped: 0,
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    warnings: vec![],
-                                    error: Some(err.to_string()),
-                                },
-                            }
-                        }
-                        Ok(_) => MigrationItemReport {
-                            source: src.to_string_lossy().into_owned(),
-                            output_path: None,
-                            status: "skipped".to_string(),
-                            games_imported: 0,
-                            games_skipped: 1,
-                            elapsed_secs: t0.elapsed().as_secs_f64(),
-                            warnings: vec!["Empty PGN file".to_string()],
-                            error: None,
-                        },
-                        Err(err) => MigrationItemReport {
-                            source: src.to_string_lossy().into_owned(),
-                            output_path: None,
-                            status: "failed".to_string(),
-                            games_imported: 0,
-                            games_skipped: 0,
-                            elapsed_secs: t0.elapsed().as_secs_f64(),
-                            warnings: vec![],
-                            error: Some(err.to_string()),
-                        },
+                    let target_rel = "MyPGNDownloads.pgn";
+                    let saved = single.and_then(|pgn| crate::mywork::append_pgn(&mywork_dir, target_rel, pgn.trim()));
+                    MigrationItemReport {
+                        source: src.to_string_lossy().into_owned(),
+                        output_path: saved.is_ok().then(|| mywork_dir.join(target_rel).to_string_lossy().into_owned()),
+                        status: if saved.is_ok() { "ok" } else { "error" }.to_string(),
+                        games_imported: u64::from(saved.is_ok()),
+                        games_skipped: 0,
+                        elapsed_secs: t0.elapsed().as_secs_f64(),
+                        warnings: saved.is_ok().then(|| "Routed 1-game PGN to MyPGNDownloads.pgn".to_string()).into_iter().collect(),
+                        error: saved.err().map(|err| err.to_string()),
                     }
                 } else {
                     import_pgn_to_mywork_safe(&src, &desired_out, req.conflict_policy, &cancel)
@@ -834,17 +806,55 @@ mod tests {
         assert_eq!(reader.total_games(), 1);
         drop(reader);
 
-        // 2. Second build with ConflictPolicy::Rename on a CBH-style collision resolves to a non-colliding folder
-        let resolved = resolve_ref_db_dir(&db_dir, ConflictPolicy::Rename)
-            .unwrap()
-            .unwrap();
-        assert_ne!(resolved, db_dir);
-        assert!(resolved.to_string_lossy().contains("(imported 2)"));
-        assert!(resolve_ref_db_dir(&db_dir, ConflictPolicy::Skip).unwrap().is_none());
-        assert_eq!(
-            resolve_ref_db_dir(&db_dir, ConflictPolicy::Overwrite).unwrap(),
-            Some(db_dir.clone())
-        );
+        // 2. A new build never takes the place of a database, not even with Overwrite.
+        let free = |dir: &Path, policy| resolve_ref_db_dir(dir, policy).unwrap();
+        let second = root.join("db (imported 2)");
+        assert_eq!(free(&db_dir, ConflictPolicy::Rename), Some(second.clone()));
+        assert_eq!(free(&db_dir, ConflictPolicy::Overwrite), Some(second.clone()));
+        assert_eq!(free(&db_dir, ConflictPolicy::Skip), None);
+
+        // 3. A folder with other files is left alone, and the database goes inside it.
+        let papers = root.join("Papers");
+        std::fs::create_dir_all(&papers).unwrap();
+        std::fs::write(papers.join("letter.txt"), "keep me").unwrap();
+        let pgn2 = root.join("b.pgn");
+        let game = "[Event \"T2\"]\n[White \"C\"]\n[Black \"D\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n";
+        std::fs::write(&pgn2, format!("{game}\n{}", game.replace("d4 d5", "c4 c5"))).unwrap();
+        let req2 = StartImportReq {
+            mode: "build_ref_db".to_string(),
+            items: vec![ImportItemInput {
+                source_path: pgn2.to_string_lossy().into_owned(),
+                relative_path: None,
+            }],
+            dest_dir: Some(papers.to_string_lossy().into_owned()),
+            preserve_folders: false,
+            conflict_policy: ConflictPolicy::Overwrite,
+            route_single_game_pgns: false,
+        };
+        let job = mgr.start_job(req2, mw_dir, root.clone(), mw_idx, db_slot.clone()).unwrap();
+        while mgr.get_snapshot(&job.id).unwrap().status == "running" {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(papers.join("letter.txt")).unwrap(), "keep me");
+        let current = db_slot.read().unwrap().clone().unwrap();
+        assert_eq!(current.dir, papers.join("Reference Database"));
+
+        // 4. The first one is listed, opens beside the new one, and can take over again.
+        let sample = root.join("starter-db");
+        let kept = || kept_dbs::list(&root, Some(&db_slot.read().unwrap().as_ref().unwrap().dir), &sample);
+        let old = kept();
+        assert_eq!((old.len(), old[0].name.as_str(), old[0].games), (1, "a", 1));
+        let open = kept_dbs::KeptDbs::default();
+        assert_eq!(open.get(old[0].key, kept).unwrap().game_pgn(0).unwrap().matches("Nf3").count(), 1);
+        assert!(open.get(old[0].key ^ 1, kept).is_err());
+        for _ in 0..3 {
+            for (dir, games) in [(&db_dir, 1), (&current.dir, 2)] {
+                attach(&root, &db_slot, DbReader::open(dir).unwrap());
+                assert_eq!(db_slot.read().unwrap().as_ref().unwrap().total_games(), games);
+                assert_eq!(kept().len(), 1);
+            }
+        }
+        drop((open, current));
 
         let _ = std::fs::remove_dir_all(&root);
     }

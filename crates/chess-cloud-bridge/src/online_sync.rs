@@ -168,6 +168,17 @@ impl SavedGames {
     }
 }
 
+/// A username as people paste it: with an @, spaces around it, or as a link to the profile.
+pub fn clean_username(raw: &str) -> Result<String, String> {
+    let name = raw.split(['?', '#']).next().unwrap_or(raw).trim().trim_end_matches('/');
+    let name = name.rsplit('/').next().unwrap_or(name).trim_start_matches('@');
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        Ok(name.to_string())
+    } else {
+        Err(format!("'{}' is not a username.", raw.trim()))
+    }
+}
+
 /// Start time of a downloaded game in seconds, used to file games oldest to newest.
 pub fn utc_start_seconds(pgn: &str) -> Option<i64> {
     let date = extract_pgn_tag(pgn, "UTCDate")?;
@@ -216,6 +227,14 @@ mod tests {
         let mut saved = SavedGames::from_pgn(&pgn("https://lichess.org/L07dBpjM/black#12"));
         assert!(!saved.insert_if_new(&pgn("https://lichess.org/game/L07dBpjM"), ""));
         assert!(saved.insert_if_new(&pgn("https://lichess.org/game/l07dBpjM"), ""));
+    }
+
+    #[test]
+    fn usernames_are_accepted_as_pasted() {
+        for raw in [" Some_One-1 ", "@Some_One-1", "https://lichess.org/@/Some_One-1/", "https://www.chess.com/member/Some_One-1?ref=x"] {
+            assert_eq!(clean_username(raw).as_deref(), Ok("Some_One-1"));
+        }
+        assert!(clean_username("two words").is_err() && clean_username("@").is_err());
     }
 
     #[test]

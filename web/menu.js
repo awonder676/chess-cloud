@@ -8,8 +8,8 @@ window.TalonMenu = (() => {
   const onBoard = () => $('databasesView').hidden;
   const click = id => () => $(id).click();
   const LINKS = {
-    guide: 'https://github.com/awonder676/chess-cloud/blob/main/GUIDE.md',
-    issues: 'https://github.com/awonder676/chess-cloud/issues',
+    guide: 'https://github.com/awonder676/Talon/blob/main/GUIDE.md',
+    issues: 'https://github.com/awonder676/Talon/issues',
   };
   // Talon.exe opens these two pages in the normal browser. Its own window never leaves the app.
   const openLink = name => () => {
@@ -196,7 +196,7 @@ window.TalonMenu = (() => {
       ['Enter', 'Open it'],
       ['← →', 'Step through the preview game'],
       ['Delete', 'Move the database to Recently Deleted'],
-      ['Esc', 'Back to all databases'],
+      ['Esc', 'Back to Home'],
     ]],
   ];
 

@@ -2,6 +2,9 @@ mod engine;
 mod engine_profiles;
 mod host_keys;
 mod import_jobs;
+mod kept_dbs;
+mod key_store;
+mod lichess_account;
 mod live_sync;
 mod local_only;
 mod mywork;
@@ -11,6 +14,7 @@ mod picker;
 mod rentals;
 mod routes;
 mod tunnel_watch;
+mod twic_sync;
 mod vast;
 mod watchdog;
 
@@ -136,7 +140,13 @@ async fn main() -> Result<()> {
         .and_then(|v| v.parse::<u64>().ok());
 
     let sf_bin = env_string("STOCKFISH_BIN", "/usr/local/bin/stockfish");
-    let sf_threads = env_u64("STOCKFISH_THREADS", detect_cpu_threads() as u64);
+    // A rented machine only runs the engine. Someone's own PC does not.
+    let default_sf_threads = if auto_shutdown_minutes > 0 {
+        detect_cpu_threads() as u64
+    } else {
+        u64::from(engine_profiles::default_threads())
+    };
+    let sf_threads = env_u64("STOCKFISH_THREADS", default_sf_threads);
     let default_hash_mb = if auto_shutdown_minutes > 0 { 2048 } else { 128 };
     let sf_hash_mb = env_u64("STOCKFISH_HASH_MB", default_hash_mb);
 
@@ -352,6 +362,8 @@ async fn main() -> Result<()> {
         lc0: lc0.clone(),
         db: Arc::new(std::sync::RwLock::new(db)),
         live: Arc::new(live_sync::LiveHub::new(&data_dir)),
+        kept: Arc::default(),
+        twic: Arc::new(twic_sync::TwicHub::new(&data_dir)),
         data_dir,
         mywork_dir,
         mywork_index,
@@ -433,7 +445,9 @@ async fn main() -> Result<()> {
     let drained = async {
         wd_for_drain.wait_for_shutdown().await;
         // Rentals first: they cost money, and the desktop only waits so long.
-        rentals::end_all_on_close(&state, None, vast::DestroyRetryConfig::default()).await;
+        let rented = rentals::end_all_on_close(&state, None, vast::DestroyRetryConfig::default());
+        state.import_jobs.cancel_all();
+        tokio::join!(rented, state.live.close(), state.twic.close());
         let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while running.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < limit {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

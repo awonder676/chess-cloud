@@ -13,10 +13,10 @@ fn default_slot() -> String {
 fn default_hash_mb() -> u32 {
     128
 }
-fn default_threads() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).max(1) as u32)
-        .unwrap_or(4)
+/// Half of the processors, so that the PC stays pleasant to use while an engine runs.
+pub fn default_threads() -> u32 {
+    let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (processors / 2).clamp(1, 8) as u32
 }
 fn default_multipv() -> u32 {
     3

@@ -279,6 +279,24 @@ impl DbReader {
         })
     }
 
+    /// `count` games from the one with id `first` on, which is how an update adds them. The best
+    /// rated come first.
+    pub fn games_added(&self, first: u32, count: u32, limit: usize) -> BrowseResponse {
+        let t0 = std::time::Instant::now();
+        let end = (first as u64 + count as u64).min(self.total_games()) as u32;
+        let mut ids: Vec<(u32, u32)> = (first..end)
+            .filter_map(|id| self.get_record(id).map(|r| (r.white_elo as u32 + r.black_elo as u32, id)))
+            .collect();
+        ids.sort_by_key(|&(elo, id)| (std::cmp::Reverse(elo), id));
+        BrowseResponse {
+            total_games: ids.len() as u64,
+            matched_games: ids.len() as u64,
+            sampled: false,
+            games: ids.iter().take(limit).filter_map(|&(_, id)| self.lookup_game(id)).collect(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
     /// The move a game played from a position it reached. `Some(None)` means it ended there.
     fn next_move_from(&self, rec: &GameRecord, target: u64) -> Option<Option<u16>> {
         next_move_from(self.raw_moves(rec), target)

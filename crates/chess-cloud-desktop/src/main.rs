@@ -929,10 +929,12 @@ fn show_cloud_notice() {
 }
 
 #[cfg(windows)]
-fn help_link(message: &str) -> Option<&'static str> {
+fn browser_link(message: &str, port: u16) -> Option<String> {
     match message {
-        "open-link:guide" => Some("https://github.com/awonder676/chess-cloud/blob/main/GUIDE.md"),
-        "open-link:issues" => Some("https://github.com/awonder676/chess-cloud/issues"),
+        "open-link:guide" => Some("https://github.com/awonder676/Talon/blob/main/GUIDE.md".into()),
+        "open-link:issues" => Some("https://github.com/awonder676/Talon/issues".into()),
+        // Leads on to Lichess, if a sign-in was started.
+        "open-link:lichess-sign-in" => Some(format!("http://127.0.0.1:{port}/lichess-sign-in")),
         _ => None,
     }
 }
@@ -1148,7 +1150,8 @@ fn main() {
         );
     }
 
-    let url = format!("http://127.0.0.1:{}", launch.port);
+    let port = launch.port;
+    let url = format!("http://127.0.0.1:{port}");
     #[cfg(windows)]
     let close_proxy = event_loop.create_proxy();
     let builder = WebViewBuilder::with_web_context(&mut web_context);
@@ -1178,7 +1181,7 @@ fn main() {
             }
             // Fixed pages only, so that nothing on a page can choose what is opened.
             #[cfg(windows)]
-            if let Some(url) = help_link(req.body()) {
+            if let Some(url) = browser_link(req.body(), port) {
                 let _ = Command::new("explorer").arg(url).spawn();
             }
             if req.body().trim() == "app-close-confirm" {

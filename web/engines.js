@@ -52,7 +52,7 @@
     if (masterBtn) masterBtn.disabled = false;
 
     const sfVis = typeof cfg !== 'undefined' ? cfg.sfVisible !== false : true;
-    const lc0Vis = typeof cfg !== 'undefined' ? cfg.lc0Visible !== false : true;
+    const lc0Vis = typeof lc0Shown === 'function' ? lc0Shown() : true;
     const anyVisible = sfVis || lc0Vis;
 
     if (localEmpty) localEmpty.hidden = anyVisible || cloudOpen;
@@ -160,6 +160,8 @@
       profilesCache = Array.isArray(data?.profiles) ? data.profiles : [];
       activeSfProfileId = data?.active_stockfish_id || null;
       activeLc0ProfileId = data?.active_lc0_id || null;
+      defaultSfThreads = profilesCache.find(p => p.id === activeSfProfileId)?.threads || 0;
+      updateSfCpuBtnLabel();
       if (data?.host_cpus) hostCpuCount = Number(data.host_cpus) || 8;
       renderEngineMenuProfiles();
       if (byId('addEngineDialog')?.open) renderAddEngineList();

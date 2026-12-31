@@ -1,19 +1,21 @@
 //! Downloads the latest games from Lichess's official broadcasts into the live store.
 //!
 //! Runs only when asked. Lichess allows one request at a time and sends a round it has not
-//! cached at about ten games a second, so the work is in asking for as little as possible:
+//! cached at about ten games a second, or thirty to a user who signed in, so the work is in asking for as little as possible:
 //! events without strong players are skipped, finished rounds are never requested again,
 //! rounds still being played are requested "only if changed", and a download stops once the
 //! last wanted game has arrived. Games become searchable as they come in.
 
+use crate::lichess_account::LichessAccount;
 use anyhow::{anyhow, bail, Result};
 use chess_cloud_db::live::{
     reference_covers_until, write_atomically, EventInfo, LiveDb, RoundState, Upsert,
 };
 use chess_cloud_db::DbReader;
 use chrono::{DateTime, Datelike, Utc};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -33,10 +35,6 @@ const FIRST_DAYS: i64 = 10;
 const NEWEST_ROUNDS: usize = 2;
 const MAX_PAGES: u32 = 4;
 const SAVE_EVERY: Duration = Duration::from_secs(5);
-/// Lichess counts a round as still downloading for about a tenth of a second per game, even
-/// when it arrived at once, and refuses a third at that point. Asking slower avoids the
-/// minute's wait that follows.
-const PER_GAME: Duration = Duration::from_millis(110);
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Progress {
@@ -52,6 +50,64 @@ pub struct Progress {
     /// Lichess asked for a break; the download goes on by itself afterwards.
     pub waiting: bool,
     pub error: Option<String>,
+    /// What this download changed, event by event.
+    pub events: Vec<EventCount>,
+    /// Games that arrived, also those that were saved already.
+    pub received: usize,
+    /// About how many will arrive. Zero when that is not known.
+    pub expected: usize,
+    /// How much is done, from 0 to 1. Never goes down.
+    pub fraction: f32,
+    pub seconds_left: Option<u32>,
+    #[serde(skip)]
+    steps: usize,
+}
+
+impl Progress {
+    /// Works out `fraction`. `part` is how far the event being read is.
+    fn advance(&mut self, max_games: Option<usize>, part: f32) {
+        let share = |done: usize, all: usize| if all == 0 { 0.0 } else { done as f32 / all as f32 };
+        let done = match (self.expected, max_games) {
+            (0, max) => {
+                let events = (self.steps as f32 + part) / (2 * self.events_total).max(1) as f32;
+                events.max(max.map_or(0.0, |max| share(self.added, max)))
+            }
+            (all, _) => share(self.received, all),
+        };
+        self.fraction = self.fraction.max(done.min(0.99));
+    }
+}
+
+/// What a tournament would download.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Estimate {
+    pub games: usize,
+    pub seconds: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EventCount {
+    pub name: String,
+    pub added: usize,
+    pub updated: usize,
+}
+
+/// What the user asked for. The default is everything that is new.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Wanted {
+    /// Stop after this many games.
+    pub max_games: Option<usize>,
+    /// Lichess id of the one event to get, with all its rounds and players.
+    pub event: Option<String>,
+}
+
+/// An event the user can choose.
+#[derive(Debug, Clone, Serialize)]
+pub struct EventChoice {
+    pub id: String,
+    pub name: String,
+    pub playing: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,12 +119,21 @@ pub struct LiveStatus {
 }
 
 pub struct LiveHub {
+    pub account: LichessAccount,
     path: PathBuf,
-    base: String,
     /// Read from disk on first use, so it costs nothing at startup.
     db: RwLock<Option<LiveDb>>,
     running: AtomicBool,
     progress: Mutex<Progress>,
+    stop: tokio::sync::Notify,
+    closing: AtomicBool,
+    saving: Mutex<()>,
+    /// The events Lichess listed last, and when.
+    choices: Mutex<Option<(Instant, Vec<EventChoice>)>>,
+    /// Estimates made so far, by event. One is used up by its download.
+    estimates: Mutex<HashMap<String, (Instant, usize)>>,
+    /// Seconds a game took in the last download, and the speed Lichess allowed then.
+    pace: Mutex<Option<(Duration, f32)>>,
 }
 
 pub struct LiveGuard<'a>(RwLockReadGuard<'a, Option<LiveDb>>);
@@ -80,6 +145,10 @@ impl std::ops::Deref for LiveGuard<'_> {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl LiveHub {
     pub fn new(data_dir: &Path) -> Self {
         Self::with_base(data_dir, LICHESS)
@@ -88,10 +157,16 @@ impl LiveHub {
     fn with_base(data_dir: &Path, base: &str) -> Self {
         Self {
             path: data_dir.join("live").join("latest-games.bin"),
-            base: base.to_string(),
+            account: LichessAccount::new(data_dir, base),
             db: RwLock::new(None),
             running: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
+            stop: tokio::sync::Notify::new(),
+            closing: AtomicBool::new(false),
+            saving: Mutex::new(()),
+            choices: Mutex::new(None),
+            estimates: Mutex::default(),
+            pace: Mutex::default(),
         }
     }
 
@@ -121,6 +196,7 @@ impl LiveHub {
     }
 
     fn save(&self) -> Result<()> {
+        let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = self.read().to_bytes()?;
         write_atomically(&self.path, &bytes)
     }
@@ -139,6 +215,83 @@ impl LiveHub {
         }
     }
 
+    /// Number of saved games. Reads only the start of the file until something needs the games.
+    pub fn saved_games(&self) -> usize {
+        if let Some(db) = self.db.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return db.len();
+        }
+        LiveDb::count_in(&self.path).unwrap_or(0)
+    }
+
+    /// Ends a running download. Games that arrived are kept, and the next one goes on from there.
+    pub fn stop(&self) {
+        if self.running.load(Ordering::SeqCst) {
+            self.stop.notify_one();
+        }
+    }
+
+    /// For closing Talon: ends a download and waits until its games are saved.
+    pub async fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.stop();
+        let limit = Instant::now() + Duration::from_secs(3);
+        while self.running.load(Ordering::SeqCst) && Instant::now() < limit {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Events that can be chosen. Asks Lichess at most every five minutes.
+    pub async fn choices(self: &Arc<Self>) -> Result<Vec<EventChoice>> {
+        let known = || {
+            let known = self.choices.lock().unwrap_or_else(|e| e.into_inner());
+            known.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(300)).map(|k| k.1.clone())
+        };
+        if let Some(known) = known() {
+            return Ok(known);
+        }
+        let mut sync = Sync::new(Arc::clone(self), Wanted::default())?;
+        let top: Top = sync.get_json("/api/broadcast/top?page=1").await?;
+        let entries: Vec<Entry> = top.active.into_iter().chain(top.past.current_page_results).collect();
+        self.offer(&entries);
+        Ok(known().unwrap_or_default())
+    }
+
+    /// About how many games a tournament would download now, and how long that takes.
+    pub async fn estimate(self: &Arc<Self>, event: &str) -> Result<Estimate> {
+        let known = lock(&self.estimates).get(event).copied();
+        let games = match known.filter(|(at, _)| at.elapsed() < Duration::from_secs(300)) {
+            Some((_, games)) => games,
+            None => {
+                let games = Sync::new(Arc::clone(self), Wanted::default())?.count_games(event).await?;
+                lock(&self.estimates).insert(event.to_string(), (Instant::now(), games));
+                games
+            }
+        };
+        Ok(Estimate { games, seconds: (games as f32 * self.pace()).ceil() as u32 })
+    }
+
+    /// Seconds for each game: as measured last time, or else what Lichess allows.
+    fn pace(&self) -> f32 {
+        let allowed = self.account.per_game();
+        let measured = lock(&self.pace).filter(|(then, _)| *then == allowed);
+        measured.map_or(allowed.as_secs_f32(), |m| m.1)
+    }
+
+    fn offer(&self, entries: &[Entry]) {
+        let now = Utc::now().timestamp();
+        let mut seen = HashSet::new();
+        let choices = entries
+            .iter()
+            .filter(|e| e.wanted(now) && seen.insert(e.tour.id.clone()))
+            .map(|e| EventChoice {
+                id: e.tour.id.clone(),
+                name: e.group.clone().unwrap_or_else(|| e.tour.name.clone()),
+                playing: e.round.ongoing,
+            })
+            .collect();
+        *self.choices.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), choices));
+    }
+
     /// Hides live copies of games that a newer reference database now has.
     pub fn sync_with_reference(&self, reference: &DbReader) {
         let stamp = reference.meta.updated_at.to_rfc3339();
@@ -155,8 +308,8 @@ impl LiveHub {
     }
 
     /// Starts a download unless one is already running.
-    pub fn start(self: &Arc<Self>, reference: Option<Arc<DbReader>>) {
-        if self.running.swap(true, Ordering::SeqCst) {
+    pub fn start(self: &Arc<Self>, reference: Option<Arc<DbReader>>, wanted: Wanted) {
+        if self.closing.load(Ordering::SeqCst) || self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         self.note(|p| {
@@ -165,12 +318,32 @@ impl LiveHub {
                 ..Default::default()
             }
         });
+        // Left over if the last download ended just as it was stopped.
+        let _ = self.stop.notified().now_or_never();
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let started = Instant::now();
             // Its own task, so even a panic ends in a finished state instead of a stuck button.
-            let job = tokio::spawn(Sync::run(Arc::clone(&hub), reference));
-            let error = match job.await {
+            let (sync_hub, known) = (Arc::clone(&hub), reference.clone());
+            let mut job = tokio::spawn(Sync::run(sync_hub, known, wanted));
+            let ended = tokio::select! {
+                ended = &mut job => ended,
+                _ = hub.stop.notified() => {
+                    // Dropped at its next pause, which also closes the connection to Lichess.
+                    job.abort();
+                    let _ = job.await;
+                    let hub = Arc::clone(&hub);
+                    tokio::task::spawn_blocking(move || {
+                        let reference = reference.filter(|_| !hub.closing.load(Ordering::SeqCst));
+                        if let Some(reference) = reference {
+                            hub.edit(|db| db.hide_official(&reference));
+                        }
+                        hub.save()
+                    })
+                    .await
+                }
+            };
+            let error = match ended {
                 Ok(Ok(())) => None,
                 Ok(Err(err)) => Some(err.to_string()),
                 Err(_) => Some("The download stopped unexpectedly.".to_string()),
@@ -234,6 +407,13 @@ struct Entry {
     round: Round,
     group: Option<String>,
     round_to_link: Option<Round>,
+}
+
+impl Entry {
+    fn wanted(&self, now: i64) -> bool {
+        !is_engine_event(&self.tour.name)
+            && (self.round.begun(now) || self.round_to_link.as_ref().is_some_and(|r| r.begun(now)))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -359,17 +539,21 @@ struct Sync {
     /// Refusals in a row.
     pauses: u8,
     next_round_at: Instant,
+    /// Lichess counts a round as still downloading for this long per game, even when it arrived at
+    /// once, and refuses a third at that point. Asking slower avoids the minute's wait that follows.
+    per_game: Duration,
+    wanted: Wanted,
 }
 
 impl Sync {
-    async fn run(hub: Arc<LiveHub>, reference: Option<Arc<DbReader>>) -> Result<()> {
+    fn new(hub: Arc<LiveHub>, wanted: Wanted) -> Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent("chess-database-client")
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(30))
             .build()?;
         let now = Utc::now().timestamp();
-        let mut sync = Self {
+        Ok(Self {
             hub,
             client,
             started: Instant::now(),
@@ -378,12 +562,22 @@ impl Sync {
             since: now - FIRST_DAYS * DAY,
             pauses: 0,
             next_round_at: Instant::now(),
-        };
+            per_game: Duration::ZERO,
+            wanted,
+        })
+    }
+
+    async fn run(hub: Arc<LiveHub>, reference: Option<Arc<DbReader>>, wanted: Wanted) -> Result<()> {
+        let mut sync = Self::new(hub, wanted)?;
+        let now = sync.now;
+        let one_event = sync.wanted.event.clone();
         // Goes first: it doubles as the connection check.
         let mut entries = Vec::new();
         let top: Top = sync.get_json("/api/broadcast/top?page=1").await?;
 
-        if let Some(reference) = reference.clone() {
+        if one_event.is_some() {
+            sync.since = 0;
+        } else if let Some(reference) = reference.clone() {
             let from = day_key(sync.since);
             let today = day_key(now);
             let covered = tokio::task::spawn_blocking(move || {
@@ -419,7 +613,8 @@ impl Sync {
                 .and_then(|e| e.round.finished_at)
                 .map_or(0, |ms| ms / 1000);
             entries.append(&mut page.current_page_results);
-            if page.next_page.is_none() || oldest < page_back_to || number >= MAX_PAGES {
+            let found = one_event.as_ref().is_some_and(|id| entries.iter().any(|e| e.tour.id == *id));
+            if found || page.next_page.is_none() || oldest < page_back_to || number >= MAX_PAGES {
                 break;
             }
             number += 1;
@@ -429,33 +624,50 @@ impl Sync {
             page = next.past;
         }
 
-        entries.retain(|e| {
-            !is_engine_event(&e.tour.name)
-                && (e.round.begun(now) || e.round_to_link.as_ref().is_some_and(|r| r.begun(now)))
-        });
+        sync.hub.offer(&entries);
+        entries.retain(|e| e.wanted(now) && one_event.as_ref().is_none_or(|id| e.tour.id == *id));
+        if entries.is_empty() && one_event.is_some() {
+            bail!("Lichess no longer lists this event. Choose another.");
+        }
         // The strongest events first, then the most recent.
         entries.sort_by_key(|e| {
             let latest = e.round.finished_at.or(e.round.starts_at).unwrap_or(0);
             std::cmp::Reverse((e.tour.tier, latest))
         });
         sync.hub.note(|p| p.events_total = entries.len());
+        if let Some(id) = &one_event {
+            // Without a count the bar goes by events instead.
+            let games = sync.hub.estimate(id).await.map_or(0, |e| e.games);
+            lock(&sync.hub.estimates).remove(id);
+            let most = sync.wanted.max_games.unwrap_or(usize::MAX);
+            sync.hub.note(|p| p.expected = games.min(most));
+        }
 
+        // Then this was not everything, and the next download must look back as far again.
+        let mut limited = one_event.is_some();
         let mut failed = None;
         let mut left: Vec<&Entry> = entries.iter().collect();
         'download: for newest_only in [true, false] {
             for entry in std::mem::take(&mut left) {
                 match sync.event(entry, newest_only).await {
-                    Ok(true) => sync.hub.note(|p| p.events_done += 1),
-                    Ok(false) => left.push(entry),
+                    Ok(true) => sync.finished(if newest_only { 2 } else { 1 }, true),
+                    Ok(false) => {
+                        sync.finished(1, false);
+                        left.push(entry);
+                    }
                     // One broken event must not cost the others. A lost connection ends the run.
                     Err(err) => {
+                        if matches!(err.downcast_ref(), Some(Stop::Enough)) {
+                            limited = true;
+                            break 'download;
+                        }
                         let offline = err.downcast_ref::<Stop>().is_some();
                         warn!(event = %entry.tour.name, error = %err, "Event skipped");
                         failed = Some(err);
                         if offline {
                             break 'download;
                         }
-                        sync.hub.note(|p| p.events_done += 1);
+                        sync.finished(if newest_only { 2 } else { 1 }, true);
                     }
                 }
             }
@@ -469,7 +681,7 @@ impl Sync {
                     db.hide_official(reference);
                 }
                 db.prune(now);
-                if !stopped {
+                if !stopped && !limited {
                     db.state.last_updated = Some(now);
                 }
             });
@@ -481,6 +693,41 @@ impl Sync {
             Some(_) => bail!("Some events could not be read. The next update tries them again."),
             None => Ok(()),
         }
+    }
+
+    /// Each event has two steps: its newest rounds, then the older ones.
+    fn finished(&self, steps: usize, whole: bool) {
+        self.hub.note(|p| {
+            p.steps += steps;
+            p.events_done += whole as usize;
+            p.advance(self.wanted.max_games, 0.0);
+        });
+    }
+
+    /// Adds up what Lichess says each player has played. A little high because of byes.
+    async fn count_games(&mut self, event: &str) -> Result<usize> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Played {
+            played: usize,
+        }
+        let detail: TourDetail = self.get_json(&format!("/api/broadcast/{event}")).await?;
+        let mut sections = vec![event.to_string()];
+        let others = detail.group.iter().flat_map(|g| &g.tours).map(|t| t.id.clone());
+        sections.extend(others.filter(|id| id != event));
+        let mut rounds: Vec<String> = detail.rounds.into_iter().map(|r| r.id).collect();
+        let mut played = 0;
+        for id in &sections {
+            let players: Vec<Played> = self.get_json(&format!("/broadcast/{id}/players")).await?;
+            played += players.iter().map(|p| p.played).sum::<usize>();
+            let been_here = self.hub.read().state.tours.contains_key(id);
+            if id != event && been_here {
+                let detail: TourDetail = self.get_json(&format!("/api/broadcast/{id}")).await?;
+                rounds.extend(detail.rounds.into_iter().map(|r| r.id));
+            }
+        }
+        let saved = self.hub.read().games_of_done_rounds(rounds.iter().map(String::as_str));
+        Ok((played / 2).saturating_sub(saved))
     }
 
     async fn save_sometimes(&mut self) -> Result<()> {
@@ -525,6 +772,7 @@ impl Sync {
                 match db.state.tours.get(&id) {
                     None => true,
                     Some(_) if listed && listed_changed => true,
+                    Some(_) if self.wanted.event.is_some() => true,
                     Some(t) => !t.skip && self.now >= t.next_check,
                 }
             };
@@ -556,7 +804,8 @@ impl Sync {
         newest_only: bool,
     ) -> Result<bool> {
         let tour = &detail.tour;
-        let top = tour.tier.max(tier) >= TOP_TIER;
+        // A chosen event comes in full, like a top one.
+        let top = tour.tier.max(tier) >= TOP_TIER || self.wanted.event.is_some();
         let mut skip = is_engine_event(&tour.name) || (!top && is_rating_capped(&tour.name));
         let mut wanted: Vec<&Round> = {
             let db = self.hub.read();
@@ -564,12 +813,15 @@ impl Sync {
                 .rounds
                 .iter()
                 .filter(|r| r.begun(self.now) && r.starts().is_some_and(|s| s >= self.since))
-                .filter(|r| !db.state.rounds.get(&r.id).is_some_and(|s| s.done))
+                .filter(|r| !db.state.rounds.get(&r.id).is_some_and(|s| s.done && (s.all || !top)))
                 .collect()
         };
         wanted.sort_by_key(|r| std::cmp::Reverse(r.starts()));
         let mut older_left = false;
+        let rounds = wanted.len().min(if newest_only { NEWEST_ROUNDS } else { usize::MAX });
         for (n, round) in wanted.into_iter().enumerate() {
+            let part = n as f32 / rounds.max(1) as f32;
+            self.hub.note(|p| p.advance(self.wanted.max_games, part));
             if skip {
                 break;
             }
@@ -641,21 +893,29 @@ impl Sync {
         last_wanted: Option<&str>,
         boards: usize,
     ) -> Result<()> {
+        let all = info.min_elo == 0;
         let since = self
             .hub
             .read()
             .state
             .rounds
             .get(&round.id)
+            // Asking "only if changed" would leave out the games below the rating limit.
+            .filter(|r| r.all || !all)
             .map(|r| r.last_modified.clone())
             .filter(|s| !s.is_empty());
+        if self.wanted.event.is_some() {
+            self.hub.edit(|db| db.state.asked_for.insert(round.id.clone()));
+        }
         let path = format!("/api/broadcast/round/{}.pgn", round.id);
         tokio::time::sleep_until(self.next_round_at.into()).await;
+        let hub = Arc::clone(&self.hub);
+        let _turn = hub.account.turn.lock().await;
         let asked = Instant::now();
         let mut received = 0;
         let Some(mut resp) = self.get(&path, since.as_deref()).await? else {
             self.hub.note(|p| p.unchanged_rounds += 1);
-            self.finish_round(round, since.unwrap_or_default());
+            self.finish_round(round, since.unwrap_or_default(), all);
             return Ok(());
         };
         let modified = resp
@@ -665,6 +925,7 @@ impl Sync {
             .unwrap_or("")
             .to_string();
         let mut buf: Vec<u8> = Vec::new();
+        let pace = self.hub.pace();
         loop {
             let chunk = resp.chunk().await.map_err(|_| anyhow!(Stop::Offline))?;
             let at_end = chunk.is_none();
@@ -677,18 +938,48 @@ impl Sync {
             }
             let games = drain_games(&mut buf, at_end);
             received += games.len();
+            self.hub.note(|p| {
+                p.received += games.len();
+                // The real count can be a little higher than the estimate.
+                if p.expected > 0 {
+                    p.expected = p.expected.max(p.received);
+                    p.advance(self.wanted.max_games, 0.0);
+                    p.seconds_left = Some(((p.expected - p.received) as f32 * pace).ceil() as u32);
+                }
+            });
             if !games.is_empty() {
+                let so_far = self.hub.progress.lock().unwrap_or_else(|e| e.into_inner()).added;
+                let left = self.wanted.max_games.unwrap_or(usize::MAX).saturating_sub(so_far);
                 let (added, updated) = self.hub.edit(|db| {
-                    games.iter().fold((0, 0), |(a, u), pgn| match db.upsert_pgn(pgn, info) {
-                        Upsert::Added => (a + 1, u),
-                        Upsert::Updated => (a, u + 1),
-                        _ => (a, u),
-                    })
+                    let (mut added, mut updated) = (0, 0);
+                    for pgn in games.iter() {
+                        if added >= left {
+                            break;
+                        }
+                        match db.upsert_pgn(pgn, info) {
+                            Upsert::Added => added += 1,
+                            Upsert::Updated => updated += 1,
+                            _ => {}
+                        }
+                    }
+                    (added, updated)
                 });
                 self.hub.note(|p| {
                     p.added += added;
                     p.updated += updated;
+                    if added + updated > 0 {
+                        let at = p.events.iter().position(|e| e.name == info.name).unwrap_or_else(|| {
+                            p.events.push(EventCount { name: info.name.clone(), ..Default::default() });
+                            p.events.len() - 1
+                        });
+                        p.events[at].added += added;
+                        p.events[at].updated += updated;
+                    }
                 });
+                if added >= left {
+                    // The round stays unfinished, so the next download gets the rest of it.
+                    bail!(Stop::Enough);
+                }
             }
             let enough = last_wanted.is_some()
                 && games.iter().any(|g| game_key(g) == last_wanted);
@@ -696,22 +987,29 @@ impl Sync {
                 break;
             }
         }
+        if received >= 10 {
+            let took = asked.elapsed().as_secs_f32() / received as f32;
+            *lock(&self.hub.pace) = Some((self.per_game, took));
+        }
         // A download that was cut short may still count in full.
-        self.next_round_at = asked + PER_GAME * received.max(boards) as u32;
-        self.finish_round(round, modified);
+        self.next_round_at = asked + self.per_game * received.max(boards) as u32;
+        self.finish_round(round, modified, all);
         Ok(())
     }
 
-    fn finish_round(&self, round: &Round, last_modified: String) {
+    fn finish_round(&self, round: &Round, last_modified: String, all: bool) {
         let state = RoundState {
             last_modified,
             done: round.over(self.now),
+            all,
             seen: self.now,
         };
         self.hub.edit(|db| db.state.rounds.insert(round.id.clone(), state));
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Result<T> {
+        let hub = Arc::clone(&self.hub);
+        let _turn = hub.account.turn.lock().await;
         let resp = self
             .get(path, None)
             .await?
@@ -724,15 +1022,29 @@ impl Sync {
     /// One request. `None` means the page did not change since `modified_since`.
     async fn get(&mut self, path: &str, modified_since: Option<&str>) -> Result<Option<reqwest::Response>> {
         loop {
-            let mut req = self.client.get(format!("{}{path}", self.hub.base));
-            if let Some(since) = modified_since {
-                req = req.header("If-Modified-Since", since);
-            }
+            let account = &self.hub.account;
+            let request = || {
+                let req = self.client.get(format!("{}{path}", account.base()));
+                match modified_since {
+                    Some(since) => req.header("If-Modified-Since", since),
+                    None => req,
+                }
+            };
             self.hub.note(|p| {
                 p.requests += 1;
                 p.elapsed_ms = self.started.elapsed().as_millis() as u64;
             });
-            let resp = req.send().await.map_err(|_| anyhow!(Stop::Offline))?;
+            // Only game downloads are faster signed in, so only they say who is asking.
+            let resp = if path.ends_with(".pgn") {
+                let sent = account.send(request).await;
+                sent.map(|(resp, per_game)| {
+                    self.per_game = per_game;
+                    resp
+                })
+            } else {
+                request().send().await
+            };
+            let resp = resp.map_err(|_| anyhow!(Stop::Offline))?;
             match resp.status().as_u16() {
                 304 => return Ok(None),
                 200..=299 => {
@@ -759,6 +1071,8 @@ impl Sync {
 /// Reasons to end the whole download. Everything received so far is kept.
 #[derive(Debug)]
 enum Stop {
+    /// As many games as the user wanted.
+    Enough,
     Offline,
     Busy,
 }
@@ -766,6 +1080,7 @@ enum Stop {
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Stop::Enough => "Got as many games as wanted.",
             Stop::Offline => "Could not reach Lichess. Saved games still work.",
             Stop::Busy => "Lichess is busy. Try again in a few minutes.",
         })
@@ -877,6 +1192,7 @@ mod tests {
         let app = axum::Router::new()
             .route("/api/broadcast/top", get(top))
             .route("/api/broadcast/{id}", get(tour))
+            .route("/broadcast/{id}/players", get(|| async { Json(json!([{"played": 5}, {"played": 4}, {}])) }))
             .route("/api/broadcast/-/-/{id}", get(round))
             .route("/api/broadcast/round/{id}", get(pgn))
             .with_state(fake);
@@ -887,8 +1203,12 @@ mod tests {
     }
 
     async fn update(hub: &Arc<LiveHub>) -> LiveStatus {
-        hub.start(None);
-        hub.start(None); // A second press while running does nothing.
+        update_with(hub, Wanted::default()).await
+    }
+
+    async fn update_with(hub: &Arc<LiveHub>, wanted: Wanted) -> LiveStatus {
+        hub.start(None, wanted.clone());
+        hub.start(None, wanted); // A second press while running does nothing.
         while hub.status().progress.running {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -930,6 +1250,64 @@ mod tests {
         fake.later.store(true, Ordering::SeqCst);
         let third = update(&hub).await;
         assert_eq!((third.games, third.progress.added, third.progress.updated), (4, 0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_number_or_one_event_can_be_chosen_and_the_rest_comes_later() {
+        let dir = temp("wanted");
+        let fake = Arc::new(Fake::default());
+        let hub = Arc::new(LiveHub::with_base(&dir, &fake_lichess(fake.clone()).await));
+        let choices = hub.choices().await.unwrap();
+        hub.choices().await.unwrap();
+        assert_eq!(*fake.log.lock().unwrap(), ["top"]);
+        assert_eq!(choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Open", "Club"]);
+
+        let two = update_with(&hub, Wanted { max_games: Some(2), event: None }).await;
+        assert_eq!((two.games, two.progress.added, two.progress.error), (2, 2, None));
+        assert_eq!(two.progress.events.iter().map(|e| e.added).sum::<usize>(), 2);
+        // Not everything, so the next download may not count as "since the last one".
+        assert_eq!(two.last_updated, None);
+
+        // A chosen event comes whole, also the players below the limit.
+        let club = Wanted { max_games: None, event: Some("weakclub".into()) };
+        assert_eq!(hub.estimate("weakclub").await.unwrap().games, 4);
+        let whole = update_with(&hub, club.clone()).await.progress;
+        assert_eq!((whole.added, whole.received, whole.expected), (4, 4, 4));
+        assert!(whole.fraction > 0.9);
+        assert_eq!(hub.estimate("weakclub").await.unwrap().games, 0, "saved games counted again");
+        assert_eq!(update_with(&hub, club).await.progress.added, 0);
+        let gone = Wanted { event: Some("gone".into()), ..Default::default() };
+        assert!(update_with(&hub, gone).await.progress.error.unwrap().contains("no longer lists"));
+
+        let rest = update(&hub).await;
+        assert_eq!((rest.games, rest.progress.added), (8, 2));
+        assert!(rest.last_updated.is_some());
+        // The number of games is known without opening the store.
+        assert_eq!(LiveHub::with_base(&dir, "").saved_games(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stopping_or_closing_ends_a_download_and_keeps_its_games() {
+        let dir = temp("stop");
+        let hub = Arc::new(LiveHub::with_base(&dir, &fake_lichess(Arc::new(Fake::default())).await));
+        let start = Instant::now();
+        hub.start(None, Wanted::default());
+        while hub.status().games == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        hub.close().await;
+        assert!(!hub.status().progress.running && start.elapsed() < Duration::from_secs(3));
+        let kept = hub.status().games;
+        assert!((1..4).contains(&kept));
+        hub.start(None, Wanted::default());
+        assert!(!hub.status().progress.running, "started while closing");
+
+        let hub = Arc::new(LiveHub::with_base(&dir, &fake_lichess(Arc::new(Fake::default())).await));
+        assert_eq!(hub.saved_games(), kept);
+        hub.stop();
+        assert_eq!(update(&hub).await.games, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

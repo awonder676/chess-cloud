@@ -122,9 +122,11 @@ $webAllowlist = @(
   "rentals.js",
   "gameinfo.js",
   "library.js",
+  "databases.js",
   "menu.js",
   "places.js",
   "sync.js",
+  "twic.js",
   "styles.css",
   "chess.js",
   "study.js",
@@ -197,7 +199,7 @@ $forbiddenExtensions = @(
   ".pdb", ".log", ".tmp", ".pem", ".key", ".pb.gz", ".nnue"
 )
 $forbiddenNames = @(
-  ".vast_api_key", "vast_lifecycle.json", ".env", ".env.local", "desktop_settings.json",
+  ".vast_api_key", ".lichess_account", "vast_lifecycle.json", ".env", ".env.local", "desktop_settings.json",
   "meta.json", "id_rsa", "id_ed25519"
 )
 $forbiddenDirs = @(".git", "target", "node_modules")

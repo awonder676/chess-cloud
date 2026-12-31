@@ -5,18 +5,20 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
-<link rel="stylesheet" href="/styles.css?v=18">
+<link rel="stylesheet" href="/styles.css?v=27">
 <link rel="preload" as="script" href="/chess.js?v=12">
 <link rel="preload" as="script" href="/study.js?v=12">
-<link rel="preload" as="script" href="/library.js?v=1">
-<link rel="preload" as="script" href="/app.js?v=18">
-<link rel="preload" as="script" href="/live.js?v=2">
+<link rel="preload" as="script" href="/library.js?v=2">
+<link rel="preload" as="script" href="/databases.js?v=2">
+<link rel="preload" as="script" href="/app.js?v=26">
+<link rel="preload" as="script" href="/live.js?v=4">
 <link rel="preload" as="script" href="/rentals.js?v=1">
 <link rel="preload" as="script" href="/gameinfo.js?v=1">
 <link rel="preload" as="script" href="/places.js?v=1">
-<link rel="preload" as="script" href="/sync.js?v=1">
-<link rel="preload" as="script" href="/menu.js?v=1">
-<link rel="preload" as="script" href="/engines.js?v=12">
+<link rel="preload" as="script" href="/sync.js?v=5">
+<link rel="preload" as="script" href="/twic.js?v=1">
+<link rel="preload" as="script" href="/menu.js?v=3">
+<link rel="preload" as="script" href="/engines.js?v=13">
 </head>
 <body data-board-theme="wood">
 <script>
@@ -602,7 +604,7 @@ try {
       <div class="dbm-preview-left">
         <div class="dbm-bar dbm-open-bar">
           <div class="title-group">
-            <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to My Databases list">← All Databases</button>
+            <button type="button" id="dbmBackBtn" class="keep-btn" hidden title="Back to Home">← Home</button>
             <div class="seg-tabs" id="dbmSubTabs" role="tablist" style="margin-right:4px">
               <button type="button" class="seg-tab active" id="dbmSubTabGames" data-dbmsub="games">Games</button>
               <button type="button" class="seg-tab" id="dbmSubTabPlayers" data-dbmsub="players">Players</button>
@@ -1354,18 +1356,55 @@ try {
     <p class="note" id="oiStatus" role="status"></p>
   </form>
 
-  <p class="note" data-for="twic" hidden>Coming later: the weekly tournament games from The Week in Chess.</p>
+  <div data-for="twic" hidden>
+    <p class="note">Tournament games of the week from The Week in Chess, added to a database on this PC.</p>
+    <div class="grid-2" id="twicChoices" hidden>
+      <label id="twicTargetRow">Add to
+        <select id="twicTarget">
+          <option value="reference">Reference database</option>
+          <option value="separate" selected>Separate TWIC database</option>
+        </select>
+      </label>
+      <label>How far back
+        <select id="twicWeeks"></select>
+      </label>
+    </div>
+    <p class="live-note" id="twicNote" role="status"></p>
+    <progress id="twicBar" max="1" aria-label="TWIC update" hidden></progress>
+    <ul id="twicWeeksDone" class="sync-counts" aria-label="Weeks added"></ul>
+  </div>
 
   <div data-for="broadcasts" hidden>
-    <p class="note">Recent games from tournaments that Lichess broadcasts. They are saved on this PC, so you can search them offline.</p>
+    <p class="note">Tournament games from Lichess, saved on this PC in your Lichess Broadcasts database. Ctrl+F searches them too.</p>
+    <div class="grid-2">
+      <label>Event
+        <select id="liveEvent"><option value="">All recent events</option></select>
+      </label>
+      <label>How many games
+        <select id="liveMax">
+          <option value="">All new games</option>
+          <option value="100">Up to 100</option>
+          <option value="500">Up to 500</option>
+          <option value="1000">Up to 1,000</option>
+          <option value="5000">Up to 5,000</option>
+        </select>
+      </label>
+    </div>
     <p class="live-note" id="syncLiveNote" role="status"></p>
+    <progress id="syncLiveBar" max="1" aria-label="Download" hidden></progress>
+    <ul id="syncLiveEvents" class="sync-counts" aria-label="Games from the last download"></ul>
   </div>
+
+  <p class="note sync-account" data-for="lichess broadcasts"><span id="lichessNote" role="status"></span>
+    <button type="button" id="lichessSignBtn">Sign in to Lichess for faster downloads</button></p>
 
   <footer>
     <button type="button" data-close>Close</button>
     <button type="submit" form="onlineImportForm" id="oiSubmitBtn" class="primary" data-for="lichess chesscom">Sync Games</button>
-    <button type="button" id="syncShowLiveBtn" data-for="broadcasts" hidden>Show these games</button>
-    <button type="button" id="syncLiveBtn" class="primary" data-for="broadcasts" hidden>Get latest games</button>
+    <button type="button" id="twicShowBtn" data-for="twic" hidden disabled>Show these games</button>
+    <button type="button" id="twicBtn" class="primary" data-for="twic" hidden disabled>Get latest TWIC</button>
+    <button type="button" id="syncShowLiveBtn" data-for="broadcasts" hidden>Open database</button>
+    <button type="button" id="syncLiveBtn" class="primary" data-for="broadcasts" hidden>Get games</button>
   </footer>
 </dialog>
 

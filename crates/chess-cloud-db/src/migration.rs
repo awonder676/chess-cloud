@@ -187,6 +187,73 @@ fn count_pgn_games_fast(path: &Path) -> u64 {
     games
 }
 
+/// What bytes 0x80 to 0x9F mean in Windows-1252. The rest of that encoding equals Latin-1.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+/// Writes a PGN file as plain UTF-8, which the rest of Talon expects. Many programs save PGN as
+/// Windows-1252 or UTF-16. Fails when the file holds no chess games. Reads line by line, so the
+/// size of the file does not matter.
+fn write_pgn_as_utf8(src: &Path, out: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(src)?);
+    let start = reader.fill_buf()?;
+    let utf16: Option<fn([u8; 2]) -> u16> = match start {
+        [0xFF, 0xFE, ..] => Some(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => Some(u16::from_be_bytes),
+        _ => None,
+    };
+    if utf16.is_none() && start.starts_with(b"\xEF\xBB\xBF") {
+        reader.consume(3);
+    }
+    let mut reader: Box<dyn BufRead> = match utf16 {
+        None => Box::new(reader),
+        Some(unit) => {
+            let bytes = fs::read(src)?;
+            let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+            Box::new(std::io::Cursor::new(String::from_utf16_lossy(&units).into_bytes()))
+        }
+    };
+    let mut has_chess = false;
+    let mut line = Vec::with_capacity(256);
+    while !cancel.load(Ordering::Relaxed) {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.contains(&0) {
+            return Err(anyhow!("This is not a PGN file."));
+        }
+        let trimmed = line.trim_ascii();
+        has_chess |= trimmed.starts_with(b"1.")
+            || (trimmed.starts_with(b"[") && trimmed.ends_with(b"\"]"));
+        if std::str::from_utf8(&line).is_ok() {
+            out.write_all(&line)?;
+        } else {
+            let text: String = line
+                .iter()
+                .map(|&b| match b {
+                    0x80..=0x9F => WINDOWS_1252[usize::from(b - 0x80)],
+                    _ => char::from(b),
+                })
+                .collect();
+            out.write_all(text.as_bytes())?;
+        }
+    }
+    if !has_chess && !cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("No chess games were found in this file."));
+    }
+    Ok(())
+}
+
+/// A whole PGN file as text, whatever encoding it was saved in.
+pub fn read_pgn_as_utf8(src: &Path) -> Result<String> {
+    let mut out = Vec::new();
+    write_pgn_as_utf8(src, &mut out, &AtomicBool::new(false))?;
+    Ok(String::from_utf8(out)?)
+}
+
 fn inspect_single_db(root: &Path, path: &Path) -> Option<DiscoveredDb> {
     let ext = path
         .extension()
@@ -627,8 +694,9 @@ pub fn import_pgn_to_mywork_safe(
 
     let tmp_path = make_staging_path(&final_out);
     let copy_res = (|| -> Result<u64> {
-        fs::copy(src_pgn, &tmp_path)
-            .with_context(|| format!("failed copying {} to staging", src_pgn.display()))?;
+        let mut out = BufWriter::new(File::create(&tmp_path)?);
+        write_pgn_as_utf8(src_pgn, &mut out, cancel)?;
+        out.flush()?;
         Ok(count_pgn_games_fast(&tmp_path))
     })();
 
@@ -739,6 +807,31 @@ mod tests {
         assert_eq!(pgn.relative_path, "Openings/White/Catalan.pgn");
         assert_eq!(pgn.recommended_mode, "mywork_pgn");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pgn_files_from_other_programs_are_saved_as_utf8() {
+        let root = temp_dir("encodings");
+        let src = root.join("src.pgn");
+        let text = "[White \"M\u{fc}ller\"]\r\n[Annotator \"\u{8a}\"]\r\n\r\n1. e4 *\r\n";
+        let latin: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+        let good = text.replace('\u{8a}', "Š");
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(good.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let bom = [b"\xEF\xBB\xBF", good.as_bytes()].concat();
+        for bytes in [latin, utf16, bom, good.clone().into_bytes()] {
+            fs::write(&src, bytes).unwrap();
+            assert_eq!(read_pgn_as_utf8(&src).unwrap(), good);
+        }
+        for bad in [&b""[..], b"\x00\x01 not chess", b"<html>page</html>"] {
+            fs::write(&src, bad).unwrap();
+            let out = root.join("out.pgn");
+            let rep = import_pgn_to_mywork_safe(&src, &out, ConflictPolicy::Rename, &AtomicBool::new(false));
+            assert!(rep.status == "error" && !out.exists(), "{rep:?}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
