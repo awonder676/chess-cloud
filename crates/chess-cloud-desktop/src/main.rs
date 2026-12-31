@@ -16,16 +16,24 @@ use wry::{WebContext, WebViewBuilder};
 
 const DEFAULT_PORT: u16 = 8787;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// In the data folder.
+const BACKEND_ERRORS: &str = "backend-errors.log";
 
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod snapshot;
+#[cfg(windows)]
+mod instance;
+#[cfg(windows)]
+mod session_end;
 
 enum UserEvent {
     ForceClose,
     #[cfg(windows)]
     PageReady { light: bool, capture: bool },
+    #[cfg(windows)]
+    ThemeChanged { light: bool },
 }
 
 #[cfg(not(windows))]
@@ -33,6 +41,8 @@ const APP_ICON_RGBA: &[u8] = include_bytes!("icon_64.rgba");
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
 #[cfg(windows)]
@@ -99,29 +109,41 @@ fn vanish_window(hwnd: isize) -> bool {
     }
 }
 
-/// Held by a closing Talon until its process ends, so a quick relaunch does not attach to a
-/// backend that is about to stop. The wait is bounded in case the old process hangs.
+/// Remembers light or dark for the next start, which paints before the page can load.
 #[cfg(windows)]
-fn hold_closing_lock(wait_ms: u32) -> windows_sys::Win32::Foundation::HANDLE {
-    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-    unsafe {
-        let lock = CreateMutexW(std::ptr::null(), 0, windows_sys::core::w!("Local\\TalonClosing"));
-        if !lock.is_null() {
-            WaitForSingleObject(lock, wait_ms);
-        }
-        lock
+fn save_theme_marker(marker: &Path, light: bool) {
+    if light != marker.is_file() {
+        let _ = if light { std::fs::write(marker, b"") } else { std::fs::remove_file(marker) };
     }
 }
 
+/// Test copies set TALON_TEST_DIR to an absolute folder, so they can run beside a real Talon.
+/// Data, browser files, startup picture, window title and port are then all separate.
+fn test_dir() -> Option<PathBuf> {
+    env::var_os("TALON_TEST_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute())
+}
+
+fn default_port() -> u16 {
+    if test_dir().is_some() { 18787 } else { DEFAULT_PORT }
+}
+
+/// The window title, which also identifies the copy that is already open.
+fn app_title() -> String {
+    test_dir().map_or("Talon".into(), |dir| {
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&normalize_path_for_compare(&dir), &mut hash);
+        format!("Talon Test {:08x}", std::hash::Hasher::finish(&hash) as u32)
+    })
+}
+
+/// Lets a stuck Talon's backend end any cloud rental before the program is closed by force.
 #[cfg(windows)]
-fn wait_for_closing_talon() {
-    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
-    let lock = hold_closing_lock(3000);
-    if !lock.is_null() {
-        unsafe {
-            ReleaseMutex(lock);
-            CloseHandle(lock);
-        }
+fn stop_stuck_backend(data_dir: &Path) {
+    let Some((port, pid)) = find_running_bridge(data_dir) else {
+        return;
+    };
+    if let Some(_request) = request_bridge_shutdown(port, None) {
+        instance::has_ended_within(pid, BRIDGE_CLOSE_LIMIT);
     }
 }
 
@@ -303,6 +325,44 @@ fn webview_data_dir(data_dir: &Path, portable_mode: bool) -> PathBuf {
         }
     }
     env::temp_dir().join("talon-webview")
+}
+
+/// Set for a Talon that was started again by `restart_if_browser_dies`, so that it happens once.
+#[cfg(windows)]
+const RESTARTED: &str = "TALON_RESTARTED";
+
+/// Starts Talon again if WebView2's browser process ends before the page is created. WebView2 then
+/// never answers, and Talon would wait forever. This can follow a power cut or "End task".
+/// Set the returned flag once the page exists.
+#[cfg(windows)]
+fn restart_if_browser_dies(hwnd: isize, webview_dir: &Path) -> Arc<AtomicBool> {
+    let created = Arc::new(AtomicBool::new(false));
+    if std::env::var_os(RESTARTED).is_some() {
+        return created;
+    }
+    let done = created.clone();
+    // The browser process keeps this file open, so that nothing else can open it.
+    let lock = webview_dir.join("EBWebView").join("lockfile");
+    std::thread::spawn(move || {
+        let mut last_seen = Instant::now();
+        while last_seen.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(250));
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            if std::fs::File::open(&lock).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                last_seen = Instant::now();
+            }
+        }
+        // The new copy waits for this one to end, then takes over its backend.
+        instance::mark_closing(hwnd);
+        let again = std::env::current_exe()
+            .and_then(|exe| Command::new(exe).env(RESTARTED, "1").spawn());
+        if again.is_ok() {
+            std::process::exit(0);
+        }
+    });
+    created
 }
 
 // --- Zero-dependency JSON helpers for desktop_settings.json & /api/talon/identity ---
@@ -544,33 +604,88 @@ fn identity_matches_workspace(body: &str, expected_version: &str, expected_data_
         == normalize_path_for_compare(expected_data_dir)
 }
 
-fn probe_existing_talon_bridge(port: u16, expected_data_dir: &Path) -> bool {
+/// Sends one short request to the local bridge. Returns the status code and body.
+fn ask_bridge(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
-        return false;
-    };
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
     let req = format!(
-        "GET /api/talon/identity HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).ok()?;
+    let status = reply.split(' ').nth(1)?.parse().ok()?;
+    Some((status, reply.split("\r\n\r\n").nth(1).unwrap_or("").to_string()))
+}
+
+/// Finds a bridge already serving this workspace. Returns its process id.
+fn probe_existing_talon_bridge(port: u16, expected_data_dir: &Path) -> Option<u32> {
+    let (status, body) = ask_bridge(port, "GET", "/api/talon/identity", "")?;
+    if status != 200 || !identity_matches_workspace(&body, APP_VERSION, expected_data_dir) {
+        return None;
     }
-    let mut buf = String::new();
-    if stream.read_to_string(&mut buf).is_err() {
-        return false;
+    parse_json_u32(&body, "pid")
+}
+
+/// Holds the port of a bridge that could not use the usual one, so that the next start can find
+/// it after a crash.
+fn other_port_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("bridge_port")
+}
+
+/// Finds the bridge that already serves this workspace. Returns its port and process id.
+fn find_running_bridge(data_dir: &Path) -> Option<(u16, u32)> {
+    let other = std::fs::read_to_string(other_port_file(data_dir)).ok().and_then(|p| p.parse().ok());
+    [Some(default_port()), other]
+        .into_iter()
+        .flatten()
+        // Connecting to an unused port is slow on Windows.
+        .filter(|port| !port_is_free(*port))
+        .find_map(|port| Some((port, probe_existing_talon_bridge(port, data_dir)?)))
+}
+
+enum Bridge {
+    Started(Child),
+    /// Left running by a Talon that crashed, and taken over by this one. Holds the process id.
+    #[cfg(windows)]
+    TakenOver(u32),
+}
+
+impl Bridge {
+    fn has_ended_within(&mut self, limit: Duration) -> bool {
+        match self {
+            Self::Started(child) => {
+                let deadline = Instant::now() + limit;
+                while Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return true,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+                false
+            }
+            #[cfg(windows)]
+            Self::TakenOver(pid) => instance::has_ended_within(*pid, limit),
+        }
     }
-    if !buf.starts_with("HTTP/1.1 200") && !buf.starts_with("HTTP/1.0 200") {
-        return false;
+
+    fn kill(&mut self) {
+        match self {
+            Self::Started(child) => kill_process_tree_async(child),
+            #[cfg(windows)]
+            Self::TakenOver(pid) => instance::kill_tree(*pid),
+        }
     }
-    let body = buf.split("\r\n\r\n").nth(1).unwrap_or("");
-    identity_matches_workspace(body, APP_VERSION, expected_data_dir)
 }
 
 struct BridgeLaunch {
     port: u16,
-    child: Option<Child>,
+    /// None when attached to a bridge that someone else runs.
+    child: Option<Bridge>,
     instance_token: Option<String>,
 }
 
@@ -579,24 +694,37 @@ fn start_or_attach_bridge(
     bridge_bin: &Path,
     data_dir: &Path,
     settings_txt: &str,
+    skip_usual_port: bool,
 ) -> Result<BridgeLaunch, String> {
-    // 1. Check preferred port 8787 first.
-    let port = if port_is_free(DEFAULT_PORT) {
-        DEFAULT_PORT
-    } else if probe_existing_talon_bridge(DEFAULT_PORT, data_dir) {
-        // Compatible Talon bridge for the exact same workspace is already running; attach safely
-        // without taking ownership of its lifecycle.
-        return Ok(BridgeLaunch {
-            port: DEFAULT_PORT,
-            child: None,
-            instance_token: None,
-        });
+    if let Some((port, pid)) = find_running_bridge(data_dir) {
+        // A Talon bridge for this same workspace is already running. Take it over if a crash left
+        // it behind. One that was started by hand refuses, and is used but never stopped.
+        let me = format!(r#"{{"pid":{}}}"#, std::process::id());
+        let reply = ask_bridge(port, "POST", "/api/talon/owner", &me).map(|r| r.0);
+        #[cfg(windows)]
+        let (child, stopping) = (
+            (reply == Some(204)).then_some(Bridge::TakenOver(pid)),
+            reply == Some(410) && instance::has_ended_within(pid, BRIDGE_CLOSE_LIMIT),
+        );
+        #[cfg(not(windows))]
+        let (child, stopping) = { let _ = (pid, reply); (None, false) };
+        if !stopping {
+            return Ok(BridgeLaunch { port, child, instance_token: None });
+        }
+    }
+    let preferred = default_port();
+    let port = if !skip_usual_port && port_is_free(preferred) {
+        let _ = std::fs::remove_file(other_port_file(data_dir));
+        preferred
     } else {
-        // Port 8787 is occupied by an unrelated app, another version, or a different workspace.
+        // The usual port is occupied by an unrelated app, another version, or a different workspace.
         pick_ephemeral_port().ok_or_else(|| {
             "Could not allocate a free local TCP port on 127.0.0.1 for Talon's backend.".to_string()
         })?
     };
+    if port != preferred {
+        let _ = std::fs::write(other_port_file(data_dir), port.to_string());
+    }
 
     let token = generate_instance_token();
 
@@ -639,10 +767,12 @@ fn start_or_attach_bridge(
         .env("TALON_DATA_DIR", data_dir)
         .env("MYWORK_DIR", &mywork_dir)
         .env("TALON_INSTANCE_TOKEN", &token)
+        .env("TALON_OWNER_PID", std::process::id().to_string())
         .env("AUTO_SHUTDOWN_MINUTES", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        // The reason for a failed start ends up here. Each start begins a new file.
+        .stderr(std::fs::File::create(data_dir.join(BACKEND_ERRORS)).map_or(Stdio::null(), Stdio::from));
 
     if mywork_is_custom {
         cmd.env("MYWORK_DIR_CUSTOM", "1");
@@ -698,34 +828,51 @@ fn start_or_attach_bridge(
 
     Ok(BridgeLaunch {
         port,
-        child: Some(child),
+        child: Some(Bridge::Started(child)),
         instance_token: Some(token),
     })
 }
 
-fn wait_for_bridge_ready(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
+enum NotReady {
+    /// The backend ended, usually because another program took its port first.
+    Exited(String),
+    TimedOut(String),
+}
+
+/// Waits until our own backend answers. Another program could be listening on the port instead.
+fn wait_for_bridge_ready(
+    child: &mut Child,
+    port: u16,
+    data_dir: &Path,
+    timeout: Duration,
+) -> Result<(), NotReady> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "Talon's local backend exited unexpectedly during startup (status: {status})."
-            ));
+            let log = std::fs::read_to_string(data_dir.join(BACKEND_ERRORS)).unwrap_or_default();
+            return Err(NotReady::Exited(format!(
+                "Talon's local backend stopped while starting ({status}, port {port}).\n\n{}",
+                log.trim().chars().take(600).collect::<String>()
+            )));
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok()
+            && probe_existing_talon_bridge(port, data_dir) == Some(child.id())
+        {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    Err(format!(
-        "Talon's local backend did not respond on 127.0.0.1:{port} within {} ms.",
-        timeout.as_millis()
-    ))
+    Err(NotReady::TimedOut(format!(
+        "Talon's local backend did not respond on 127.0.0.1:{port} within {} seconds.",
+        timeout.as_secs()
+    )))
 }
 
-fn graceful_shutdown_bridge(child: &mut Child, port: u16, instance_token: Option<&str>) {
-    // Ask the local bridge to shut down cleanly so it can destroy any managed Vast.ai instances
-    // before exiting (~15ms when idle, ~0.5-1.5s when tearing down a cloud rental).
+/// Asks the local bridge to shut down cleanly so it can destroy any managed Vast.ai instances
+/// before exiting (~15ms when idle, ~0.5-1.5s when tearing down a cloud rental).
+/// Keep the returned connection open while waiting: the bridge drops the request if it closes.
+fn request_bridge_shutdown(port: u16, instance_token: Option<&str>) -> Option<TcpStream> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
@@ -738,21 +885,59 @@ fn graceful_shutdown_bridge(child: &mut Child, port: u16, instance_token: Option
             body.len(),
             body
         );
-        if stream.write_all(req.as_bytes()).is_ok() {
-            let _ = stream.flush();
-            // Window is already hidden (<1ms perceived close); allow up to 15s for bounded cloud
-            // cleanup retries while idle local bridges still exit in ~15ms.
-            let deadline = Instant::now() + Duration::from_millis(15_000);
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(_) => break,
-                }
-            }
+        stream.write_all(req.as_bytes()).ok()?;
+        stream.flush().ok()?;
+        return Some(stream);
+    }
+    None
+}
+
+/// How long the backend may take to end cloud rentals. It gives up sooner by itself: the provider
+/// gets at most 28 seconds.
+const BRIDGE_CLOSE_LIMIT: Duration = Duration::from_secs(32);
+
+/// The backend writes this down before it asks the provider, and clears it once that worked.
+fn cloud_rental_not_ended(data_dir: &Path) -> bool {
+    let ledger = std::fs::read_to_string(data_dir.join("vast_lifecycle.json")).unwrap_or_default();
+    ["pending_destroy", "pending_stop"]
+        .iter()
+        .any(|key| ledger.contains(&format!("\"{key}\": true")))
+}
+
+/// Set for a separate Talon process that only shows the message, so the closed one can end and
+/// a new one can start meanwhile.
+const CLOUD_NOTICE: &str = "TALON_CLOUD_NOTICE";
+
+#[cfg(windows)]
+fn show_cloud_notice() {
+    if instance::ask(
+        "Talon cloud rental",
+        "Talon could not confirm that your cloud rental was ended, so it may still be costing money.\n\nTalon tries again the next time it opens. Open the Vast.ai website now to end it there?",
+    ) {
+        let _ = Command::new("explorer").arg("https://cloud.vast.ai/instances/").spawn();
+    }
+}
+
+fn graceful_shutdown_bridge(bridge: &mut Bridge, port: u16, instance_token: Option<&str>, data_dir: &Path) {
+    stop_bridge(bridge, port, instance_token);
+    #[cfg(windows)]
+    if cloud_rental_not_ended(data_dir) {
+        if let Ok(exe) = env::current_exe() {
+            let _ = Command::new(exe).env(CLOUD_NOTICE, "1").spawn();
         }
     }
-    kill_process_tree_async(child);
+    #[cfg(not(windows))]
+    let _ = data_dir;
+}
+
+fn stop_bridge(bridge: &mut Bridge, port: u16, instance_token: Option<&str>) {
+    if let Some(_request) = request_bridge_shutdown(port, instance_token) {
+        // The window is already hidden. Without a cloud rental this takes about 15 ms.
+        if bridge.has_ended_within(BRIDGE_CLOSE_LIMIT) {
+            return;
+        }
+    }
+    bridge.kill();
 }
 
 fn kill_process_tree_async(child: &mut Child) {
@@ -773,6 +958,10 @@ fn kill_process_tree_async(child: &mut Child) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if env::var_os(CLOUD_NOTICE).is_some() {
+        return show_cloud_notice();
+    }
     let app_dir = resolve_app_dir();
     let web_index = app_dir.join("web").join("index.html");
     let bridge_bin = match resolve_bridge_binary(&app_dir) {
@@ -800,6 +989,11 @@ fn main() {
         return;
     }
 
+    let title = app_title();
+    if let Some(dir) = test_dir() {
+        env::set_var("TALON_DATA_DIR", dir.join("data"));
+        env::set_var("LOCALAPPDATA", dir.join("local"));
+    }
     let (data_dir, portable_mode) = resolve_data_dir(&app_dir, default_user_data_dir());
     let _ = std::fs::create_dir_all(&data_dir);
     let settings_txt = read_settings_text(&data_dir);
@@ -813,10 +1007,25 @@ fn main() {
     }
 
     #[cfg(windows)]
-    wait_for_closing_talon();
+    {
+        let old_browser = std::cell::Cell::new(None);
+        let before_kill = || {
+            let profile = webview_data_dir(&data_dir, portable_mode).join("EBWebView");
+            old_browser.set(instance::browser_pid(&profile));
+            stop_stuck_backend(&data_dir);
+        };
+        if !instance::claim(&title, before_kill) {
+            return;
+        }
+        // A new window that connects to a browser process that is still ending never loads. On a
+        // busy PC that takes seconds. `restart_if_browser_dies` covers what is left.
+        if let Some(pid) = old_browser.get() {
+            instance::has_ended_within(pid, Duration::from_secs(10));
+        }
+    }
 
     // Kick off bridge startup immediately in parallel with window + WebView2 creation.
-    let mut launch = match start_or_attach_bridge(&app_dir, &bridge_bin, &data_dir, &settings_txt) {
+    let mut launch = match start_or_attach_bridge(&app_dir, &bridge_bin, &data_dir, &settings_txt, false) {
         Ok(l) => l,
         Err(msg) => {
             show_error_dialog("Talon — Startup Error", &msg);
@@ -827,7 +1036,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let wb = WindowBuilder::new()
-        .with_title("Talon")
+        .with_title(&title)
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_maximized(true);
     #[cfg(not(windows))]
@@ -841,6 +1050,8 @@ fn main() {
     let window = wb
         .build(&event_loop)
         .expect("failed to create Talon window");
+    #[cfg(windows)]
+    instance::mark_starting(window.hwnd());
 
     let wv_dir = webview_data_dir(&data_dir, portable_mode);
     let _ = std::fs::create_dir_all(&wv_dir);
@@ -869,14 +1080,48 @@ fn main() {
     let mut web_context = WebContext::new(Some(wv_dir));
 
     // Confirm our spawned bridge is listening before navigating WebView2 (typically ~15ms).
-    if let Some(ref mut child) = launch.child {
-        if let Err(err) = wait_for_bridge_ready(child, launch.port, Duration::from_millis(2500)) {
-            if let Some(mut c) = launch.child.take() {
-                kill_process_tree_async(&mut c);
+    let mut attempts = 1;
+    while let Some(Bridge::Started(child)) = &mut launch.child {
+        // The first start on a slow PC can take seconds while antivirus checks the new program.
+        let failure = match wait_for_bridge_ready(child, launch.port, &data_dir, Duration::from_secs(10)) {
+            Ok(()) => break,
+            // Another program can take the port just after we found it free. Use a different one.
+            Err(NotReady::Exited(_)) if attempts < 4 => {
+                attempts += 1;
+                match start_or_attach_bridge(&app_dir, &bridge_bin, &data_dir, &settings_txt, true) {
+                    Ok(again) => {
+                        launch = again;
+                        continue;
+                    }
+                    Err(msg) => msg,
+                }
             }
-            show_error_dialog("Talon — Backend Startup Failed", &err);
-            return;
+            Err(NotReady::Exited(msg) | NotReady::TimedOut(msg)) => msg,
+        };
+        if let Some(mut c) = launch.child.take() {
+            c.kill();
         }
+        show_error_dialog("Talon — Backend Startup Failed", &failure);
+        return;
+    }
+
+    #[cfg(windows)]
+    let page_created = restart_if_browser_dies(window.hwnd(), &webview_data_dir(&data_dir, portable_mode));
+    // Before the page starts loading, which can take seconds on a busy PC.
+    #[cfg(windows)]
+    if let Some(bridge) = &launch.child {
+        session_end::watch(
+            window.hwnd(),
+            session_end::Backend {
+                port: launch.port,
+                token: launch.instance_token.clone(),
+                pid: match bridge {
+                    Bridge::Started(child) => child.id(),
+                    Bridge::TakenOver(pid) => *pid,
+                },
+                data_dir: data_dir.clone(),
+            },
+        );
     }
 
     let url = format!("http://127.0.0.1:{}", launch.port);
@@ -903,6 +1148,10 @@ fn main() {
                     capture: req.body().starts_with("library-snapshot:"),
                 });
             }
+            #[cfg(windows)]
+            if let Some(("theme-changed", theme @ ("light" | "dark"))) = req.body().split_once(':') {
+                let _ = proxy.send_event(UserEvent::ThemeChanged { light: theme == "light" });
+            }
             if req.body().trim() == "app-close-confirm" {
                 let _ = proxy.send_event(UserEvent::ForceClose);
             }
@@ -911,8 +1160,10 @@ fn main() {
     {
         Ok(wv) => wv,
         Err(err) => {
+            #[cfg(windows)]
+            page_created.store(true, Ordering::Relaxed);
             if let Some(mut c) = launch.child.take() {
-                graceful_shutdown_bridge(&mut c, launch.port, launch.instance_token.as_deref());
+                graceful_shutdown_bridge(&mut c, launch.port, launch.instance_token.as_deref(), &data_dir);
             }
             show_error_dialog(
                 "Talon — WebView2 Runtime Required",
@@ -923,6 +1174,8 @@ fn main() {
             return;
         }
     };
+    #[cfg(windows)]
+    page_created.store(true, Ordering::Relaxed);
 
     // Wry creates its child above existing siblings. Let it render behind the
     // preview while the page loads, including requestAnimationFrame callbacks.
@@ -931,7 +1184,7 @@ fn main() {
         cover.raise();
         if let Err(err) = webview.set_visible(true) {
             if let Some(mut child) = launch.child.take() {
-                graceful_shutdown_bridge(&mut child, launch.port, launch.instance_token.as_deref());
+                graceful_shutdown_bridge(&mut child, launch.port, launch.instance_token.as_deref(), &data_dir);
             }
             show_error_dialog(
                 "Talon — Startup Error",
@@ -978,6 +1231,7 @@ fn main() {
             #[cfg(windows)]
             Event::UserEvent(UserEvent::PageReady { light: is_light, capture }) => {
                 preview.take();
+                instance::mark_ready(window.hwnd());
                 if closing_until.is_some() {
                     let proxy = close_proxy.clone();
                     let started = capture
@@ -999,25 +1253,30 @@ fn main() {
                     }
                 }
                 startup_captured = true;
-                if is_light != theme_marker.is_file() {
-                    if is_light {
-                        let _ = std::fs::write(&theme_marker, b"");
-                    } else {
-                        let _ = std::fs::remove_file(&theme_marker);
-                    }
+                save_theme_marker(&theme_marker, is_light);
+            }
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::ThemeChanged { light: is_light }) => {
+                // Closing takes a new picture. If that fails, the next start draws its plain
+                // placeholder in the right theme instead of showing the old picture.
+                save_theme_marker(&theme_marker, is_light);
+                if let Some(cache) = &cache {
+                    cache.discard();
                 }
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                #[cfg(windows)]
+                instance::mark_close_asked(window.hwnd());
                 // Ask the UI to cycle through any unsaved boards (Save / OK / Cancel).
                 // If no boards are dirty, JS immediately posts `app-close-confirm` (<2ms).
                 let script = "if (typeof window.__talonRequestAppClose === 'function') { window.__talonRequestAppClose(); } else if (window.ipc) { window.ipc.postMessage('app-close-confirm'); }";
                 if webview.evaluate_script(script).is_err() {
                     window.set_visible(false);
                     if let Some(mut child) = bridge_child.take() {
-                        graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref());
+                        graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref(), &data_dir);
                     }
                     *control_flow = ControlFlow::Exit;
                 }
@@ -1026,6 +1285,8 @@ fn main() {
                 // The window vanishes immediately (<1ms perceived close), before any cleanup.
                 // First refresh the startup picture out of sight. The next launch opens at the
                 // startup size, so a picture of any other size would not be used.
+                #[cfg(windows)]
+                instance::mark_closing(window.hwnd());
                 #[cfg(windows)]
                 if closing_until.is_none() {
                     let limit = Instant::now() + Duration::from_millis(1500);
@@ -1038,7 +1299,6 @@ fn main() {
                             .is_ok()
                     {
                         let _ = window.set_skip_taskbar(true);
-                        hold_closing_lock(0);
                         *control_flow = ControlFlow::WaitUntil(limit);
                         return;
                     }
@@ -1046,13 +1306,13 @@ fn main() {
                 // Hidden before graceful bridge & Vast cleanup, which can take longer.
                 window.set_visible(false);
                 if let Some(mut child) = bridge_child.take() {
-                    graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref());
+                    graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref(), &data_dir);
                 }
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
                 if let Some(mut child) = bridge_child.take() {
-                    graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref());
+                    graceful_shutdown_bridge(&mut child, bridge_port, instance_token.as_deref(), &data_dir);
                 }
             }
             _ => {}

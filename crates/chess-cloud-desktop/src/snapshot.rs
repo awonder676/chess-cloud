@@ -69,6 +69,11 @@ impl Cache {
         }
     }
 
+    /// Forgets the saved picture, because it no longer looks like the app.
+    pub fn discard(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
     fn save(&self, png: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         let tmp = self

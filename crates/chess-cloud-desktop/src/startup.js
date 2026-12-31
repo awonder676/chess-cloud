@@ -1,9 +1,7 @@
 // Only the initial, untouched library is eligible. Never capture the desktop.
 if (window === window.top) {
   window.__talonNativeStartup = true;
-  // Closing Talon reloads the hidden page once to picture the next startup, which begins fresh.
-  if (window.name === 'talon-closing') sessionStorage.clear();
-  document.addEventListener('DOMContentLoaded', () => {
+  const start = () => {
     // Don't animate the initial selection, palette or layout over the saved image.
     const instant = document.createElement('style');
     instant.textContent = 'body *, body *::before, body *::after { transition: none !important; }';
@@ -42,5 +40,8 @@ if (window === window.top) {
     Promise.resolve(window.talonReady)
       .then(() => window.talonInitialLibrary)
       .then(reveal, () => reveal(false));
-  }, { once: true });
+  };
+  // A quick reload from the cache can finish parsing before this script runs.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
 }

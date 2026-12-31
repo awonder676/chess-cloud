@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 
 const script = readFileSync(new URL('../crates/chess-cloud-desktop/src/startup.js', import.meta.url), 'utf8');
 
-for (const scenario of ['library', 'error', 'board', 'dialog', 'input']) {
+for (const scenario of ['library', 'late', 'error', 'board', 'dialog', 'input']) {
   test('startup handoff for ' + scenario, async () => {
     const messages = [];
     const frames = [];
@@ -19,6 +19,8 @@ for (const scenario of ['library', 'error', 'board', 'dialog', 'input']) {
     let fontsReady;
     const theme = scenario === 'error' ? 'light' : 'dark';
     const document = {
+      // 'late': a cached reload was already parsed when the script ran, so no event follows.
+      readyState: scenario === 'late' ? 'interactive' : 'loading',
       head: { appendChild() { styles++; } },
       createElement() { return { remove() { styles--; } }; },
       fonts: { ready: new Promise(resolve => { fontsReady = resolve; }) },
@@ -29,12 +31,13 @@ for (const scenario of ['library', 'error', 'board', 'dialog', 'input']) {
         return selector.startsWith('#databasesView') ? scenario !== 'board' : scenario === 'dialog';
       },
     };
-    runInNewContext(script, { window, document, Promise, AbortSignal, requestAnimationFrame: fn => frames.push(fn) });
+    const run = () => runInNewContext(script, { window, document, Promise, AbortSignal, requestAnimationFrame: fn => frames.push(fn) });
     window.talonReady = Promise.resolve();
     window.talonInitialLibrary = new Promise((resolve, reject) => {
       finish = scenario === 'error' ? reject : resolve;
     });
-    listeners.DOMContentLoaded();
+    run();
+    if (scenario !== 'late') listeners.DOMContentLoaded();
     assert.equal(window.__talonNativeStartup, true);
     assert.equal(styles, 1);
     await setImmediate();
@@ -56,7 +59,7 @@ for (const scenario of ['library', 'error', 'board', 'dialog', 'input']) {
       frames.shift()();
       await setImmediate();
     }
-    const action = scenario === 'library' ? 'library-snapshot:' : 'library-ready:';
+    const action = ['library', 'late'].includes(scenario) ? 'library-snapshot:' : 'library-ready:';
     assert.deepEqual(messages, [action + theme]);
     assert.equal(frames.length, 0);
     if (scenario === 'library') {
