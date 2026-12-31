@@ -1,0 +1,4 @@
+# Build Microsoft's C++ runtime into the programs. Most new PCs don't have it, and without it
+# Talon fails to open with "VCRUNTIME140.dll was not found".
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

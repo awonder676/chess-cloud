@@ -46,9 +46,9 @@
 
 All core features work **100% offline with zero setup**:
 
-1. Download **`Talon-v0.1.0-windows-x64.zip`** from the [Releases](https://github.com/awonder676/chess-cloud/releases) page and extract it anywhere.
-2. Double-click **`Talon.exe`**.
-3. Drop `stockfish.exe` into the `engines/` folder.
+1. Download the newest version from the [Releases](https://github.com/awonder676/chess-cloud/releases) page: run the setup, or extract the zip anywhere.
+2. Open **Talon** from the Start menu, or double-click **`Talon.exe`** in the extracted folder.
+3. Stockfish is included. Add other engines from the engine menu.
 4. Import a `.cbh`/`.2cbh` reference database or connect a Vast.ai / SSH server anytime — neither is required to use Talon.
 
 ### Importing `.cbh` / `.2cbh` Databases & TWIC

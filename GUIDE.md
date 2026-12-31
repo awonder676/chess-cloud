@@ -15,6 +15,7 @@
     - **👁 Hide / Unhide** · **🗑 Move to Recently Deleted** (auto-flushes after 14 days, restorable anytime)
   - **☁ Sync Online Games:** Pulls your Chess.com and Lichess games directly from the free public APIs into a local `MyWork` PGN database, auto-tagging **Titled Tuesday** games and deduplicating on re-sync.
   - **Titled Tuesday games:** type `Titled Tuesday` in the event box of any open database, or use Ctrl+F.
+  - **Latest games:** press **Get latest games** in Find games (`Ctrl+F`) to download recent tournament games from Lichess's official broadcasts. They stay in their own small file (`data/live/latest-games.bin`), show above the other results, and work offline. Unfinished games are left out of opening statistics, and a game is shown once when TWIC also brings it.
 - **Board & Analysis Workspace:**
   - **Engines:** Local Stockfish & Lc0 spawn lazily on demand (0 MB idle) and auto-unload when toggled off or when closing a board. Connect to **Vast.ai** cloud engines in 1 click via **Cloud / SSH** with automatic idle/exit destroy guardrails.
   - **Twin-Board Compare (`⇄`):** Split-CPU dual Stockfish with tandem **Link Moves** and **Sandbox / What-If (`✎`)** mode.
@@ -55,6 +56,7 @@ Talon includes a built-in Rust CLI (`chess-cloud-cli.exe`) that reads ChessBase 
    .\chess-cloud-cli.exe db build-cbh "C:\path\to\Mega2025.2cbh" --out data\db --threads 8
    ```
    *(You can also keep it updated weekly via TWIC: `.\chess-cloud-cli.exe db update-twic 1600 1610 --out data\db`)*
+   *(Updates add games to a small recent index and leave the big one alone. `.\chess-cloud-cli.exe db merge --out data\db` joins the two. It is rarely needed, takes about a minute and needs about 7 GB free for 17 million games.)*
 
 2. **Convert a Single `.cbh` / `.2cbh` Database → Full Annotated `.pgn`:**
    ```powershell
@@ -103,7 +105,7 @@ Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.2
 3. **Connect your Vast.ai API Key in Talon:**
    - Copy your API key from **Vast.ai → Account → API Key**.
    - In Talon, click **Cloud / SSH** (top-right) → **API Key & Manual SSH** tab → paste your key → click **Save Key**.
-   - *(Stored locally in `data/.vast_api_key` on your machine only; never uploaded or committed.)*
+   - *(Stored in `data/.vast_api_key` on your machine only; never uploaded or committed. On Windows it is encrypted for your Windows account, so paste the key again on another PC.)*
 
 ### Part B: Renting & Connecting in 1 Click
 
@@ -242,6 +244,7 @@ You can also point Talon at custom workspace or reference DB folders (such as a 
 
 ### Updating Talon Without Losing Data
 
+- **Installed with setup.exe:** Close Talon and run the newer setup. Your data is kept in `%LOCALAPPDATA%\Talon\data`, and uninstalling Talon leaves it there too.
 - **Portable zip installs:** Extract the new release zip into a new folder, then copy your existing `data/` folder (and `engines/` folder, if used) into the new folder — or overwrite only `Talon.exe`, `chess-cloud-bridge.exe`, `chess-cloud-cli.exe`, and `web/`, leaving `data/` and `engines/` untouched.
 - **Per-user installs:** Replace the application binaries/files in your install folder; your user data in `%LOCALAPPDATA%\Talon\data` and browser state in `%LOCALAPPDATA%\Talon\webview` remain intact.
 
@@ -255,6 +258,7 @@ You can also point Talon at custom workspace or reference DB folders (such as a 
 - **"Missing Application Component" / "Missing Interface Assets":** Re-extract the full release zip so `Talon.exe`, `chess-cloud-bridge.exe`, and the `web/` folder sit together in the same directory.
 - **"WebView2 Runtime Required" (Windows):** Download and install the Microsoft Edge WebView2 Evergreen Standalone Installer from `https://developer.microsoft.com/en-us/microsoft-edge/webview2/`.
 - **Port 8787 already in use:** Talon automatically checks whether the listener on `127.0.0.1:8787` is a compatible Talon bridge for the same workspace. If another application is using port 8787 (or another Talon workspace is running), Talon automatically picks a free localhost port and runs cleanly without interfering with the other process.
+- **"Backend Startup Failed":** The message shows the reason, which is also saved in `backend-errors.log` in your Talon data folder.
 - **Local engine not detected:** Place `stockfish.exe` (and/or `lc0.exe` + `.pb.gz` weights) inside `engines/` next to `Talon.exe` (or inside `<data_dir>/engines/`), or set `stockfish_bin` / `lc0_bin` in `desktop_settings.json`.
 
 ### For AI Coding Agents
@@ -273,7 +277,7 @@ Run the automated packaging script from the repository root:
 ```
 *(Pass `-SkipBuild` to package already-compiled release binaries, or `-Portable` to include `portable.txt`.)*
 
-The script stages only allowlisted executables, `web/` assets, docs, and import scripts into `dist/Talon-v<version>-windows-x64/`, automatically fails if any personal `.pgn`/`.cbh`/index/credential/settings/build files are detected, and creates `dist/Talon-v<version>-windows-x64.zip`.
+The script stages only allowlisted executables, `web/` assets, docs, and import scripts into `dist/Talon-v<version>-windows-x64/`, automatically fails if any personal `.pgn`/`.cbh`/index/credential/settings/build files are detected, and creates `dist/Talon-v<version>-windows-x64.zip`. It also creates `dist/Talon-v<version>-windows-x64-setup.exe` with Inno Setup 7 (`winget install JRSoftware.InnoSetup.7`); pass `-NoSetup` to skip it.
 
 ### Creating the Release on GitHub
 

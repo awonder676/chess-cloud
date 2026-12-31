@@ -14,6 +14,11 @@
 param(
   [string]$Version = "",
   [switch]$SkipBuild,
+  # Folder with stockfish.exe and STOCKFISH_LICENSE.txt to include in the package.
+  [string]$StockfishDir = "",
+  [switch]$NoEngine,
+  # Make only the zip, without setup.exe (which needs Inno Setup 7).
+  [switch]$NoSetup,
   [switch]$Portable
 )
 
@@ -60,6 +65,29 @@ foreach ($reqBin in @($desktopExe, $bridgeExe, $cliExe)) {
   }
 }
 
+# A program that needs the Visual C++ runtime does not open on PCs without it.
+foreach ($bin in @($desktopExe, $bridgeExe, $cliExe)) {
+  $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($bin))
+  if ($text -match 'VCRUNTIME140|MSVCP140|api-ms-win-crt-') {
+    throw "$bin needs Microsoft's Visual C++ runtime ($($Matches[0])). Rebuild without -SkipBuild so .cargo\config.toml applies."
+  }
+}
+
+$iscc = @("$env:LOCALAPPDATA\Programs", $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+  ForEach-Object { Join-Path $_ "Inno Setup 7\ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $NoSetup -and -not $iscc) {
+  throw "Inno Setup 7 is needed to make setup.exe (winget install JRSoftware.InnoSetup.7). Pass -NoSetup to make only the zip."
+}
+
+if (-not $StockfishDir) { $StockfishDir = Join-Path $RepoRoot "dist\stockfish" }
+if (-not $NoEngine) {
+  foreach ($f in @("stockfish.exe", "STOCKFISH_LICENSE.txt")) {
+    if (-not (Test-Path (Join-Path $StockfishDir $f))) {
+      throw "Missing $f in $StockfishDir. Put it there, pass -StockfishDir, or pass -NoEngine to leave the engine out."
+    }
+  }
+}
+
 $pkgName = "Talon-v$Version-windows-x64"
 $distDir = Join-Path $RepoRoot "dist"
 $stageDir = Join-Path $distDir $pkgName
@@ -83,6 +111,8 @@ Copy-Item $cliExe     (Join-Path $stageDir "chess-cloud-cli.exe")
 $webAllowlist = @(
   "index.html",
   "app.js",
+  "live.js",
+  "rentals.js",
   "styles.css",
   "chess.js",
   "study.js",
@@ -128,10 +158,20 @@ Set-Content -Path (Join-Path $stageDir "data\MyWork\PUT_YOUR_PGNS_HERE.txt") -En
   "Place your personal .pgn repertoire or game files in this folder (or create new ones inside Talon)."
   "To convert existing ChessBase .cbh/.2cbh databases, see GUIDE.md."
 )
-Set-Content -Path (Join-Path $stageDir "engines\PUT_STOCKFISH_HERE.txt") -Encoding UTF8 -Value @(
-  "Optional: Place stockfish.exe (and/or lc0.exe + .pb.gz weights) in this folder for local engine analysis."
-  "Talon detects engines here automatically on launch."
-)
+if ($NoEngine) {
+  Set-Content -Path (Join-Path $stageDir "engines\PUT_STOCKFISH_HERE.txt") -Encoding UTF8 -Value @(
+    "Optional: Place stockfish.exe (and/or lc0.exe + .pb.gz weights) in this folder for local engine analysis."
+    "Talon detects engines here automatically on launch."
+  )
+} else {
+  Copy-Item (Join-Path $StockfishDir "stockfish.exe") (Join-Path $stageDir "engines\stockfish.exe")
+  Copy-Item (Join-Path $StockfishDir "STOCKFISH_LICENSE.txt") (Join-Path $stageDir "engines\STOCKFISH_LICENSE.txt")
+  Set-Content -Path (Join-Path $stageDir "engines\README.txt") -Encoding UTF8 -Value @(
+    "Stockfish is included and used automatically when you turn on analysis."
+    "Source and license: https://github.com/official-stockfish/Stockfish (GNU GPLv3, see STOCKFISH_LICENSE.txt)."
+    "To use another version, replace stockfish.exe. For Lc0, put lc0.exe and its .pb.gz weights here."
+  )
+}
 if ($Portable) {
   Set-Content -Path (Join-Path $stageDir "portable.txt") -Encoding UTF8 -Value "Portable mode enabled: Talon stores data and WebView cache inside ./data."
 }
@@ -183,3 +223,11 @@ Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Comp
 
 $zipSizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 Write-Host "Release package created and verified: $zipPath ($zipSizeMb MB)" -ForegroundColor Green
+
+# 7. Create setup.exe from the same files
+if (-not $NoSetup) {
+  $setupName = "$pkgName-setup"
+  & $iscc /Qp "/DVersion=$Version" "/DSource=$stageDir" "/DOutDir=$distDir" "/DOutName=$setupName" (Join-Path $PSScriptRoot "setup.iss")
+  if ($LASTEXITCODE -ne 0) { throw "Making setup.exe failed." }
+  Write-Host "Setup created: $(Join-Path $distDir "$setupName.exe")" -ForegroundColor Green
+}
