@@ -1198,7 +1198,9 @@ body[data-theme="light"] .dbm-tab.active { background: #ffffff; color: #111827; 
 .primary { background: var(--accent); color: #fff; font-weight: 650; min-height: 32px; padding: 5px 13px; }
 .primary:hover:not(:disabled) { background: #3b82f6; color: #fff; }
 dialog { width: min(94vw, 450px); padding: 18px; border: 1px solid #3a3a3a; border-radius: 8px; background: var(--panel); color: var(--ice); box-shadow: 0 20px 50px #000a; }
-dialog::backdrop { background: #000000aa; backdrop-filter: blur(2px); }
+/* No blur here: Low-RAM mode draws in software, where it cut the frame rate to about 15 a second. */
+dialog::backdrop { background: #000000aa; }
+#generalSettingsDialog::backdrop { background: #00000040; } /* light enough to preview a theme */
 dialog h2 { font-size: 16px; margin-bottom: 10px; }
 dialog label { display: block; margin-top: 9px; font-size: 12.5px; }
 dialog label span { font-size: 11px; color: var(--muted); display: block; }
@@ -1388,6 +1390,12 @@ body[data-theme="light"] .mini-var { border-left-color: #d1d5db; color: #374151;
 }
 .cloud-filter-bar label { margin: 0; display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
 .cloud-filter-bar input[type="number"] { width: 78px; }
+.cloud-on-close { display: flex; align-items: center; gap: 8px; margin: 2px 0 8px; }
+.cloud-on-close label { margin: 0; white-space: nowrap; }
+.cloud-on-close select { width: auto; flex: none; margin: 0; padding: 4px 6px; font-size: 12px; }
+.cloud-on-close .note { margin: 0; }
+.rental-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+button.st-pill { border: 0; cursor: pointer; }
 .cloud-table-wrap {
   max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 6px;
   scrollbar-width: thin; scrollbar-color: #3a3a3a transparent;
@@ -1842,6 +1850,11 @@ body[data-theme="light"] .mini-mv.active { background: #4b5563; color: #fff; }
 #filterDialog #fScopeInput { width:100%; }
 #filterDialog #fScopeSelect { display:none; }
 #filterDialog #filterError:empty { display:none; }
+.live-row { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:14px; }
+.live-row #liveNote { color:var(--muted); font-size:12px; }
+.live-row #liveNote.live-problem { color:var(--ice); }
+.live-row button { display:flex; align-items:center; gap:6px; flex:none; border:1px solid var(--line); }
+.live-row button svg { width:14px; height:14px; }
 #filterDialog footer { display:flex; gap:8px; justify-content:flex-end; }
 #filterDialog :is(#fWhite,#fBlack) { font-size:15px; }
 #filterDialog #fTabFields > .grid-2 label { font-weight:600; color:var(--ice); }

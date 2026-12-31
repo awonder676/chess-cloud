@@ -3282,6 +3282,11 @@ function connectBridge() {
   sock.onopen = () => {
     if (sock !== ws) return;
     updateConnectionUi(true, 'Connected');
+    if (cloudLinkNotice) {
+      cloudLinkNotice = '';
+      setVastBanner('');
+      toast('Cloud connection is back');
+    }
     loadLc0WeightsList();
     if (!analyzePaused) scheduleAnalyze();
   };
@@ -3293,6 +3298,9 @@ function connectBridge() {
     switch (evt.event) {
       case 'status_snapshot':
         applyBridgeStatus(evt.status);
+        break;
+      case 'cloud_rentals':
+        TalonRentals.onConnect(evt);
         break;
       case 'engine_info':
         // Ignore currmove-only or PV-less UCI info lines so stale cross-turn scores can NEVER invert the eval bar!
@@ -3358,7 +3366,21 @@ function connectBridge() {
     if (sock !== ws) return;
     updateConnectionUi(false, 'Reconnecting…');
     wsReconnectTimer = setTimeout(connectBridge, 3500);
+    if (isCloudMode()) showCloudLinkNotice(sock);
   };
+}
+
+let cloudLinkNotice = '';
+
+// Says why the cloud engine went quiet. Asked only when its connection has just failed.
+async function showCloudLinkNotice(sock) {
+  const { notice } = await localApiFetch('/api/vast/tunnel/status').catch(() => ({}));
+  if (!notice || sock !== ws || connected || !isCloudMode()) return;
+  updateConnectionUi(false, notice.message);
+  if (notice.message === cloudLinkNotice) return;
+  cloudLinkNotice = notice.message;
+  setVastBanner(notice.message, !notice.retrying);
+  toast(`Cloud: ${notice.message}`);
 }
 
 function activeEngineList() {
@@ -4578,7 +4600,7 @@ function makeDbmGameRow(g, isMyWorkPath, tbody) {
   const tr = document.createElement('tr');
   tr.style.height = `${DBM_ROW_H}px`;
   const mwPath = isMyWorkPath || g._myworkPath || null;
-  const num = mwPath ? ((g.index ?? 0) + 1) : ((g.id ?? 0) + 1);
+  const num = mwPath ? ((g.index ?? 0) + 1) : g.live ? 'New' : ((g.id ?? 0) + 1);
   const rowKey = mwPath ? `${mwPath}#${g.index}` : `baza#${g.id}`;
   if (dbmVirtState.activeKey === rowKey) tr.classList.add('active-row');
   const vcs = g.vcs || (g.pgn ? summarizePgnVcs(g.pgn).vcs : '');
@@ -6101,36 +6123,52 @@ if ($('nextDbGameBtn')) $('nextDbGameBtn').onclick = () => loadAdjacentDbGame(1)
 let desktopSettingsCache = { disable_gpu: false, stockfish_hash_mb: 128 };
 cfg.autoUnloadEngine = true; // Always auto-unload idle engines by default
 if ($('generalSettingsBtn')) {
+  // Open at once. The fields that need the bridge stay disabled until their values arrive,
+  // and Save leaves out any that never did.
   $('generalSettingsBtn').onclick = async () => {
-    try {
-      desktopSettingsCache = await bridgeFetch('/api/desktop-settings');
-    } catch {}
-    if ($('gsDisableGpu')) $('gsDisableGpu').checked = Boolean(desktopSettingsCache.disable_gpu);
-    if ($('gsSfHash')) $('gsSfHash').value = String(desktopSettingsCache.stockfish_hash_mb || 128);
+    for (const id of ['gsDisableGpu', 'gsSfHash', 'gsDefaultRefDb']) $(id).disabled = true;
     if ($('gsHomeLayout')) $('gsHomeLayout').value = cfg.homeLayout || 'A';
+    $('gsUiTheme').replaceChildren(...UI_PALETTE_CATALOG.map(u => new Option(u.name, u.palette)));
+    $('gsUiTheme').value = currentUiPalette().palette;
     if ($('gsRouteSingleGame')) $('gsRouteSingleGame').checked = cfg.routeSingleGamePgns !== false;
-    if ($('gsDefaultRefDb')) {
-      await populateDefaultRefDbSelect($('gsDefaultRefDb'), cfg.defaultRefDb || '');
-    }
     if ($('gsAutoSave')) $('gsAutoSave').checked = Boolean(cfg.autoSaveLinked);
     if ($('gsShowEco')) $('gsShowEco').checked = cfg.showOpeningName !== false;
     if ($('gsVerticalTabs')) $('gsVerticalTabs').checked = Boolean(cfg.verticalTabs);
     if ($('gsStatus')) $('gsStatus').textContent = '';
-    $('generalSettingsDialog')?.showModal();
+    $('generalSettingsDialog').showModal();
+    await Promise.all([
+      bridgeFetch('/api/desktop-settings').then(settings => {
+        desktopSettingsCache = settings;
+        $('gsDisableGpu').checked = Boolean(settings.disable_gpu);
+        $('gsSfHash').value = String(settings.stockfish_hash_mb || 128);
+        $('gsDisableGpu').disabled = $('gsSfHash').disabled = false;
+      }).catch(() => { $('gsStatus').textContent = 'Performance settings could not be loaded.'; }),
+      populateDefaultRefDbSelect($('gsDefaultRefDb'), cfg.defaultRefDb || '').then(() => {
+        $('gsDefaultRefDb').disabled = false;
+      }),
+    ]);
   };
+  // Show a picked theme behind the open box. Closing without saving returns to the saved one.
+  $('gsUiTheme').onchange = () => {
+    const theme = UI_PALETTE_CATALOG.find(u => u.palette === $('gsUiTheme').value);
+    if (theme) showUiPalette(theme);
+  };
+  $('generalSettingsDialog').addEventListener('close', () => showUiPalette(currentUiPalette()));
 }
 if ($('generalSettingsForm')) {
   $('generalSettingsForm').onsubmit = async e => {
     e.preventDefault();
     const prevGpu = Boolean(desktopSettingsCache.disable_gpu);
-    const nextDesktop = {
+    const nextDesktop = $('gsDisableGpu').disabled ? null : {
       disable_gpu: Boolean($('gsDisableGpu')?.checked),
       stockfish_hash_mb: Number($('gsSfHash')?.value) || 128,
     };
     cfg.autoUnloadEngine = true;
     cfg.homeLayout = $('gsHomeLayout')?.value || 'A';
+    const theme = UI_PALETTE_CATALOG.find(u => u.palette === $('gsUiTheme').value);
+    if (theme) setUiPalette(theme);
     cfg.routeSingleGamePgns = $('gsRouteSingleGame') ? Boolean($('gsRouteSingleGame').checked) : true;
-    cfg.defaultRefDb = $('gsDefaultRefDb')?.value || '';
+    if (!$('gsDefaultRefDb').disabled) cfg.defaultRefDb = $('gsDefaultRefDb').value;
     cfg.autoSaveLinked = Boolean($('gsAutoSave')?.checked);
     cfg.showOpeningName = Boolean($('gsShowEco')?.checked);
     cfg.verticalTabs = Boolean($('gsVerticalTabs')?.checked);
@@ -6139,15 +6177,20 @@ if ($('generalSettingsForm')) {
     if (typeof syncPrepDbOptions === 'function') syncPrepDbOptions();
     if (typeof applyTabsOrientation === 'function') applyTabsOrientation();
     if ($('openingBadge')) $('openingBadge').hidden = (cfg.showOpeningName === false) || !$('openingBadge').textContent;
+    $('generalSettingsDialog').close();
     if (!$('databasesView')?.hidden) loadDatabasesWindow();
-    try {
-      desktopSettingsCache = await bridgeFetch('/api/desktop-settings', {
-        method: 'POST',
-        body: JSON.stringify(nextDesktop),
-      });
-    } catch {}
-    $('generalSettingsDialog')?.close();
-    if (prevGpu !== nextDesktop.disable_gpu) {
+    if (nextDesktop) {
+      try {
+        desktopSettingsCache = await bridgeFetch('/api/desktop-settings', {
+          method: 'POST',
+          body: JSON.stringify(nextDesktop),
+        });
+      } catch {
+        toast('Could not save the performance settings. The other settings were saved.');
+        return;
+      }
+    }
+    if (nextDesktop && prevGpu !== nextDesktop.disable_gpu) {
       toast(`Saved! Restart Talon to apply Low-RAM GPU ${nextDesktop.disable_gpu ? 'ON' : 'OFF'}.`);
     } else {
       toast('Settings saved');
@@ -6546,7 +6589,7 @@ function renderSetupBoard() {
 function populateFilterScopes() {
   const opened = !$('databasesView').hidden && $('databasesView').classList.contains('db-opened');
   const hasRef = Boolean(cachedDbCatalog?.hasRefIndex);
-  const opts = [new Option('My Work (' + dbmAllMyWorkPaths.length + ' PGNs)', 'all-mywork')];
+  const opts = [new Option('My Work (' + dbmAllMyWorkPaths.length + ' PGNs)', 'all-mywork'), new Option('Latest games', 'latest')];
   if (hasRef) {
     opts.push(new Option('Reference · ' + getRefDbLabel(), 'baza'));
     opts.push(new Option('All databases including reference', 'all'));
@@ -6620,6 +6663,7 @@ async function openFilterDialog(player = '') {
   document.querySelector('[data-ftab="fields"]').click();
   $('fMore').open = Boolean($('fEvent').value || $('fEco').value || $('fMinYear').value || $('fMaxYear').value || $('fResult').value !== 'any');
   $('filterDialog').showModal();
+  TalonLive.opened();
   $('fWhite').focus();
   $('fWhite').select();
 }
@@ -6701,10 +6745,10 @@ $('filterForm').onsubmit = async e => {
   try {
     const selectedKeys = new Set(dbmSelectedDbs);
     const wantBaza = scope === 'baza' || scope === 'all' || (scope === 'selected' && selectedKeys.has('baza'));
-    const mwPaths = singlePath ? [singlePath] : scope === 'baza' ? [] : scope === 'selected'
+    const mwPaths = singlePath ? [singlePath] : scope === 'baza' || scope === 'latest' ? [] : scope === 'selected'
       ? [...selectedKeys].filter(k => k !== 'baza')
       : dbmAllMyWorkPaths.slice();
-    if (!mwPaths.length && !wantBaza) {
+    if (!mwPaths.length && !wantBaza && scope !== 'latest' && scope !== 'all-mywork') {
       status.textContent = 'No PGNs in this scope. Choose another database or import a PGN.';
       return;
     }
@@ -6727,7 +6771,7 @@ $('filterForm').onsubmit = async e => {
       if (!fen) { $('filterError').textContent = 'Enter a FEN or set up a position.'; return; }
       try {
 
-        const rows = [];
+        const rows = await TalonLive.search(scope, { fen, minElo: Number($('fMinElo').value) || 0 }, request.signal);
         let totalBaza = 0;
         let bazaMs = 0;
 
@@ -6759,6 +6803,7 @@ $('filterForm').onsubmit = async e => {
             min_elo: String(Number($('fMinElo').value) || 0),
             exclude: 'fics',
             limit: '80',
+            live: 'false',
           });
           const data = await bridgeFetch(`/api/db/lookup?${q.toString()}`, { signal: request.signal });
           totalBaza = data.matched_games || 0;
@@ -6791,7 +6836,7 @@ $('filterForm').onsubmit = async e => {
     };
 
     try {
-      const rows = [];
+      const rows = await TalonLive.search(scope, filter, request.signal);
       let referenceTotal = 0;
       let referenceShown = 0;
       let completed = 0;
@@ -8297,7 +8342,7 @@ async function toggleManualMode() {
       await localApiFetch(`/api/vast/instances/${activeVastInstanceMeta.id}/timer`, {
         method: 'POST',
         body: JSON.stringify({ enabled: enable, minutes: 60 }),
-      }).catch(() => {});
+      }).then(res => { if (!enable) TalonRentals.noLimitNote(res); }).catch(() => {});
     }
     timerState = { ...t };
     renderSessionTimer();
@@ -8331,7 +8376,7 @@ $('warnManualBtn').onclick = async () => {
       await localApiFetch(`/api/vast/instances/${activeVastInstanceMeta.id}/timer`, {
         method: 'POST',
         body: JSON.stringify({ enabled: false }),
-      }).catch(() => {});
+      }).then(TalonRentals.noLimitNote).catch(() => {});
     }
     timerState = { ...t };
     renderSessionTimer();
@@ -8434,7 +8479,8 @@ function isTransientSshBootError(msg) {
     m.includes('kex_exchange_identification') ||
     m.includes('banner exchange') ||
     m.includes('timed out') ||
-    m.includes('broken pipe')
+    m.includes('broken pipe') ||
+    m.includes('its own key yet')
   );
 }
 
@@ -8581,6 +8627,7 @@ async function loadVastConfig() {
   try {
     const data = await localApiFetch('/api/vast/config');
     vastKeyConfigured = Boolean(data.configured);
+    TalonRentals.showChoice(data.on_close);
     if ($('vastKeyStatus')) {
       $('vastKeyStatus').innerHTML = data.configured
         ? `Saved (${escHtml(data.masked_key || '••••')}) in <code>data/.vast_api_key</code>`
@@ -8836,7 +8883,7 @@ async function loadVastOffers() {
         <td style="text-align:right"><button type="button" class="primary-sm vast-rent-btn">▶ Launch</button></td>
       `;
       tr.querySelector('.vast-rent-btn').onclick = async () => {
-        if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\nSafety: Auto-destroys after 60 min or when you close Talon.`)) return;
+        if (!confirm(`Launch Vast.ai box #${o.id}?\n\n${o.cpu_name} (${Math.round(o.cpu_cores_effective)} CPUs) · ${o.gpu_name}\nCost: $${o.dph_total.toFixed(3)}/hr\n\n${TalonRentals.launchNote()}`)) return;
         try {
           setVastBanner(`Renting offer #${o.id} ($${o.dph_total.toFixed(3)}/hr · ${o.cpu_name})…`);
           const res = await localApiFetch('/api/vast/rent', {
@@ -8926,6 +8973,7 @@ async function loadVastInstances() {
           <button type="button" class="outline-btn danger-btn vi-del" title="Destroy instance to stop all billing">✕ Destroy</button>
         </td>
       `;
+      if (data.left_on?.includes(inst.id)) TalonRentals.markLeftOn(tr, inst.id);
       tr.querySelector('.vi-conn')?.addEventListener('click', () => connectToVastInstance(inst));
       tr.querySelector('.vi-start')?.addEventListener('click', async () => {
         try {
@@ -9607,7 +9655,14 @@ if ($('uiThemeToggle')) {
     cfg.uiTheme = (cfg.uiTheme === 'light') ? 'dark' : 'light';
     writeJSON(STORAGE_CFG, cfg);
     applyUiTheme(cfg.uiTheme);
+    noteThemeForNextStart();
   };
+}
+
+// The desktop app opens its window before this page loads. Tell it about a new theme now, so it
+// starts in that theme and never shows a startup picture taken in the old one.
+function noteThemeForNextStart() {
+  window.ipc?.postMessage('theme-changed:' + (cfg.uiTheme === 'light' ? 'light' : 'dark'));
 }
 
 // 1-second local countdown ticker
@@ -9659,6 +9714,30 @@ const TABLE_SURFACE_CATALOG = [
   { id: 'slate',    name: 'Studio Slate',    c1: '#435064', c2: '#2d3748' },
   { id: 'charcoal', name: 'Deep Charcoal',   c1: '#242730', c2: '#15171d' },
 ];
+
+// The app theme in use. The Light/Dark button changes only the mode, so a palette
+// saved for the other mode falls back to the first one of the current mode.
+function currentUiPalette() {
+  const mode = cfg.uiTheme === 'light' ? 'light' : 'dark';
+  const ofMode = UI_PALETTE_CATALOG.filter(u => u.mode === mode);
+  const fallback = mode === 'dark' ? 'obsidian' : 'porcelain';
+  return ofMode.find(u => u.palette === cfg.uiPalette) || ofMode.find(u => u.palette === fallback);
+}
+
+// Shared by the board's Appearance window and General Settings.
+function setUiPalette({ mode, palette }) {
+  cfg.uiTheme = mode;
+  cfg.uiPalette = palette;
+  writeJSON(STORAGE_CFG, cfg);
+  showUiPalette({ mode, palette });
+  noteThemeForNextStart();
+}
+
+// Changes only what is on screen, not the saved setting.
+function showUiPalette({ mode, palette }) {
+  applyUiTheme(mode);
+  document.body.dataset.uiPalette = palette;
+}
 
 function applyAppearanceSettings() {
   document.body.dataset.boardTheme = cfg.boardTheme || 'wood';
@@ -9763,19 +9842,14 @@ function openAppearanceDialog() {
   const uiEl = $('apUiPalettes');
   if (uiEl) {
     uiEl.innerHTML = '';
-    const curMode = cfg.uiTheme || 'light';
-    const curPal = cfg.uiPalette || (curMode === 'dark' ? 'obsidian' : 'porcelain');
+    const current = currentUiPalette();
     for (const u of UI_PALETTE_CATALOG) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'theme-swatch-btn' + (curMode === u.mode && curPal === u.palette ? ' active' : '');
+      b.className = 'theme-swatch-btn' + (current === u ? ' active' : '');
       b.innerHTML = `<span class="mini-checker"><span style="background:${u.bg}"></span><span style="background:${u.fg}"></span><span style="background:${u.fg}"></span><span style="background:${u.bg}"></span></span><span>${escHtml(u.name)}</span>`;
       b.onclick = () => {
-        cfg.uiTheme = u.mode;
-        cfg.uiPalette = u.palette;
-        writeJSON(STORAGE_CFG, cfg);
-        applyUiTheme(u.mode);
-        applyAppearanceSettings();
+        setUiPalette(u);
         openAppearanceDialog();
       };
       uiEl.append(b);

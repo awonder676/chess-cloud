@@ -1,8 +1,12 @@
 use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::engine_profiles::{self, EngineProfile};
+use crate::host_keys::{self, HostKey, Known};
 use crate::import_jobs;
+use crate::live_sync::{LiveHub, LiveStatus};
 use crate::mywork;
 use crate::online_sync::{split_simple_pgns, utc_start_seconds, SavedGames};
+use crate::owner::Owner;
+use crate::rentals;
 use crate::vast;
 use crate::watchdog::SessionWatchdog;
 use axum::extract::ws::{Message, WebSocket};
@@ -15,6 +19,7 @@ use chess_cloud_core::{
     AnalyzeRequest, BridgeEvent, BridgeStatus, ContemptProfile, ContemptProfileId, EngineId,
     ExtendSessionRequest, SessionTimerRequest, ShutdownRequest, UpdateContemptRequest,
 };
+use chess_cloud_db::live::{LiveQuery, LiveSearchResponse, LIVE_ID_BASE};
 use chess_cloud_db::{CategoryFilter, CategoryFlags, DbReader};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -40,12 +45,14 @@ pub struct AppState {
     pub sf_hash_mb: u64,
     pub lc0: Arc<UciEngine>,
     pub db: Arc<std::sync::RwLock<Option<Arc<DbReader>>>>,
+    pub live: Arc<LiveHub>,
     pub data_dir: PathBuf,
     pub mywork_dir: PathBuf,
     pub mywork_index: Arc<mywork::MyWorkIndex>,
     pub import_jobs: Arc<import_jobs::ImportJobManager>,
     pub bind_port: u16,
     pub instance_token: Option<String>,
+    pub owner: Option<Arc<Owner>>,
     pub current_position: Arc<Mutex<CurrentPosition>>,
     pub lc0_contempt: Arc<Mutex<ContemptProfile>>,
     pub watchdog: SessionWatchdog,
@@ -208,6 +215,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/talon/identity", get(get_talon_identity))
+        .route("/api/talon/owner", post(post_talon_owner))
         .route("/status", get(get_status))
         .route("/profiles", get(get_profiles))
         .route("/analyze", post(post_analyze))
@@ -229,6 +237,8 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/db/prepare", get(get_db_prepare))
         .route("/api/db/snippets", post(post_db_snippets))
         .route("/api/db/game/{id}", get(get_db_game))
+        .route("/api/db/live", get(get_live_status).post(post_live_update))
+        .route("/api/db/live/search", get(get_live_search))
         .route("/api/mywork/tree", get(get_mywork_tree))
         .route("/api/mywork/folder", post(post_mywork_folder))
         .route("/api/mywork/file", get(get_mywork_file).post(post_mywork_file))
@@ -260,6 +270,8 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/engines/profiles/{id}/default", post(post_engine_profile_default))
         .route("/api/engines/profiles/{id}/load", post(post_engine_profile_load))
         .route("/api/vast/config", get(get_vast_config).post(post_vast_config))
+        .route("/api/vast/on-close", post(post_vast_on_close))
+        .route("/api/vast/instances/{id}/leave-on", post(post_vast_leave_on))
         .route("/api/vast/offers", post(post_vast_offers))
         .route("/api/vast/instances", get(get_vast_instances))
         .route("/api/vast/rent", post(post_vast_rent))
@@ -300,6 +312,27 @@ async fn get_talon_identity(State(state): State<AppState>) -> Json<serde_json::V
         "mywork_dir": state.mywork_dir.to_string_lossy(),
         "db_attached": state.current_db().is_some(),
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnerRequest {
+    pid: u32,
+}
+
+/// A Talon that finds this bridge still running after a crash takes it over.
+async fn post_talon_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OwnerRequest>,
+) -> StatusCode {
+    if let Err(status) = state.check_auth(&headers, None) {
+        return status;
+    }
+    match &state.owner {
+        None => StatusCode::CONFLICT, // Started by hand: whoever started it stops it.
+        Some(owner) if owner.set(req.pid) => StatusCode::NO_CONTENT,
+        Some(_) => StatusCode::GONE,
+    }
 }
 
 async fn get_status(
@@ -821,6 +854,8 @@ struct DbLookupQuery {
     min_year: Option<u16>,
     max_year: Option<u16>,
     limit: Option<usize>,
+    /// Count finished latest games too. On unless switched off.
+    live: Option<bool>,
 }
 
 async fn get_db_status(
@@ -865,8 +900,20 @@ async fn get_db_lookup(
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let fen = q.fen;
     let anchor_fen = q.anchor_fen;
+    let live = q.live.unwrap_or(true).then(|| Arc::clone(&state.live));
     let resp = tokio::task::spawn_blocking(move || {
-        db.lookup_with_continuation(&fen, anchor_fen.as_deref(), &filter, limit, 400_000)
+        if let Some(live) = &live {
+            live.sync_with_reference(&db);
+        }
+        let live = live.as_ref().map(|l| l.read());
+        db.lookup_with_continuation(
+            &fen,
+            anchor_fen.as_deref(),
+            &filter,
+            limit,
+            400_000,
+            live.as_deref(),
+        )
     })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -934,6 +981,89 @@ async fn get_db_browse(
     Ok(Json(resp))
 }
 
+async fn get_live_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LiveStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let live = Arc::clone(&state.live);
+    tokio::task::spawn_blocking(move || live.status())
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Starts a download in the background and answers at once.
+async fn post_live_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LiveStatus>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    state.live.start(state.current_db());
+    get_live_status(State(state), headers).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LiveSearchQuery {
+    fen: String,
+    white: String,
+    black: String,
+    event: String,
+    eco: String,
+    result: String,
+    sort: String,
+    ignore_colors: bool,
+    min_elo: u16,
+    min_year: u16,
+    max_year: u16,
+    limit: Option<usize>,
+}
+
+/// Searches the saved latest games only. Never waits for the network.
+async fn get_live_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LiveSearchQuery>,
+) -> Result<Json<LiveSearchResponse>, (StatusCode, String)> {
+    state
+        .check_auth(&headers, None)
+        .map_err(|s| (s, "unauthorized".to_string()))?;
+    let query = LiveQuery {
+        filter: CategoryFilter {
+            min_elo: q.min_elo,
+            min_year: q.min_year,
+            max_year: q.max_year,
+            ..Default::default()
+        },
+        white: q.white,
+        black: q.black,
+        event: q.event,
+        eco: q.eco,
+        result: q.result,
+        sort: q.sort,
+        fen: q.fen,
+        ignore_colors: q.ignore_colors,
+        limit: q.limit.unwrap_or(200).clamp(1, 1000),
+    };
+    let live = Arc::clone(&state.live);
+    let db = state.current_db();
+    tokio::task::spawn_blocking(move || {
+        if let Some(db) = db {
+            live.sync_with_reference(&db);
+        }
+        live.read().search(&query)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn get_db_game(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -942,10 +1072,13 @@ async fn get_db_game(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.current_db() else {
-        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
-    };
-    let pgn = tokio::task::spawn_blocking(move || db.game_pgn(id))
+    let db = state.current_db();
+    let live = Arc::clone(&state.live);
+    let pgn = tokio::task::spawn_blocking(move || match db {
+        _ if id >= LIVE_ID_BASE => live.read().game_pgn(id),
+        Some(db) => db.game_pgn(id),
+        None => Err(anyhow::anyhow!("database index not attached")),
+    })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -1058,12 +1191,18 @@ async fn post_db_snippets(
     state
         .check_auth(&headers, None)
         .map_err(|s| (s, "unauthorized".to_string()))?;
-    let Some(db) = state.current_db() else {
-        return Err((StatusCode::NOT_FOUND, "database index not attached".to_string()));
-    };
+    let db = state.current_db();
+    let hub = Arc::clone(&state.live);
     let plies = req.plies.unwrap_or(14);
     let snippets = tokio::task::spawn_blocking(move || {
-        db.game_snippets(&req.game_ids, req.from_fen.as_deref(), plies)
+        let from = req.from_fen.as_deref();
+        let (live, saved): (Vec<u32>, Vec<u32>) =
+            req.game_ids.iter().copied().partition(|&id| id >= LIVE_ID_BASE);
+        let mut out = db.map_or_else(Default::default, |db| db.game_snippets(&saved, from, plies));
+        if !live.is_empty() {
+            out.extend(hub.read().snippets(&live, from, plies));
+        }
+        out
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1903,6 +2042,9 @@ struct DesktopSettings {
     mywork_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     db_dir: Option<String>,
+    /// Read by `vast::on_close_action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_on_close: Option<String>,
 }
 
 fn default_sf_hash_mb() -> u32 {
@@ -1921,6 +2063,7 @@ impl Default for DesktopSettings {
             lc0_backend: None,
             mywork_dir: None,
             db_dir: None,
+            cloud_on_close: None,
         }
     }
 }
@@ -1980,6 +2123,9 @@ async fn post_desktop_settings(
     if req.db_dir.is_some() {
         merged.db_dir = req.db_dir;
     }
+    if req.cloud_on_close.is_some() {
+        merged.cloud_on_close = req.cloud_on_close;
+    }
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2016,6 +2162,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     };
     if let Ok(text) = serde_json::to_string(&snapshot) {
         let _ = sender.send(Message::Text(text.into())).await;
+    }
+    if let Some(notice) = rentals::notice(&state).await {
+        let _ = sender.send(Message::Text(notice.to_string().into())).await;
     }
 
     let mut rx = state.events.subscribe();
@@ -2073,6 +2222,7 @@ async fn get_vast_config(
         "masked_key": key.as_deref().map(vast::mask_api_key),
         "default_image": vast::DEFAULT_CLOUD_IMAGE,
         "pending_cleanup": pending_cleanup,
+        "on_close": vast::on_close_action(&state.data_dir),
         "tunnel": {
             "running": running,
             "ssh_host": t.ssh_host,
@@ -2081,6 +2231,56 @@ async fn get_vast_config(
             "local_port": t.local_port,
         }
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct OnCloseReq {
+    action: vast::EndAction,
+}
+
+/// Saves what closing Talon does to the machines it rented.
+async fn post_vast_on_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OnCloseReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.check_auth(&headers, None).map_err(|s| (s, "unauthorized".to_string()))?;
+    let failed = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let path = desktop_settings_path(&state.data_dir);
+    let mut settings = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<DesktopSettings>(&text).map_err(|e| failed(e.to_string()))?,
+        Err(_) => DesktopSettings::default(),
+    };
+    let action = match req.action {
+        vast::EndAction::Destroy => "destroy",
+        vast::EndAction::Stop => "stop",
+    };
+    settings.cloud_on_close = Some(action.to_string());
+    let body = serde_json::to_string_pretty(&settings).map_err(|e| failed(e.to_string()))?;
+    std::fs::write(&path, body).map_err(|e| failed(e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct LeaveOnReq {
+    leave_on: bool,
+}
+
+/// Saves whether one rental stays on when Talon closes.
+async fn post_vast_leave_on(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    Json(req): Json<LeaveOnReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth(&headers, None)?;
+    let mut t = state.vast_tunnel.lock().await;
+    let Some(rec) = t.managed.get_mut(&id) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    rec.leave_on = Some(req.leave_on);
+    t.persist_ledger(&state.data_dir);
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2139,6 +2339,7 @@ async fn get_vast_instances(
     Ok(Json(serde_json::json!({
         "instances": instances,
         "pending_cleanup": pending_cleanup,
+        "left_on": t.managed.values().filter(|r| r.leave_on == Some(true)).map(|r| r.id).collect::<Vec<_>>(),
         "tunnel": {
             "running": running,
             "ssh_host": t.ssh_host,
@@ -2175,18 +2376,26 @@ async fn post_vast_rent(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(vast::DEFAULT_CLOUD_IMAGE);
+    // Made before anything is rented, so a problem with it costs nothing.
+    let host_key = HostKey::create(&state.data_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let res = vast::rent_offer(
         &key,
         req.offer_id,
         image,
         req.disk_gb.unwrap_or(8.0),
         req.auto_shutdown_minutes.unwrap_or(60),
+        &host_key,
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     // Track rented instance in persistent ledger for auto-destroy on timeout or app exit.
     if let Some(cid) = res.get("new_contract").and_then(|v| v.as_u64()) {
+        if let Err(err) = host_key.save(&state.data_dir, cid) {
+            warn!(instance_id = cid, error = %err, "Could not save the key of a new rental");
+        }
         let mins = req.auto_shutdown_minutes.unwrap_or(60).clamp(5, 360);
         let deadline = Utc::now() + chrono::Duration::minutes(mins as i64);
         {
@@ -2228,82 +2437,28 @@ pub(crate) fn spawn_instance_timer_with_config(
         }
         loop {
             tokio::time::sleep(poll_interval).await;
-            let should_destroy = {
+            let action = {
+                let chosen = vast::on_close_action(&state_bg.data_dir);
                 let mut t = state_bg.vast_tunnel.lock().await;
                 let Some(rec) = t.managed.get(&cid) else {
                     t.active_timers.remove(&cid);
                     break; // Confirmed destroyed or no longer tracked
                 };
-                if t.in_flight_ops.contains(&cid) {
-                    false
-                } else if rec.pending_destroy {
-                    t.in_flight_ops.insert(cid);
-                    true
-                } else if rec.mode == vast::ManagedMode::Auto {
-                    if let Some(dl) = rec.deadline {
-                        if Utc::now() >= dl {
-                            t.in_flight_ops.insert(cid);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    // Manual or StoppedSaved: never auto-destroy on timer!
-                    false
+                match rec.due(Utc::now(), chosen) {
+                    Some(action) if t.in_flight_ops.insert(cid) => action,
+                    _ => continue,
                 }
             };
-            if !should_destroy {
-                continue;
-            }
-            let Some(k) = vast::load_api_key(
-                state_bg.vast_api_key.as_deref(),
-                &state_bg.mywork_dir,
-            ) else {
-                let msg = format!(
-                    "Auto-destroy skipped for Vast.ai #{cid}: API key missing"
-                );
-                warn!(instance_id = cid, "{msg}");
-                let mut t = state_bg.vast_tunnel.lock().await;
-                t.in_flight_ops.remove(&cid);
-                t.mark_destroy_failed(cid, msg.clone(), &state_bg.data_dir);
-                let _ = state_bg.events.send(BridgeEvent::Error {
-                    engine: None,
-                    message: msg,
-                });
-                tokio::time::sleep(retry_backoff).await;
-                continue;
-            };
-
-            warn!(instance_id = cid, "Local safety timer expired — destroying Vast.ai instance");
-            let outcome = match api_base_override.as_deref() {
-                Some(base) => vast::destroy_instance_at(base, &k, cid, retry_cfg).await,
-                None => vast::destroy_instance(&k, cid).await,
-            };
-            match outcome {
-                Ok(_) => {
-                    let mut t = state_bg.vast_tunnel.lock().await;
-                    t.in_flight_ops.remove(&cid);
-                    t.confirm_destroyed(cid, &state_bg.data_dir);
-                    if t.instance_id == Some(cid) {
-                        t.disconnect().await;
-                    }
-                    t.active_timers.remove(&cid);
+            let base = api_base_override.as_deref();
+            match rentals::end(&state_bg, base, cid, action, retry_cfg).await {
+                Ok(()) => {
+                    state_bg.vast_tunnel.lock().await.active_timers.remove(&cid);
                     break;
                 }
                 Err(err) => {
-                    let msg = format!(
-                        "Auto-destroy failed for Vast.ai #{cid} (still tracked for cleanup): {err}"
-                    );
-                    warn!(instance_id = cid, error = %err, "Timer auto-destroy failed; retaining in ledger");
-                    let mut t = state_bg.vast_tunnel.lock().await;
-                    t.in_flight_ops.remove(&cid);
-                    t.mark_destroy_failed(cid, err.to_string(), &state_bg.data_dir);
                     let _ = state_bg.events.send(BridgeEvent::Error {
                         engine: None,
-                        message: msg,
+                        message: format!("Cloud rental #{cid} could not be ended yet: {err}"),
                     });
                     tokio::time::sleep(retry_backoff).await;
                 }
@@ -2352,6 +2507,8 @@ async fn post_vast_instance_timer(
                 ),
             ));
         }
+        rec.pending_stop = false;
+        rec.leave_on.get_or_insert(false);
         let now = Utc::now();
         if req.enabled == Some(false) {
             rec.mode = vast::ManagedMode::Manual;
@@ -2512,9 +2669,20 @@ async fn post_vast_tunnel_connect(
         .map_err(|s| (s, "unauthorized".to_string()))?;
     let local_port = req.local_port.unwrap_or(8788);
     let mut t = state.vast_tunnel.lock().await;
-    t.connect(req.ssh_host.clone(), req.ssh_port, req.instance_id, local_port)
+    if let Some(id) = req.instance_id {
+        if t.in_flight_ops.contains(&id) {
+            return Err((StatusCode::CONFLICT, "This box is being stopped or destroyed.".into()));
+        }
+        // Talon rented it before boxes had their own key.
+        if t.managed.contains_key(&id) && host_keys::known(&state.data_dir, id) == Known::Missing {
+            return Err((StatusCode::CONFLICT, host_keys::NO_KEY.into()));
+        }
+    }
+    t.connect(req.ssh_host.clone(), req.ssh_port, req.instance_id, local_port, &state.data_dir)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let key = vast::load_api_key(state.vast_api_key.as_deref(), &state.mywork_dir);
+    crate::tunnel_watch::start(&t, state.vast_tunnel.clone(), key);
     Ok(Json(serde_json::json!({
         "ok": true,
         "local_url": format!("http://127.0.0.1:{local_port}"),
@@ -2548,6 +2716,7 @@ async fn get_vast_tunnel_status(
         "instance_id": t.instance_id,
         "local_port": t.local_port,
         "last_error": last_error,
+        "notice": t.notice,
     })))
 }
 
@@ -3069,12 +3238,14 @@ mod phase8_tests {
             sf_hash_mb: 64,
             lc0,
             db: Arc::new(std::sync::RwLock::new(None)),
+            live: Arc::new(LiveHub::new(tmp)),
             data_dir: tmp.to_path_buf(),
             mywork_dir,
             mywork_index: Arc::new(mywork::MyWorkIndex::new()),
             import_jobs: Arc::new(import_jobs::ImportJobManager::new()),
             bind_port: 0,
             instance_token: Some("test-token".to_string()),
+            owner: None,
             current_position: Arc::new(Mutex::new(CurrentPosition::default())),
             lc0_contempt: Arc::new(Mutex::new(ContemptProfile::preset(
                 ContemptProfileId::Objective,
@@ -3184,6 +3355,72 @@ mod phase8_tests {
     }
 
     #[tokio::test]
+    async fn closing_stops_or_destroys_rentals_and_keeps_a_record_of_failures() {
+        let tmp = std::env::temp_dir().join(format!("talon_close_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = make_test_state(&tmp);
+        // The provider takes one request at a time, and never answers well for 13.
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let provider = Router::new().fallback(move |req: axum::extract::Request| {
+            let log = log.clone();
+            async move {
+                let call = format!("{} {}", req.method(), req.uri().path());
+                let mut log = log.lock().await;
+                log.push(call.clone());
+                if call.contains("13") {
+                    (StatusCode::OK, r#"{"success":false,"msg":"try later"}"#)
+                } else if log.iter().filter(|c| **c == call).count() == 1 {
+                    (StatusCode::TOO_MANY_REQUESTS, "too frequent")
+                } else {
+                    (StatusCode::OK, r#"{"success":true}"#)
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, provider).await });
+        let retry = vast::DestroyRetryConfig {
+            max_attempts: 1,
+            base_backoff: std::time::Duration::from_millis(10),
+            request_timeout: std::time::Duration::from_millis(500),
+            rate_limit_wait: std::time::Duration::from_millis(20),
+        };
+
+        // Destroying is the default, with or without a time limit.
+        {
+            let mut t = state.vast_tunnel.lock().await;
+            t.register_rented(11, Some(Utc::now() + chrono::Duration::minutes(30)), &tmp);
+            t.register_rented(12, None, &tmp);
+            t.register_rented(13, None, &tmp);
+        }
+        rentals::end_all_on_close(&state, Some(&base), retry).await;
+        let left = vast::load_lifecycle_ledger(&tmp).instances;
+        assert_eq!(left.iter().map(|r| (r.id, r.pending_destroy)).collect::<Vec<_>>(), [(13, true)]);
+        assert!(calls.lock().await.iter().all(|c| c.starts_with("DELETE")));
+
+        // Saving the choice keeps the other settings.
+        std::fs::write(desktop_settings_path(&tmp), r#"{"disable_gpu":true,"stockfish_hash_mb":64}"#).unwrap();
+        let req = OnCloseReq { action: vast::EndAction::Stop };
+        post_vast_on_close(State(state.clone()), HeaderMap::new(), Json(req)).await.unwrap();
+        let saved = std::fs::read_to_string(desktop_settings_path(&tmp)).unwrap();
+        assert!(saved.contains(r#""disable_gpu": true"#) && saved.contains(r#""stockfish_hash_mb": 64"#));
+
+        // Now closing stops. The one that failed before is still destroyed, as promised then.
+        calls.lock().await.clear();
+        state.vast_tunnel.lock().await.register_rented(21, None, &tmp);
+        rentals::end_all_on_close(&state, Some(&base), retry).await;
+        let mut seen = calls.lock().await.clone();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, ["DELETE /instances/13/", "PUT /instances/21/"]);
+        let t = state.vast_tunnel.lock().await;
+        assert_eq!(t.managed[&21].mode, vast::ManagedMode::StoppedSaved);
+        assert!(!t.managed[&21].pending_stop && t.managed[&13].pending_destroy);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn recovered_future_deadline_auto_instance_expires_via_spawned_timer() {
         let tmp = std::env::temp_dir().join(format!("talon_p8_timer_rec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3222,6 +3459,7 @@ mod phase8_tests {
             max_attempts: 2,
             base_backoff: std::time::Duration::from_millis(20),
             request_timeout: std::time::Duration::from_millis(500),
+            rate_limit_wait: std::time::Duration::from_millis(50),
         };
         for _ in 0..2 {
             spawn_instance_timer_with_config(

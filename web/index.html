@@ -5,14 +5,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
-<link rel="stylesheet" href="/styles.css?v=12">
+<link rel="stylesheet" href="/styles.css?v=13">
 <link rel="preload" as="script" href="/chess.js?v=12">
 <link rel="preload" as="script" href="/study.js?v=12">
-<link rel="preload" as="script" href="/app.js?v=14">
+<link rel="preload" as="script" href="/app.js?v=15">
+<link rel="preload" as="script" href="/live.js?v=1">
+<link rel="preload" as="script" href="/rentals.js?v=1">
 <link rel="preload" as="script" href="/engines.js?v=12">
 </head>
 <body data-board-theme="wood">
 <script>
+// Closing Talon reloads the hidden page once to picture the next startup, which begins fresh.
+if (window.name === 'talon-closing') sessionStorage.clear();
 try {
   const saved = JSON.parse(localStorage.getItem('chess-cloud-cfg-v1') || '{}');
   document.body.dataset.theme = saved.uiTheme === 'light' ? 'light' : 'dark';
@@ -798,6 +802,10 @@ try {
       </div>
     </div>
 
+    <div class="live-row">
+      <span id="liveNote" role="status"></span>
+      <button type="button" id="liveUpdateBtn"><svg><use href="#download"/></svg>Get latest games</button>
+    </div>
     <p id="filterError" class="err-text" role="alert"></p>
     <footer style="margin-top:10px">
       <button type="button" id="fResetBtn" style="margin-right:auto;border:1px solid var(--line)">Clear</button>
@@ -949,6 +957,14 @@ try {
     </div>
 
     <div id="vastBanner" class="cloud-status-bar" hidden></div>
+    <div class="cloud-on-close">
+      <label for="vastOnClose">When Talon closes</label>
+      <select id="vastOnClose" title="For machines rented with Talon. Also used when the time limit runs out.">
+        <option value="destroy">Destroy the machine</option>
+        <option value="stop">Stop the machine</option>
+      </select>
+      <span id="vastOnCloseNote" class="note"></span>
+    </div>
 
     <!-- Tab 1: ChessBase-style Cloud Engine Marketplace -->
     <div id="connTabMarket">
@@ -1205,7 +1221,10 @@ try {
   <form id="generalSettingsForm">
     <h2>⚙ General Settings</h2>
     <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)">Performance &amp; RAM</div>
+      <label style="margin:0">App theme
+        <select id="gsUiTheme"></select>
+      </label>
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Performance &amp; RAM</div>
       <label style="flex-direction:row;align-items:flex-start;gap:8px;margin:0;cursor:pointer">
         <input id="gsDisableGpu" type="checkbox" style="width:auto;margin-top:2px">
         <span><b>Low-RAM Mode (Disable WebView2 GPU Process)</b><br><span class="note" style="margin:0">Saves ~90–100 MB RAM using software rendering. Restart Talon after changing to test.</span></span>

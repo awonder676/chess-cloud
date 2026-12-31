@@ -109,6 +109,14 @@ $preScript = @'
       if (path === '/api/mywork/search') {
         return new Response(JSON.stringify({ hits: [], total_hits: 0, next_moves: [], ready: true, indexed_games: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
+      if (path === '/api/db/live') {
+        const s = window.__liveStatus || {};
+        if (method === 'POST') Object.assign(s, { running: false, added: 3, games: 5, error: null, last_updated: Date.now() / 1000 });
+        return new Response(JSON.stringify({ running: false, added: 0, games: 0, events_done: 0, events_total: 0, waiting: false, error: null, last_updated: null, ...s }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (path === '/api/db/live/search') {
+        return new Response(JSON.stringify({ total_games: 5, matched_games: 1, elapsed_ms: 0, games: [{ id: 0xF0000001, white: 'LiveW', black: 'LiveB', result: '*', moves: 9, event: 'Live Event', date: '2026.12.30', live: true }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     return origFetch(input, init);
@@ -498,6 +506,110 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(!tbody.querySelector('.selected-row, .row-check:checked'), 'Cleared rows still look selected');
   });
 
+  await test('App theme stays in step between Settings and the Appearance window', async () => {
+    setUiPalette({ mode: 'dark', palette: 'midnight' });
+    await document.getElementById('generalSettingsBtn').onclick();
+    const select = document.getElementById('gsUiTheme');
+    assert(select.options.length === 6 && select.value === 'midnight', 'Settings does not show the current theme');
+    const dialog = document.getElementById('generalSettingsDialog');
+    const closed = () => new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+    const shown = () => `${document.body.dataset.theme}/${document.body.dataset.uiPalette}`;
+    select.value = 'nord';
+    select.onchange();
+    assert(shown() === 'light/nord' && cfg.uiPalette === 'midnight', 'Picking a theme should preview it without saving');
+    const cancelled = closed();
+    dialog.close();
+    await cancelled;
+    assert(shown() === 'dark/midnight', `Cancel left the previewed theme: ${shown()}`);
+    const opening = document.getElementById('generalSettingsBtn').onclick();
+    assert(dialog.open, 'Settings waited for the bridge before opening');
+    assert(document.getElementById('gsDisableGpu').disabled, 'Low-RAM can be edited before its value arrives');
+    await opening;
+    select.value = 'paper';
+    await document.getElementById('generalSettingsForm').onsubmit({ preventDefault() {} });
+    assert(document.body.dataset.theme === 'light' && document.body.dataset.uiPalette === 'paper', 'Theme chosen in Settings was not applied');
+    openAppearanceDialog();
+    const active = () => document.querySelector('#apUiPalettes .active')?.textContent;
+    assert(active() === 'Light · Warm Paper', `Appearance shows ${active()}`);
+    [...document.querySelectorAll('#apUiPalettes button')].find(b => b.textContent.includes('Espresso')).click();
+    document.getElementById('appearanceDialog').close();
+    await document.getElementById('generalSettingsBtn').onclick();
+    assert(select.value === 'espresso', 'Settings missed a theme chosen in Appearance');
+    document.getElementById('generalSettingsDialog').close();
+    document.getElementById('uiThemeToggle').click();
+    assert(currentUiPalette().palette === 'porcelain', 'Light/Dark button left a mismatched theme');
+  });
+
+  await test('Latest games: updates by button, by itself when old, and searched only where they belong', async () => {
+    const sent = method => window.__p8Requests.filter(r => r.path === '/api/db/live' && r.method === method).length;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+    const note = document.getElementById('liveNote');
+    assert(sent('GET') + sent('POST') === 0, 'Latest games asked for something before Find games was opened');
+
+    window.__liveStatus = {};
+    await TalonLive.opened(); await settle();
+    assert(sent('POST') === 0, 'Went online before the button was ever used');
+    document.getElementById('liveUpdateBtn').click(); await settle();
+    assert(sent('POST') === 1 && /5 latest games · updated/.test(note.textContent), `Note after an update: ${note.textContent}`);
+    await TalonLive.opened(); await settle();
+    assert(sent('POST') === 1, 'Updated again although the games were fresh');
+    window.__liveStatus.last_updated -= 600;
+    await TalonLive.opened(); await settle();
+    assert(sent('POST') === 2, 'Old games were not updated when Find games opened');
+    window.__liveStatus = { games: 5, last_updated: Date.now() / 1000, error: 'Could not reach Lichess.' };
+    await TalonLive.opened(); await settle();
+    assert(/Could not reach Lichess.*5 latest games/.test(note.textContent) && !document.getElementById('liveUpdateBtn').disabled, 'Offline note hides the saved games');
+
+    assert((await TalonLive.search('all', { white: 'Live' })).length === 1, 'Latest games missing from a full search');
+    assert((await TalonLive.search('path:rep.pgn', {})).length === 0 && (await TalonLive.search('selected', {})).length === 0, 'Latest games shown in a search of chosen databases');
+  });
+
+  await test('Dropped cloud tunnel: the page says so, then says when it is back', async () => {
+    const real = { WebSocket: window.WebSocket, fetch: window.fetch, source: cfg.engineSource };
+    const sockets = [];
+    let notice = null;
+    let asked = 0;
+    window.WebSocket = function() { this.close = () => {}; sockets.push(this); };
+    window.fetch = async (input, init) => {
+      if (!String(input).includes('/api/vast/tunnel/status')) return real.fetch(input, init);
+      asked++;
+      return new Response(JSON.stringify({ running: false, notice }), { status: 200 });
+    };
+    const label = () => document.getElementById('connLabel').textContent;
+    const banner = document.getElementById('vastBanner');
+    const settle = () => new Promise(r => setTimeout(r, 30));
+    try {
+      cfg.engineSource = 'local';
+      connectBridge();
+      sockets.at(-1).onclose();
+      await settle();
+      assert(asked === 0, 'Asked about a tunnel although no cloud box is in use');
+
+      cfg.engineSource = 'cloud';
+      connectBridge();
+      notice = { retrying: true, message: 'Connection lost. Reconnecting…' };
+      sockets.at(-1).onclose();
+      await settle();
+      assert(label().includes('Connection lost') && !banner.hidden, 'Lost connection not shown');
+
+      connectBridge();
+      notice = { retrying: false, message: 'This box no longer exists on Vast.ai.' };
+      sockets.at(-1).onclose();
+      await settle();
+      assert(label().includes('no longer exists') && banner.textContent.includes('no longer exists'), 'Final message not shown');
+
+      connectBridge();
+      sockets.at(-1).onopen();
+      await settle();
+      assert(label().includes('Connected') && banner.hidden, 'Message stays after the connection is back');
+    } finally {
+      window.WebSocket = real.WebSocket;
+      window.fetch = real.fetch;
+      cfg.engineSource = real.source;
+      connectBridge();
+    }
+  });
+
   const pre = document.createElement('pre');
   pre.id = 'phase8-test-results';
   pre.textContent = JSON.stringify({ results });
@@ -510,7 +622,7 @@ $webUri = 'file:///' + ($webDir -replace '\\', '/') + '/'
 $baseTag = "<base href=`"$webUri`">"
 $testHtml = $indexHtml -replace '<head>', ("<head>`n  " + $baseTag + "`n" + $preScript)
 $testHtml = $testHtml -replace 'href="/styles\.css(?:\?[^"]*)?"', 'href="styles.css"'
-$testHtml = $testHtml -replace 'href="/(chess|study|app|engines)\.js(?:\?[^"]*)?"', 'href="$1.js"'
+$testHtml = $testHtml -replace 'href="/([a-z]+)\.js(?:\?[^"]*)?"', 'href="$1.js"'
 $testHtml = $testHtml -replace '</body>', ($postScript + "`n</body>")
 
 $tmpHtml = Join-Path ([System.IO.Path]::GetTempPath()) ("talon_p8_test_" + [System.Diagnostics.Process]::GetCurrentProcess().Id + ".html")

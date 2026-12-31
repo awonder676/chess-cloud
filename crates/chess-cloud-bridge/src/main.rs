@@ -1,9 +1,15 @@
 mod engine;
 mod engine_profiles;
+mod host_keys;
 mod import_jobs;
+mod live_sync;
+mod local_only;
 mod mywork;
 mod online_sync;
+mod owner;
+mod rentals;
 mod routes;
+mod tunnel_watch;
 mod vast;
 mod watchdog;
 
@@ -16,6 +22,7 @@ use routes::{router, AppState, CurrentPosition};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tracing::{error, info, warn};
@@ -90,6 +97,22 @@ async fn destroy_vast_instance_if_configured(api_key: &str, instance_id: u64) {
         Err(err) => {
             error!(instance_id, error = %err, "Vast.ai instance destroy failed after retries");
         }
+    }
+}
+
+/// One request being answered.
+struct CountedRequest(Arc<AtomicUsize>);
+
+impl CountedRequest {
+    fn new(running: &Arc<AtomicUsize>) -> Self {
+        running.fetch_add(1, Ordering::SeqCst);
+        Self(running.clone())
+    }
+}
+
+impl Drop for CountedRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -200,6 +223,9 @@ async fn main() -> Result<()> {
             let local_db = PathBuf::from("data/db");
             local_db.join("meta.json").is_file().then_some(local_db)
         });
+    if let Some(dir) = &db_dir {
+        chess_cloud_db::clean_up(dir);
+    }
     let db = match db_dir {
         Some(dir) => match DbReader::open(&dir) {
             Ok(reader) => {
@@ -301,6 +327,16 @@ async fn main() -> Result<()> {
         }
     }
 
+    vast::protect_saved_api_key(&mywork_dir);
+
+    // Set only by the desktop program. A bridge started by hand has no owner and stays up.
+    let owner = env::var("TALON_OWNER_PID").ok().and_then(|pid| pid.parse().ok()).map(|pid| {
+        owner::outlast_desktop();
+        let owner = owner::Owner::new(watchdog.clone(), owner::TAKEOVER_TIME);
+        owner.set(pid);
+        owner
+    });
+
     let state = AppState {
         started_at: Utc::now(),
         stockfish: stockfish.clone(),
@@ -314,12 +350,14 @@ async fn main() -> Result<()> {
         sf_hash_mb,
         lc0: lc0.clone(),
         db: Arc::new(std::sync::RwLock::new(db)),
+        live: Arc::new(live_sync::LiveHub::new(&data_dir)),
         data_dir,
         mywork_dir,
         mywork_index,
         import_jobs: Arc::new(import_jobs::ImportJobManager::new()),
         bind_port: bind_addr.port(),
         instance_token,
+        owner,
         current_position: Arc::new(Mutex::new(CurrentPosition::default())),
         lc0_contempt: Arc::new(Mutex::new(default_contempt)),
         watchdog: watchdog.clone(),
@@ -349,80 +387,8 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(%bind_addr, "chess-cloud-bridge listening");
 
-    // Reconcile any persisted pending cloud cleanups from a prior crash/failed shutdown
-    // after a brief 800ms delay so startup latency remains 0ms.
-    {
-        let st_rec = state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            let ledger = vast::load_lifecycle_ledger(&st_rec.data_dir);
-            if ledger.instances.is_empty() {
-                return;
-            }
-            let now = Utc::now();
-            let mut to_reconcile: Vec<u64> = Vec::new();
-            let mut to_monitor: Vec<u64> = Vec::new();
-            {
-                let mut t = st_rec.vast_tunnel.lock().await;
-                for rec in ledger.instances {
-                    let should_clean = rec.pending_destroy
-                        || (rec.mode == vast::ManagedMode::Auto
-                            && rec.deadline.map(|d| now >= d).unwrap_or(true));
-                    if should_clean {
-                        to_reconcile.push(rec.id);
-                    } else if rec.mode == vast::ManagedMode::Auto && rec.deadline.is_some() {
-                        to_monitor.push(rec.id);
-                    }
-                    t.managed.entry(rec.id).or_insert(rec);
-                }
-            }
-            // Recreate local safety-timer tasks for recovered future-deadline Auto instances!
-            for cid in to_monitor {
-                info!(instance_id = cid, "Restored local safety timer for recovered Vast.ai instance");
-                routes::spawn_instance_timer(st_rec.clone(), cid);
-            }
-            if to_reconcile.is_empty() {
-                return;
-            }
-            let Some(k) = vast::load_api_key(st_rec.vast_api_key.as_deref(), &st_rec.mywork_dir) else {
-                warn!(?to_reconcile, "Pending Vast.ai cleanups found in ledger, but no API key is configured");
-                for cid in to_reconcile {
-                    routes::spawn_instance_timer(st_rec.clone(), cid);
-                }
-                return;
-            };
-            for cid in to_reconcile {
-                {
-                    let mut t = st_rec.vast_tunnel.lock().await;
-                    if !t.in_flight_ops.insert(cid) {
-                        continue;
-                    }
-                }
-                warn!(instance_id = cid, "Reconciling pending Vast.ai cleanup from previous session");
-                match vast::destroy_instance(&k, cid).await {
-                    Ok(_) => {
-                        let mut t = st_rec.vast_tunnel.lock().await;
-                        t.in_flight_ops.remove(&cid);
-                        t.confirm_destroyed(cid, &st_rec.data_dir);
-                        info!(instance_id = cid, "Reconciled pending Vast.ai cleanup successfully");
-                    }
-                    Err(err) => {
-                        let mut t = st_rec.vast_tunnel.lock().await;
-                        t.in_flight_ops.remove(&cid);
-                        t.mark_destroy_failed(cid, err.to_string(), &st_rec.data_dir);
-                        let _ = st_rec.events.send(BridgeEvent::Error {
-                            engine: None,
-                            message: format!(
-                                "Pending cleanup for Vast.ai #{cid} failed — open Cloud / SSH to retry Destroy: {err}"
-                            ),
-                        });
-                        // Keep retrying via background timer so failed cleanup is not forgotten
-                        routes::spawn_instance_timer(st_rec.clone(), cid);
-                    }
-                }
-            }
-        });
-    }
+    rentals::restore(&state).await;
+    tokio::spawn(rentals::resume(state.clone()));
 
     let wd_for_signal = watchdog.clone();
     tokio::spawn(async move {
@@ -430,13 +396,58 @@ async fn main() -> Result<()> {
         wd_for_signal.trigger_shutdown("Received SIGINT").await;
     });
 
+    // Counted here because the browser also keeps unused connections open. Waiting for those
+    // to go away could hold up closing by ten seconds.
+    let running = Arc::new(AtomicUsize::new(0));
+    let counter = running.clone();
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let one = CountedRequest::new(&counter);
+            async move {
+                let response = next.run(req).await;
+                drop(one);
+                response
+            }
+        },
+    ));
+    let loopback = bind_addr.ip().is_loopback();
+    let allowed = env_string("ALLOWED_ORIGIN", "");
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let checked = local_only::check(req.headers(), loopback, &allowed);
+            async move {
+                match checked {
+                    Ok(()) => next.run(req).await,
+                    Err(status) => axum::response::IntoResponse::into_response(status),
+                }
+            }
+        },
+    ));
     let wd_for_serve = watchdog.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let reason = wd_for_serve.wait_for_shutdown().await;
-            warn!(%reason, "Graceful shutdown initiated");
-        })
-        .await?;
+    let wd_for_drain = watchdog.clone();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let reason = wd_for_serve.wait_for_shutdown().await;
+        warn!(%reason, "Graceful shutdown initiated");
+    });
+    let drained = async {
+        wd_for_drain.wait_for_shutdown().await;
+        // Rentals first: they cost money, and the desktop only waits so long.
+        rentals::end_all_on_close(&state, None, vast::DestroyRetryConfig::default()).await;
+        let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while running.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Lets the last answers leave.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    tokio::pin!(drained);
+    tokio::select! {
+        result = serve => {
+            result?;
+            drained.await;
+        }
+        _ = &mut drained => {}
+    }
 
     // Cleanly terminate engine processes (including Compare mode Stockfish B) and any active SSH tunnel.
     stockfish.quit().await;
@@ -444,38 +455,8 @@ async fn main() -> Result<()> {
     if let Some(eng_b) = state.stockfish_b.lock().await.take() {
         eng_b.quit().await;
     }
-    let managed_to_destroy: Vec<u64> = {
-        let mut t = state.vast_tunnel.lock().await;
-        t.disconnect().await;
-        t.exit_destroy_candidates()
-    };
-    if !managed_to_destroy.is_empty() {
-        if let Some(k) = vast::load_api_key(vast_api_key.as_deref(), &state.mywork_dir) {
-            for cid in managed_to_destroy {
-                warn!(instance_id = cid, "Auto-destroying Vast.ai instance on app exit");
-                match vast::destroy_instance(&k, cid).await {
-                    Ok(_) => {
-                        let mut t = state.vast_tunnel.lock().await;
-                        t.confirm_destroyed(cid, &state.data_dir);
-                    }
-                    Err(err) => {
-                        error!(instance_id = cid, error = %err, "Failed to destroy Vast.ai instance on exit; persisted for next startup reconciliation");
-                        let mut t = state.vast_tunnel.lock().await;
-                        t.mark_destroy_failed(cid, err.to_string(), &state.data_dir);
-                    }
-                }
-            }
-        } else {
-            let mut t = state.vast_tunnel.lock().await;
-            for cid in managed_to_destroy {
-                t.mark_destroy_failed(
-                    cid,
-                    "API key unavailable during app exit".to_string(),
-                    &state.data_dir,
-                );
-            }
-        }
-    }
+    // A launch that was still under way when closing began.
+    rentals::end_late_launches(&state).await;
 
     // If configured with Vast.ai credentials and requested, destroy the Vast.ai instance so billing stops.
     let should_destroy = *state.destroy_vast_on_shutdown.lock().await;

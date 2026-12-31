@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-bridge"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -281,11 +281,12 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "chess-cloud-cli"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chess-cloud-core",
@@ -303,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-core"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "serde",
@@ -312,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-db"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "cbvault",

@@ -121,6 +121,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-server \
     zlib1g \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* \
+    && rm -f /etc/ssh/ssh_host_* \
     && mkdir -p /var/run/sshd
 
 COPY --from=stockfish-builder /out/bin/ /usr/local/bin/

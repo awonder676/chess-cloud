@@ -5,6 +5,15 @@ set -euo pipefail
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
+# The image has no SSH host keys, so that no two boxes share one. A key that Talon sent stays.
+if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+    ssh-keygen -A >/dev/null || true
+fi
+# On Vast.ai the SSH server starts at the same moment, and ends at once if it finds no key.
+if [[ -n "${CONTAINER_ID:-}" ]]; then
+    ( sleep 3; pgrep -x sshd >/dev/null || { mkdir -p /run/sshd; /usr/sbin/sshd; } ) &
+fi
+
 # Select fastest compatible Stockfish binary for this host CPU (all 3 share /usr/local/bin/nn-*.nnue)
 if [[ -z "${STOCKFISH_BIN:-}" ]]; then
     if grep -q "avx512_vnni" /proc/cpuinfo && grep -q "avx512bw" /proc/cpuinfo; then

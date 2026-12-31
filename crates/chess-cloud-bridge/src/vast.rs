@@ -1,3 +1,5 @@
+use crate::host_keys::{self, HostKey, Trust};
+use crate::tunnel_watch::LinkNotice;
 use anyhow::{anyhow, Context, Result};
 use chess_cloud_core::{VastInstance, VastOffer};
 use reqwest::Client;
@@ -6,13 +8,14 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
-const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
+pub const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
 const VAST_API_V1: &str = "https://console.vast.ai/api/v1";
 pub const DEFAULT_CLOUD_IMAGE: &str = "ghcr.io/awonder676/chess-cloud-engine:latest";
 
@@ -24,6 +27,27 @@ pub enum ManagedMode {
     StoppedSaved,
 }
 
+/// What happens to a rental when Talon closes or its time limit runs out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndAction {
+    /// Deletes the machine and its files. Nothing is charged afterwards.
+    #[default]
+    Destroy,
+    /// Keeps the files. The provider still charges for storage.
+    Stop,
+}
+
+/// Reads the choice from the desktop settings. Destroying is the default, because nothing else
+/// ends all charges.
+pub fn on_close_action(data_dir: &Path) -> EndAction {
+    std::fs::read_to_string(data_dir.join("desktop_settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|all| serde_json::from_value(all.get("cloud_on_close")?.clone()).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedInstanceRecord {
     pub id: u64,
@@ -32,9 +56,38 @@ pub struct ManagedInstanceRecord {
     pub deadline: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub pending_destroy: bool,
+    /// Due to be stopped, and the provider has not confirmed it yet.
+    #[serde(default)]
+    pub pending_stop: bool,
+    /// Whether it stays on when Talon closes. Missing on rentals from versions that left every
+    /// rental without a time limit on: those are not touched until the user has been asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_on: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ManagedInstanceRecord {
+    pub fn ends_on_close(&self) -> bool {
+        self.mode != ManagedMode::StoppedSaved
+            && match self.leave_on {
+                Some(leave_on) => !leave_on,
+                None => self.mode == ManagedMode::Auto,
+            }
+    }
+
+    /// The action already owed to this rental, if any.
+    pub fn due(&self, now: chrono::DateTime<chrono::Utc>, chosen: EndAction) -> Option<EndAction> {
+        if self.pending_destroy {
+            Some(EndAction::Destroy)
+        } else if self.pending_stop {
+            Some(EndAction::Stop)
+        } else {
+            let expired = self.deadline.map_or(true, |deadline| now >= deadline);
+            (self.mode == ManagedMode::Auto && expired).then_some(chosen)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -75,8 +128,20 @@ pub fn save_lifecycle_ledger(data_dir: &Path, ledger: &LifecycleLedger) -> Resul
     Ok(())
 }
 
+/// Builds the `ssh` command for a host, its port, the local port and the key a rented box must have.
+pub type MakeSsh = Arc<dyn Fn(&str, u16, u16, Option<&Trust>) -> Command + Send + Sync>;
+
 pub struct TunnelState {
     pub child: Option<Child>,
+    /// Changes with every connect and disconnect, so a late retry cannot revive an old tunnel.
+    pub generation: u64,
+    /// Set while a dropped connection is being reopened, or once that was given up.
+    pub notice: Option<LinkNotice>,
+    pub make_ssh: MakeSsh,
+    /// Where the keys of rented boxes are kept. None for a server that was not rented.
+    pub keys_dir: Option<PathBuf>,
+    /// Set for good once the box showed a key that is not its own.
+    pub wrong_key: Arc<AtomicBool>,
     pub ssh_host: Option<String>,
     pub ssh_port: Option<u16>,
     pub instance_id: Option<u64>,
@@ -89,13 +154,17 @@ pub struct TunnelState {
     pub in_flight_ops: HashSet<u64>,
     /// Set of instance IDs that already have a local background timer task running.
     pub active_timers: HashSet<u64>,
-    pub auto_destroy_on_exit: bool,
 }
 
 impl Default for TunnelState {
     fn default() -> Self {
         Self {
             child: None,
+            generation: 0,
+            notice: None,
+            make_ssh: Arc::new(ssh_command),
+            keys_dir: None,
+            wrong_key: Arc::default(),
             ssh_host: None,
             ssh_port: None,
             instance_id: None,
@@ -104,7 +173,6 @@ impl Default for TunnelState {
             managed: HashMap::new(),
             in_flight_ops: HashSet::new(),
             active_timers: HashSet::new(),
-            auto_destroy_on_exit: true,
         }
     }
 }
@@ -123,7 +191,7 @@ impl TunnelState {
         let mut out: Vec<ManagedInstanceRecord> = self
             .managed
             .values()
-            .filter(|r| r.pending_destroy)
+            .filter(|r| r.pending_destroy || r.pending_stop)
             .cloned()
             .collect();
         out.sort_by_key(|r| r.id);
@@ -148,6 +216,8 @@ impl TunnelState {
                 mode,
                 deadline,
                 pending_destroy: false,
+                pending_stop: false,
+                leave_on: Some(false),
                 last_error: None,
                 updated_at: chrono::Utc::now(),
             },
@@ -160,6 +230,7 @@ impl TunnelState {
             rec.mode = ManagedMode::StoppedSaved;
             rec.deadline = None;
             rec.pending_destroy = false;
+            rec.pending_stop = false;
             rec.last_error = None;
             rec.updated_at = chrono::Utc::now();
             self.persist_ledger(data_dir);
@@ -168,7 +239,8 @@ impl TunnelState {
 
     pub fn mark_started(&mut self, id: u64, default_minutes: u64, data_dir: &Path) {
         if let Some(rec) = self.managed.get_mut(&id) {
-            if rec.mode == ManagedMode::StoppedSaved {
+            if rec.mode == ManagedMode::StoppedSaved || rec.pending_stop {
+                rec.pending_stop = false;
                 rec.mode = ManagedMode::Auto;
                 rec.deadline = Some(
                     chrono::Utc::now() + chrono::Duration::minutes(default_minutes.clamp(5, 720) as i64),
@@ -182,6 +254,10 @@ impl TunnelState {
     }
 
     pub fn mark_destroy_failed(&mut self, id: u64, err: String, data_dir: &Path) {
+        self.mark_end_failed(id, EndAction::Destroy, err, data_dir);
+    }
+
+    pub fn mark_end_failed(&mut self, id: u64, action: EndAction, err: String, data_dir: &Path) {
         let entry = self
             .managed
             .entry(id)
@@ -189,41 +265,45 @@ impl TunnelState {
                 id,
                 mode: ManagedMode::Auto,
                 deadline: None,
-                pending_destroy: true,
+                pending_destroy: false,
+                pending_stop: false,
+                leave_on: None,
                 last_error: None,
                 updated_at: chrono::Utc::now(),
             });
-        entry.pending_destroy = true;
+        entry.pending_destroy |= action == EndAction::Destroy;
+        entry.pending_stop = action == EndAction::Stop;
         entry.last_error = Some(err);
         entry.updated_at = chrono::Utc::now();
         self.persist_ledger(data_dir);
     }
 
     pub fn confirm_destroyed(&mut self, id: u64, data_dir: &Path) {
+        host_keys::forget(data_dir, id);
         if self.managed.remove(&id).is_some() {
             self.persist_ledger(data_dir);
         }
     }
 
-    /// Instances eligible for automatic destruction on app exit:
-    /// - `pending_destroy == true` (failed earlier cleanup)
-    /// - `mode == Auto` (active auto-managed instances launched by Talon)
-    /// Explicitly excludes `Manual` and `StoppedSaved` instances!
-    pub fn exit_destroy_candidates(&self) -> Vec<u64> {
-        if !self.auto_destroy_on_exit {
-            return self
-                .managed
-                .values()
-                .filter(|r| r.pending_destroy)
-                .map(|r| r.id)
-                .collect();
+    /// Writes down which rentals must end now that Talon is closing, and returns them.
+    pub fn mark_due_on_close(&mut self, chosen: EndAction, data_dir: &Path) -> Vec<(u64, EndAction)> {
+        let now = chrono::Utc::now();
+        let mut due = Vec::new();
+        for rec in self.managed.values_mut() {
+            let ends = rec.ends_on_close().then_some(chosen);
+            let Some(action) = rec.due(now, chosen).or(ends) else {
+                continue;
+            };
+            rec.pending_destroy = action == EndAction::Destroy;
+            rec.pending_stop = action == EndAction::Stop;
+            due.push((rec.id, action));
         }
-        self.managed
-            .values()
-            .filter(|r| r.pending_destroy || r.mode == ManagedMode::Auto)
-            .map(|r| r.id)
-            .collect()
+        if !due.is_empty() {
+            self.persist_ledger(data_dir);
+        }
+        due
     }
+
     pub fn last_error_string(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
@@ -240,14 +320,24 @@ impl TunnelState {
         false
     }
 
-    pub async fn disconnect(&mut self) {
+    /// Ends only the `ssh` process.
+    pub async fn close_ssh(&mut self) {
         if let Some(mut ch) = self.child.take() {
             let _ = ch.kill().await;
             let _ = ch.wait().await;
         }
+    }
+
+    /// Closes the tunnel on purpose: nothing reopens it.
+    pub async fn disconnect(&mut self) {
+        self.generation += 1;
+        self.notice = None;
+        self.close_ssh().await;
         self.ssh_host = None;
         self.ssh_port = None;
         self.instance_id = None;
+        self.keys_dir = None;
+        self.wrong_key = Arc::default(); // A late message of the old ssh must not count.
         if let Ok(mut g) = self.last_error.lock() {
             *g = None;
         }
@@ -259,32 +349,36 @@ impl TunnelState {
         ssh_port: u16,
         instance_id: Option<u64>,
         local_port: u16,
+        data_dir: &Path,
     ) -> Result<()> {
         self.disconnect().await;
-        let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-N",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "BatchMode=yes",
-            "-L",
-            &format!("{local_port}:127.0.0.1:8787"),
-            "-p",
-            &ssh_port.to_string(),
-            &format!("root@{ssh_host}"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        self.keys_dir = instance_id.map(|_| data_dir.to_path_buf());
+        self.ssh_host = Some(ssh_host);
+        self.ssh_port = Some(ssh_port);
+        self.instance_id = instance_id;
+        self.local_port = local_port;
+        let opened = self.open_ssh().await;
+        if opened.is_err() {
+            self.disconnect().await;
+        }
+        opened
+    }
+
+    /// Starts `ssh` to the box that was connected last, in place of the one before.
+    pub async fn open_ssh(&mut self) -> Result<()> {
+        self.close_ssh().await;
+        let (Some(ssh_host), Some(ssh_port)) = (self.ssh_host.clone(), self.ssh_port) else {
+            return Err(anyhow!("no cloud box is connected"));
+        };
+        let local_port = self.local_port;
+        let trust = match (&self.keys_dir, self.instance_id) {
+            (Some(dir), Some(id)) => Some(Trust::of(dir, id)?),
+            _ => None,
+        };
+        let mut cmd = (self.make_ssh)(&ssh_host, ssh_port, local_port, trust.as_ref());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -295,6 +389,9 @@ impl TunnelState {
             .with_context(|| format!("failed to spawn ssh tunnel to root@{ssh_host}:{ssh_port}"))?;
         if let Some(stderr) = child.stderr.take() {
             let err_slot = Arc::clone(&self.last_error);
+            let wrong_key = Arc::clone(&self.wrong_key);
+            // For a rented box, one plain message replaces the long warning about its key.
+            let mut key_warning = false;
             let host_label = format!("{ssh_host}:{ssh_port}");
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -308,20 +405,55 @@ impl TunnelState {
                         continue;
                     }
                     warn!(%host_label, ssh_stderr = %trimmed, "Vast.ai SSH tunnel stderr");
+                    let mut text = trimmed;
+                    if let Some(trust) = &trust {
+                        key_warning |= trimmed.starts_with("@@@@") || trimmed.contains("host key is known");
+                        if trimmed.starts_with("Host key verification failed") {
+                            let (message, is_final) = trust.refused();
+                            wrong_key.fetch_or(is_final, Ordering::SeqCst);
+                            text = message;
+                        } else if key_warning {
+                            continue;
+                        }
+                    }
                     if let Ok(mut g) = err_slot.lock() {
-                        *g = Some(trimmed.to_string());
+                        *g = Some(text.to_string());
                     }
                 }
             });
         }
         info!(%ssh_host, ssh_port, local_port, "Started background Vast.ai SSH tunnel");
         self.child = Some(child);
-        self.ssh_host = Some(ssh_host);
-        self.ssh_port = Some(ssh_port);
-        self.instance_id = instance_id;
-        self.local_port = local_port;
         Ok(())
     }
+}
+
+fn ssh_command(ssh_host: &str, ssh_port: u16, local_port: u16, trust: Option<&Trust>) -> Command {
+    let mut cmd = Command::new("ssh");
+    let options = trust.map_or_else(|| vec!["StrictHostKeyChecking=accept-new".into()], Trust::ssh_options);
+    for option in options {
+        cmd.args(["-o", &option]);
+    }
+    cmd.args([
+        "-N",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        // Notices a dead connection in about 15 seconds.
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "BatchMode=yes",
+        "-L",
+        &format!("127.0.0.1:{local_port}:127.0.0.1:8787"), // Only this computer can use it.
+        "-p",
+        &ssh_port.to_string(),
+        &format!("root@{ssh_host}"),
+    ]);
+    cmd
 }
 
 pub fn api_key_file_path(mywork_dir: &Path) -> PathBuf {
@@ -339,10 +471,23 @@ pub fn load_api_key(env_key: Option<&str>, mywork_dir: &Path) -> Option<String> 
         }
     }
     let path = api_key_file_path(mywork_dir);
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let text = std::fs::read_to_string(path).ok()?;
+    if let Some(sealed) = text.trim().strip_prefix(key_store::PREFIX) {
+        // None if another person or PC saved it. Talon then asks for the key.
+        return key_store::open(sealed);
+    }
+    Some(text.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Encrypts a key that an earlier version saved as plain text.
+pub fn protect_saved_api_key(mywork_dir: &Path) {
+    let Ok(text) = std::fs::read_to_string(api_key_file_path(mywork_dir)) else { return };
+    let key = text.trim();
+    if cfg!(windows) && !key.is_empty() && !key.starts_with(key_store::PREFIX) {
+        if let Err(e) = save_api_key(mywork_dir, key) {
+            tracing::warn!("could not encrypt the saved Vast key: {e:#}");
+        }
+    }
 }
 
 pub fn save_api_key(mywork_dir: &Path, key: &str) -> Result<()> {
@@ -354,9 +499,79 @@ pub fn save_api_key(mywork_dir: &Path, key: &str) -> Result<()> {
     if trimmed.is_empty() {
         let _ = std::fs::remove_file(&path);
     } else {
-        std::fs::write(&path, trimmed)?;
+        // Replaces the old file only once the new one reads back correctly.
+        let tmp = path.with_extension("tmp");
+        let text = key_store::seal(trimmed).context("Windows could not encrypt the key")?;
+        let written = std::fs::write(&tmp, text).map_err(anyhow::Error::from).and_then(|()| {
+            let back = std::fs::read_to_string(&tmp)?;
+            let back = match back.strip_prefix(key_store::PREFIX) {
+                Some(sealed) => key_store::open(sealed),
+                None => Some(back),
+            };
+            anyhow::ensure!(back.as_deref() == Some(trimmed), "the saved key did not read back");
+            Ok(std::fs::rename(&tmp, &path)?)
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
     }
     Ok(())
+}
+
+/// Encrypts with Windows' own protection (DPAPI). Only the same Windows account can decrypt it.
+#[cfg(windows)]
+mod key_store {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+
+    pub const PREFIX: &str = "dpapi:";
+
+    fn run(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        let quiet = CRYPTPROTECT_UI_FORBIDDEN;
+        unsafe {
+            let ok = if encrypt {
+                CryptProtectData(&input, null(), null(), null(), null(), quiet, &mut out)
+            } else {
+                CryptUnprotectData(&input, null_mut(), null(), null(), null(), quiet, &mut out)
+            };
+            if ok == 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData.cast());
+            Some(bytes)
+        }
+    }
+
+    pub fn seal(key: &str) -> Option<String> {
+        let bytes = run(key.as_bytes(), true)?;
+        Some(PREFIX.to_string() + &bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    pub fn open(sealed: &str) -> Option<String> {
+        let bytes: Option<Vec<u8>> = (0..sealed.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(sealed.get(i..i + 2)?, 16).ok())
+            .collect();
+        String::from_utf8(run(&bytes?, false)?).ok()
+    }
+}
+
+/// Other systems have no such protection built in, so the key stays plain text there.
+#[cfg(not(windows))]
+mod key_store {
+    pub const PREFIX: &str = "dpapi:";
+
+    pub fn seal(key: &str) -> Option<String> {
+        Some(key.to_string())
+    }
+
+    pub fn open(_: &str) -> Option<String> {
+        None
+    }
 }
 
 pub fn mask_api_key(key: &str) -> String {
@@ -642,6 +857,7 @@ pub async fn rent_offer(
     image: &str,
     disk_gb: f64,
     auto_shutdown_minutes: u64,
+    host_key: &HostKey,
 ) -> Result<Value> {
     let client = Client::new();
     let mut env_map: HashMap<String, String> = HashMap::new();
@@ -657,7 +873,7 @@ pub async fn rent_offer(
         "runtype": "ssh",
         "label": "chess-cloud-engine",
         "env": env_map,
-        "onstart": "/opt/chess-cloud/entrypoint.sh &"
+        "onstart": host_key.onstart("/opt/chess-cloud/entrypoint.sh &")
     });
 
     let resp = client
@@ -671,7 +887,7 @@ pub async fn rent_offer(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Vast.ai rent failed ({status}): {text}"));
+        return Err(anyhow!("Vast.ai rent failed ({status}): {}", host_key.redact(&text)));
     }
     let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }));
     Ok(val)
@@ -699,7 +915,12 @@ pub struct DestroyRetryConfig {
     pub max_attempts: usize,
     pub base_backoff: Duration,
     pub request_timeout: Duration,
+    /// The provider accepts one such request every few seconds.
+    pub rate_limit_wait: Duration,
 }
+
+/// No new attempt starts after this, so closing Talon has a known limit.
+const END_BUDGET: Duration = Duration::from_secs(20);
 
 impl Default for DestroyRetryConfig {
     fn default() -> Self {
@@ -707,6 +928,7 @@ impl Default for DestroyRetryConfig {
             max_attempts: 3,
             base_backoff: Duration::from_millis(400),
             request_timeout: Duration::from_secs(8),
+            rate_limit_wait: Duration::from_millis(3200),
         }
     }
 }
@@ -731,10 +953,12 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
         || status.is_server_error()
 }
 
-pub async fn destroy_instance_at(
+/// Stops or destroys an instance, with retries. `Destroyed` then means that it worked.
+pub async fn end_instance_at(
     api_base: &str,
     api_key: &str,
     instance_id: u64,
+    action: EndAction,
     retry_cfg: DestroyRetryConfig,
 ) -> Result<DestroyOutcome> {
     let client = Client::builder()
@@ -743,38 +967,50 @@ pub async fn destroy_instance_at(
         .unwrap_or_else(|_| Client::new());
     let url = format!("{}/instances/{instance_id}/", api_base.trim_end_matches('/'));
     let attempts = retry_cfg.max_attempts.max(1);
-    let mut last_err = String::new();
+    let mut last_err: String;
 
-    for attempt in 1..=attempts {
-        match client.delete(&url).bearer_auth(api_key).send().await {
+    let started = std::time::Instant::now();
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let mut rate_limited = false;
+        let request = match action {
+            EndAction::Destroy => client.delete(&url),
+            EndAction::Stop => client.put(&url).json(&json!({ "state": "stopped" })),
+        };
+        match request.bearer_auth(api_key).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status.is_success() {
-                    let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true }));
+                let text = resp.text().await.unwrap_or_default();
+                let val = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "ok": true }));
+                if status.is_success() && val["success"] != false {
                     return Ok(DestroyOutcome::Destroyed(val));
                 }
-                let text = resp.text().await.unwrap_or_default();
                 if is_absent_response(status, &text) {
                     info!(instance_id, %status, "Vast.ai instance confirmed already absent");
                     return Ok(DestroyOutcome::AlreadyAbsent);
                 }
-                last_err = format!("Vast.ai destroy failed ({status}): {text}");
-                warn!(instance_id, attempt, attempts, %status, %text, "Vast.ai destroy returned error");
-                if !is_retryable_status(status) || attempt == attempts {
+                last_err = format!("Vast.ai did not accept the request ({status}): {text}");
+                warn!(instance_id, attempt, attempts, %status, %text, "Vast.ai returned an error");
+                rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                if !is_retryable_status(status) {
                     break;
                 }
             }
             Err(err) => {
-                last_err = format!("Vast.ai destroy request failed: {err}");
-                warn!(instance_id, attempt, attempts, error = %err, "Vast.ai destroy network/timeout error");
-                if attempt == attempts {
-                    break;
-                }
+                last_err = format!("Vast.ai could not be reached: {err}");
+                warn!(instance_id, attempt, attempts, error = %err, "Vast.ai network/timeout error");
             }
         }
-        let sleep_dur = retry_cfg
-            .base_backoff
-            .saturating_mul(1u32 << (attempt.saturating_sub(1).min(4)));
+        let sleep_dur = if rate_limited {
+            attempt -= 1; // Several rentals ending together have to take turns.
+            retry_cfg.rate_limit_wait
+        } else {
+            retry_cfg.base_backoff.saturating_mul(1u32 << (attempt.saturating_sub(1).min(4)))
+        };
+        if attempt >= attempts || started.elapsed() + sleep_dur > END_BUDGET {
+            break;
+        }
         tokio::time::sleep(sleep_dur).await;
     }
 
@@ -782,11 +1018,41 @@ pub async fn destroy_instance_at(
 }
 
 pub async fn destroy_instance(api_key: &str, instance_id: u64) -> Result<DestroyOutcome> {
-    destroy_instance_at(VAST_API_BASE, api_key, instance_id, DestroyRetryConfig::default()).await
+    end_instance_at(VAST_API_BASE, api_key, instance_id, EndAction::Destroy, DestroyRetryConfig::default()).await
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_key_is_encrypted_and_a_plain_one_is_converted() {
+        let root = std::env::temp_dir().join(format!("talon-key-{}", std::process::id()));
+        let mywork = root.join("MyWork");
+        let file = super::api_key_file_path(&mywork);
+        std::fs::create_dir_all(&mywork).unwrap();
+        let load = || super::load_api_key(None, &mywork);
+
+        std::fs::write(&file, "test-key-123\n").unwrap();
+        assert_eq!(load().as_deref(), Some("test-key-123"));
+        super::protect_saved_api_key(&mywork);
+        assert_eq!(load().as_deref(), Some("test-key-123"));
+        #[cfg(windows)]
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("test-key"));
+
+        // From another PC or damaged: ask for the key again, and keep the file.
+        for bad in ["dpapi:", "dpapi:00ff00ff", "dpapi:not hex"] {
+            std::fs::write(&file, bad).unwrap();
+            super::protect_saved_api_key(&mywork);
+            assert_eq!(load(), None);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+        }
+        super::save_api_key(&mywork, "new-key").unwrap();
+        assert_eq!(load().as_deref(), Some("new-key"));
+        super::save_api_key(&mywork, "").unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "a leftover file");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use axum::http::StatusCode;
     use axum::routing::delete;
@@ -802,11 +1068,16 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    async fn destroy_instance_at(base: &str, key: &str, id: u64, cfg: DestroyRetryConfig) -> Result<DestroyOutcome> {
+        end_instance_at(base, key, id, EndAction::Destroy, cfg).await
+    }
+
     fn fast_retry_cfg() -> DestroyRetryConfig {
         DestroyRetryConfig {
             max_attempts: 3,
             base_backoff: Duration::from_millis(25),
             request_timeout: Duration::from_millis(300),
+            rate_limit_wait: Duration::from_millis(50),
         }
     }
 
@@ -902,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_and_stopped_saved_instances_are_preserved_on_exit() {
+    fn closing_ends_every_rental_except_those_kept_on_purpose() {
         let tmp = std::env::temp_dir().join(format!(
             "talon_vast_modes_test_{}",
             std::process::id()
@@ -910,15 +1181,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
+        // From an earlier version: 4 had a time limit, 5 was left on without one.
+        std::fs::write(
+            lifecycle_ledger_path(&tmp),
+            r#"{"instances":[
+              {"id":4,"mode":"auto","deadline":"2099-01-01T00:00:00Z","pending_destroy":false,"updated_at":"2026-01-01T00:00:00Z"},
+              {"id":5,"mode":"manual","pending_destroy":false,"updated_at":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
         let mut ts = TunnelState::default();
-        // 1: Auto-managed -> SHOULD be destroyed on exit
+        for rec in load_lifecycle_ledger(&tmp).instances {
+            ts.managed.insert(rec.id, rec);
+        }
         ts.register_rented(
             1,
             Some(chrono::Utc::now() + chrono::Duration::minutes(60)),
             &tmp,
         );
-        // 2: Manual mode -> MUST be preserved on exit
+        // 2: no time limit -> ends on close too
         ts.register_rented(2, None, &tmp);
+        // 6: the user chose to leave it on
+        ts.register_rented(6, None, &tmp);
+        ts.managed.get_mut(&6).unwrap().leave_on = Some(true);
         // 3: Stopped/Saved -> MUST be preserved on exit
         ts.register_rented(
             3,
@@ -927,9 +1211,12 @@ mod tests {
         );
         ts.mark_stopped_saved(3, &tmp);
 
-        let mut candidates = ts.exit_destroy_candidates();
-        candidates.sort();
-        assert_eq!(candidates, vec![1]);
+        let mut due = ts.mark_due_on_close(EndAction::Stop, &tmp);
+        due.sort_by_key(|(id, _)| *id);
+        assert_eq!(due, [1, 2, 4].map(|id| (id, EndAction::Stop)));
+        // Written down at once, so a cut-short close is finished by the next start.
+        let saved = load_lifecycle_ledger(&tmp).instances;
+        assert_eq!(saved.iter().filter(|r| r.pending_stop).map(|r| r.id).collect::<Vec<_>>(), [1, 2, 4]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

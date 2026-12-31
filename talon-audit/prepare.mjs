@@ -35,12 +35,13 @@ export function prepare(dir) {
     if (!pattern.test(src)) throw Error('Update fixture adapter for '+file);
     fs.writeFileSync(dest,src.replace(pattern,replacement));
   }
-  patch('bridge/src/vast.rs', /pub async fn destroy_instance\([^{}]+\{[^{}]*\}/,
-    `pub async fn destroy_instance(_: &str, instance_id: u64) -> Result<DestroyOutcome> {
-       std::fs::write(format!("destroy-{instance_id}"), b"requested")?;
+  // Every way of ending a rental goes through this function. Only a destroy leaves a destroy marker.
+  patch('bridge/src/vast.rs', /pub async fn end_instance_at\([^{}]+\{/, open=>open+`
+       let kind = if action == EndAction::Destroy { "destroy" } else { "stop" };
+       std::fs::write(format!("{kind}-{instance_id}"), b"requested")?;
        if instance_id == 705 { tokio::time::sleep(Duration::from_secs(6)).await; }
-       Ok(DestroyOutcome::AlreadyAbsent)
-    }`);
+       return Ok(DestroyOutcome::AlreadyAbsent);
+    `);
   const vast = path.join(dir,'crates/chess-cloud-bridge/src/vast.rs');
   fs.writeFileSync(vast,fs.readFileSync(vast,'utf8').replaceAll('https://console.vast.ai','http://127.0.0.1:1'));
   const builder = fs.readFileSync(path.join(dir,'crates/chess-cloud-db/src/builder.rs'),'utf8');
