@@ -1007,6 +1007,21 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         let _ = std::fs::remove_file(&script);
     }
 
+    /// Waits for the first info line of a search. The limit only stops a broken test from hanging.
+    async fn next_info(rx: &mut broadcast::Receiver<BridgeEvent>, id: u64) -> EngineInfo {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match rx.recv().await {
+                    Ok(BridgeEvent::EngineInfo { search_id: Some(sid), info, .. }) if sid == id => return info,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(err) => panic!("engine events ended: {err}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no EngineInfo for search_id {id}"))
+    }
+
     #[tokio::test]
     async fn missing_bestmove_recovers_via_isready_without_suppressing_future_analysis() {
         // Mock UCI engine that intentionally omits `bestmove` when receiving `stop`,
@@ -1035,24 +1050,17 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
         let (tx, mut rx) = broadcast::channel(64);
         let eng = UciEngine::new_lazy(mock_cfg(&script), tx)
-            .with_timeouts(Duration::from_secs(5), Duration::from_millis(180));
+            .with_timeouts(Duration::from_secs(60), Duration::from_secs(3));
 
         // Search 301 starts and emits info
         eng.start_analysis(Some("startpos"), &[], 1, None, None, Some(301))
             .await
             .unwrap();
 
-        let mut saw_301 = false;
-        let deadline1 = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline1 {
-            if let Ok(Ok(BridgeEvent::EngineInfo { search_id: Some(301), .. })) =
-                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
-            {
-                saw_301 = true;
-                break;
-            }
-        }
-        assert!(saw_301, "expected search_id 301 EngineInfo");
+        // A failed start is not an error from `start_analysis`, so report it here.
+        let first_process = eng.inner.lock().await.as_ref().map(|e| e.process_seq);
+        assert!(first_process.is_some(), "mock engine did not start: {:?}", eng.last_error.lock().await);
+        next_info(&mut rx, 301).await;
 
         // Search 302 sends `stop`, times out waiting for `bestmove`, resyncs via `isready`/`readyok`,
         // clears `stale_bestmoves_expected`, and MUST still stream search 302 EngineInfo!
@@ -1067,21 +1075,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         .await
         .unwrap();
 
-        let mut saw_302 = false;
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline2 {
-            if let Ok(Ok(BridgeEvent::EngineInfo { search_id: Some(302), info, .. })) =
-                tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
-            {
-                assert_eq!(info.pv.first().map(String::as_str), Some("d7d5"));
-                saw_302 = true;
-                break;
-            }
-        }
-        assert!(
-            saw_302,
-            "future analysis (search_id 302) was permanently suppressed after missing bestmove!"
-        );
+        // Fails if search 302 stays suppressed after the missing bestmove.
+        let info = next_info(&mut rx, 302).await;
+        assert_eq!(info.pv.first().map(String::as_str), Some("d7d5"));
+        let process = eng.inner.lock().await.as_ref().map(|e| e.process_seq);
+        assert_eq!(process, first_process, "engine was restarted instead of resynchronized");
 
         eng.unload().await;
         let _ = std::fs::remove_file(&script);
