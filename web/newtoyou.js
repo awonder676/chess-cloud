@@ -13,11 +13,27 @@ window.TalonNew = (() => {
   let chosen = null;     // Id of the idea in the preview.
   let ply = null;        // Position in the preview. Empty means the idea itself.
   let changingFile = false;
-  let undo = [];         // Ids of ideas deleted here, the last one at the end.
+  let undo = [];         // What takes back each step made here, the last one at the end.
+  let files = null;      // The user's files, as the window to choose from shows them.
   let polling = 0;
   let noteTimer = 0;
   let counts = { count: '', followed: {} };
-  let since = '';
+  let days = null;       // First and last day to search.
+
+  const GUIDE = `<h3>How this page works</h3>
+    <p><b>Run</b> looks through games of strong players in your game database, for the dates you choose. It keeps opening moves that are rare and not in your own databases, and Stockfish takes out the bad ones.</p>
+    <p>New ideas go on top. Ideas you have had before do not come back.</p>
+    <dl>
+      <dt>My lines</dt><dd>Only positions from the databases you compare with.</dd>
+      <dt>Any opening</dt><dd>Also openings that are in none of them.</dd>
+      <dt>Compare with</dt><dd>The databases that hold your openings.</dd>
+      <dt><i class="n-idea">Orange</i> and <i class="n-yours">blue</i></dt><dd>The new move, and the moves you have there.</dd>
+      <dt>+0.20 → +0.65</dt><dd>White’s eval after the move, and some moves later.</dd>
+      <dt>Heart</dt><dd>Keeps an idea under Saved.</dd>
+      <dt>×</dt><dd>Deletes an idea for good.</dd>
+      <dt>Hide all</dt><dd>Clears the list. The ideas wait under Hidden.</dd>
+      <dt>Add all to NewIdeas</dt><dd>Copies the games into a database of their own.</dd>
+    </dl>`;
 
   const icon = id => TalonLibrary.icon(id);
   const page = () => $('newToYou');
@@ -42,6 +58,8 @@ window.TalonNew = (() => {
     const sameYear = data.newest?.startsWith(String(y));
     return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: sameYear ? undefined : 'numeric' });
   };
+  const daysOf = r => r.from === r.to ? dateOf({ date: r.to }) : `${dateOf({ date: r.from })} – ${dateOf({ date: r.to })}`;
+  const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
   const fileName = path => path.replace(/\.pgn$/i, '');
   const numbered = (i, san) => `${(i >> 1) + 1}${i % 2 ? '...' : '.'}${san}`;
   const pawns = v => Math.abs(v) >= 9999 ? (v > 0 ? '+M' : '−M') : (v < 0 ? '−' : '+') + (Math.abs(v) / 100).toFixed(2);
@@ -57,11 +75,14 @@ window.TalonNew = (() => {
     ? `<span class="n-ev ${verdictClass(g)}" title="${verdict(g)}: eval when played, then ${g.later} moves later">${pawns(g.ev[0])} → ${pawns(g.ev[1])}</span>` : '';
 
   // ---- Which ideas are shown ----
-  const alive = () => data.ideas.filter(g => !data.deleted.includes(g.id));
+  const kept = () => { const gone = new Set(data.deleted); return data.ideas.filter(g => !gone.has(g.id)); };
+  const isHidden = g => data.hidden.includes(g.id);
+  const alive = () => kept().filter(g => !isHidden(g));
   function shown() {
     const q = query.trim().toLowerCase();
-    return alive().filter(g =>
-      (filter === 'all' || (filter === 'followed' && follows(g.by)) || (filter === 'saved' && isSaved(g)) || (filter === 'worked' && verdict(g) === 'Worked'))
+    // Saved ideas stay in Saved when they are hidden.
+    return (filter === 'saved' ? kept() : filter === 'hidden' ? kept().filter(isHidden) : alive()).filter(g =>
+      (filter === 'all' || filter === 'hidden' || (filter === 'followed' && follows(g.by)) || (filter === 'saved' && isSaved(g)) || (filter === 'worked' && verdict(g) === 'Worked'))
       && (!q || [g.mv, opening(g), g.full, g.eco, g.white, g.black, g.event].join(' ').toLowerCase().includes(q)));
   }
   const isSaved = g => g.id in data.saved || data.hearts.includes(g.id);
@@ -80,9 +101,11 @@ window.TalonNew = (() => {
   };
   const cross = g => `<button type="button" class="n-x" data-delete="${g.id}" title="Delete (Del)" aria-label="Delete this idea">×</button>`;
 
+  const mark = g => follows(g.by) ? `<span class="n-mark" title="You follow ${escHtml(last(g.by))}">${icon('star')}</span>` : '';
+
   const card = g => `<div class="home-db-card${g.id === chosen ? ' on' : ''}" tabindex="0" role="button" data-id="${g.id}">
     <div class="home-dbc-text">
-      <div class="home-dbc-head"><span class="home-dbc-name">${escHtml(last(g.white))}<i>–</i>${escHtml(last(g.black))}</span><span class="n-res">${result(g)}</span></div>
+      <div class="home-dbc-head"><span class="home-dbc-name">${escHtml(last(g.white))}<i>–</i>${escHtml(last(g.black))}</span><span class="n-res">${result(g)}</span>${mark(g)}</div>
       <div class="home-dbc-meta"><span data-opening="${escHtml(g.opening)}" title="${escHtml(g.full)}">${escHtml(opening(g))}</span> · <span class="n-idea">${escHtml(g.mv)}</span></div>
       <div class="home-dbc-meta">${escHtml(event(g))}, ${dateOf(g)}</div>
       <div class="home-dbc-meta">${evalText(g) || '&nbsp;'}</div>
@@ -91,31 +114,47 @@ window.TalonNew = (() => {
   function table(list, saved = false) {
     const head = saved ? '<th>Tag</th><th>File</th>'
       : '<th style="width:78px" data-first="asc">Idea</th><th class="n-opt">Opening</th><th class="n-opt">Tournament</th><th class="n-opt" style="width:58px">Date</th><th style="width:112px" title="Sorts by how well the move worked">Eval</th>';
-    const player = (name, elo) => `<td class="n-name">${escHtml(last(name))} <small>${elo}</small></td>`;
+    const player = (name, elo, follow) => `<td class="n-name">${escHtml(last(name))} <small>${elo}</small>${follow ? mark(follow) : ''}</td>`;
     const row = g => {
       const s = data.saved[g.id];
       const cells = saved ? `<td>${s?.how === 'own' ? `<span class="n-tag">${escHtml(s.tag)}</span>` : `<span class="n-idea">${escHtml(g.mv)}</span>`}</td><td>${escHtml(!s ? '' : s.how === 'own' ? fileName(s.path) : s.name)}</td>`
         : `<td class="n-idea" data-v="${g.ply}">${escHtml(g.mv)}</td><td class="n-opt" data-opening="${escHtml(g.opening)}" title="${escHtml(g.full)}">${escHtml(opening(g))} <small>${escHtml(g.eco)}</small></td><td class="n-opt">${escHtml(event(g))}</td><td class="n-opt" data-v="${g.date.replaceAll('-', '')}">${dateOf(g)}</td><td data-v="${gain(g) ?? ''}">${evalText(g)}</td>`;
-      return `<tr data-id="${g.id}" class="${g.id === chosen ? 'selected-row' : ''}">${player(g.white, g.we)}${player(g.black, g.be)}<td>${result(g)}</td>${cells}<td class="n-keep">${heart(g)}${cross(g)}</td></tr>`;
+      return `<tr data-id="${g.id}" class="${g.id === chosen ? 'selected-row' : ''}">${player(g.white, g.we, g.by === g.white && g)}${player(g.black, g.be, g.by === g.black && g)}<td>${result(g)}</td>${cells}<td class="n-keep">${heart(g)}${cross(g)}</td></tr>`;
     };
     return `<table class="games-table n-list"><thead><tr><th>White</th><th>Black</th><th style="width:52px">Result</th>${head}<th style="width:52px"></th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`;
   }
 
+  // The ideas of each search, the newest search first, and in it the followed players first.
+  function sections(list) {
+    const byRun = new Map(data.runs.map(r => [r.id, []]));
+    for (const g of list) {
+      const run = byRun.has(g.run) ? g.run : 0;
+      if (!byRun.has(run)) byRun.set(run, []);
+      byRun.get(run).push(g);
+    }
+    return [...byRun].filter(([, ideas]) => ideas.length)
+      .map(([run, ideas]) => [run, [...ideas.filter(g => follows(g.by)), ...ideas.filter(g => !follows(g.by))]]);
+  }
+
   function ideasHtml() {
-    const list = shown();
+    const list = filter === 'saved' ? shown() : sections(shown()).flatMap(s => s[1]);
     if (list[0] && !list.some(g => g.id === chosen)) { chosen = list[0].id; ply = null; changingFile = false; }
     if (!list.length) {
-      if (!alive().length) return `<div class="n-empty"><p>${data.newest ? 'No ideas yet. Run a search to find rare moves in the newest games.' : 'No games to search yet. Import a database first, or get recent games with Sync.'}</p>${data.newest && !data.running ? '<button type="button" class="n-go" data-open-run>Run</button>' : ''}</div>`;
-      const text = { saved: 'Click the heart on an idea to save it here.', followed: 'No new ideas from players you follow. Add more under Players.', worked: 'No idea has worked out yet.' };
+      if (!alive().length && filter === 'all' && !query) return `<div class="n-empty"><p>${data.newest ? 'No ideas in the list. Run a search to find rare moves in recent games.' : 'No games to search yet. Import a database first, or get recent games with Sync.'}</p>${data.newest && !data.running ? '<button type="button" class="n-go" data-open-run>Run</button>' : ''}</div>`;
+      const text = { hidden: 'Nothing is hidden.', saved: 'Click the heart on an idea to save it here.', followed: 'No new ideas from players you follow. Add more under Players.', worked: 'No idea has worked out yet.' };
       return `<div class="n-empty"><p>${query ? 'No ideas match.' : text[filter] || 'No ideas match.'}</p></div>`;
     }
     if (filter === 'saved') return table(list, true);
     const some = l => cfg.newToYouView === 'list' ? table(l) : `<div class="home-db-grid">${l.map(card).join('')}</div>`;
-    const mine = list.filter(g => follows(g.by));
-    const others = list.filter(g => !follows(g.by));
-    return (mine.length ? `<div class="n-sec">Players you follow</div>${some(mine)}` : '')
-      + (mine.length && others.length ? '<div class="n-sec">Everyone else</div>' : '')
-      + (others.length ? some(others) : '');
+    return sections(list).map(([run, ideas]) => {
+      const info = data.runs.find(r => r.id === run);
+      const title = !info ? 'Earlier ideas' : `${info === data.runs[0] ? 'Newest search' : 'Earlier search'}<small>games of ${daysOf(info)}</small>`;
+      const act = (what, text, hint) => `<button type="button" class="text-link" data-${what}="${run}" title="${hint}">${text}</button>`;
+      const acts = filter === 'hidden' ? act('unhide', 'Show again', 'Puts these ideas back in the list')
+        : (ideas.some(g => !(g.id in data.saved)) ? act('add-all', 'Add all to NewIdeas', 'Copies these games into your NewIdeas database') : '')
+          + act('hide', 'Hide all', 'Takes these ideas out of the list. You find them under Hidden.');
+      return `<div class="n-sec"><span>${title}<small>${plural(ideas.length, 'idea')}</small></span>${acts}</div>${some(ideas)}`;
+    }).join('');
   }
 
   // ---- Players ----
@@ -240,7 +279,7 @@ window.TalonNew = (() => {
     const own = s.how === 'own';
     const text = own ? `Added to <b>${escHtml(fileName(s.path))}</b> as its own game` : `Merged into <b>${escHtml(s.name)}</b> in ${escHtml(fileName(s.path))}`;
     const choices = own
-      ? [...new Set([s.path, ...g.homes.map(h => h.path), ...dbmAllMyWorkPaths])].map(p => [p, fileName(p), p === s.path])
+      ? [...new Set([s.path, ...g.homes.map(h => h.path), 'NewIdeas.pgn', ...dbmAllMyWorkPaths])].map(p => [p, fileName(p), p === s.path])
       : g.homes.map(h => [JSON.stringify([h.path, h.index]), `${h.name} (${fileName(h.path)})`, h.path === s.path && h.index === s.index]);
     return `<div class="n-saved" role="status"><p>${text}</p>
       ${own ? `<label>Tag<input data-tag value="${escHtml(s.tag)}" maxlength="60" autocomplete="off"></label>` : ''}
@@ -275,10 +314,12 @@ window.TalonNew = (() => {
   // ---- The page ----
   function build() {
     if (page().childElementCount) return;
-    const choice = (label, name, options, title = '') => `<label${title ? ` title="${title}"` : ''}>${label}<select data-set="${name}">${options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></label>`;
+    const number = (label, name, min, max, step, unit, title) => `<label title="${title}">${label}<span class="n-num-in"><input type="number" data-set="${name}" min="${min}" max="${max}" step="${step}" required><i>${unit}</i></span></label>`;
     page().innerHTML = `
       <div class="dbm-bar">
-        <div style="display:flex;align-items:center;gap:6px"><button type="button" class="outline-btn" data-library title="Expand Library sidebar" hidden>› Library</button><strong data-part="title"></strong></div>
+        <div style="display:flex;align-items:center;gap:6px"><button type="button" class="outline-btn" data-library title="Expand Library sidebar" hidden>› Library</button><strong data-part="title"></strong>
+          <div class="n-guide" data-part="guide-box"><button type="button" class="n-i" data-guide aria-expanded="false" aria-label="How this page works" title="How this page works">i</button><div class="n-pop" data-part="guide" hidden>${GUIDE}</div></div>
+          <button type="button" class="outline-btn n-files" data-files-open title="Choose the opening databases that new moves are compared with">${icon('library')}<span data-part="files-label">Compare with…</span></button></div>
         <div class="tools">
           <input type="search" class="home-filter-input" data-part="search" autocomplete="off">
           <div class="seg-tabs" data-part="tabs"></div>
@@ -288,23 +329,29 @@ window.TalonNew = (() => {
           </div>
           <div class="n-run" data-part="run">
             <button type="button" class="outline-btn" data-open-run aria-expanded="false">${icon('play')}Run</button>
-            <div class="n-pop" data-part="pop" hidden>
-              ${choice('Search in', 'anywhere', [[0, 'My openings'], [1, 'All openings']], 'All openings also finds very rare moves that have nothing to do with your files')}
-              <label>Games since<input type="date" data-set="since"></label>
-              ${choice('Minimum rating', 'min_elo', [2350, 2400, 2500, 2600, 2700].map(n => [n, n]))}
-              ${choice('Played in at most', 'max_share', [1, 3, 5, 10].map(n => [n, `${n}% of games`]), 'Of the elite games at the position. Doubled for players you follow.')}
-              ${choice('Max engine loss', 'max_loss', [.1, .3, .5, .7].map(n => [n, n.toFixed(2)]), 'Weaker players get less than this. Players you follow get 1.50.')}
-              ${choice('Beyond my files', 'beyond', [[1, 'Include'], [0, 'Leave out']], 'Rare moves just past the point where your files stop')}
-              ${choice('Check again after', 'later', [5, 6, 7].map(n => [n, `${n} moves`]))}
-              ${choice('Engine time', 'seconds', [1, 5, 20].map(n => [n, `${n} s a position`]))}
-              <button type="button" class="n-go" data-run>Run New to you</button>
-            </div>
+            <form class="n-pop" data-part="pop" hidden>
+              <div class="n-where"><span>Look in</span><div class="seg-tabs">
+                <button type="button" class="seg-tab" data-where="0">My lines</button><button type="button" class="seg-tab" data-where="1">Any opening</button></div></div>
+              <p class="n-hint" data-part="where-hint"></p>
+              <div class="n-where"><span>Compare with</span><button type="button" class="outline-btn" data-files-open data-part="files-run">Choose…</button></div>
+              <label>Games from<input type="date" data-set="since" required></label>
+              <label>to<input type="date" data-set="until" required></label>
+              <div class="n-quick"><button type="button" class="text-link" data-days="7">Last 7 days</button><button type="button" class="text-link" data-days="30">30 days</button><button type="button" class="text-link" data-days="90">90 days</button></div>
+              ${number('Minimum rating', 'min_elo', 2000, 3000, 1, '', 'Of the player with the idea. Players you follow always count.')}
+              ${number('Played in at most', 'max_share', 0.1, 100, 'any', '%', 'Of the elite games at the position. Doubled for players you follow.')}
+              ${number('Max engine loss', 'max_loss', 0.01, 10, 'any', 'pawns', 'Weaker players get less than this. Players you follow get 1.50.')}
+              ${number('Check again after', 'later', 1, 20, 1, 'moves', 'The second evaluation shows whether the idea worked')}
+              ${number('Engine time', 'seconds', 1, 60, 1, 's', 'For each position')}
+              <label title="Rare moves a little after the point where your lines end">Also just past my lines<input type="checkbox" data-set="beyond"></label>
+              <button type="submit" class="n-go">Run New to you</button>
+            </form>
           </div>
         </div>
       </div>
       <div class="n-status" data-part="status" role="status" hidden></div>
       <div class="n-wide"><div class="n-dash" data-part="list"></div><aside class="n-side" data-part="side" aria-label="Preview"></aside></div>
       <div class="n-note" data-part="note" role="status" hidden></div>
+      <dialog class="n-files-box" data-part="files"></dialog>
       <form class="n-rename" data-part="rename" hidden><input maxlength="60" aria-label="Opening name" autocomplete="off"><button type="submit" class="outline-btn">Rename</button></form>`;
     wire();
   }
@@ -316,11 +363,13 @@ window.TalonNew = (() => {
     const search = part('search');
     search.placeholder = isPlayers ? 'Find a player…' : 'Find a player or opening…';
     if (search.value !== query) search.value = query;
-    const tabs = isPlayers ? [['all', 'Top 100'], ['followed', 'Following']] : [['all', 'All'], ['followed', 'Following'], ['worked', 'Worked'], ['saved', 'Saved']];
+    const tabs = isPlayers ? [['all', 'Top 100'], ['followed', 'Following']] : [['all', 'All'], ['followed', 'Following'], ['worked', 'Worked'], ['saved', 'Saved'], ...(filter === 'hidden' || kept().some(isHidden) ? [['hidden', 'Hidden']] : [])];
     part('tabs').innerHTML = tabs.map(([k, t]) => `<button type="button" class="seg-tab${filter === k ? ' active' : ''}" data-filter="${k}">${t}</button>`).join('');
     part('views').hidden = isPlayers || filter === 'saved';
     for (const b of part('views').children) b.classList.toggle('active', b.dataset.look === (cfg.newToYouView === 'list' ? 'list' : 'grid'));
-    part('run').hidden = isPlayers;
+    part('run').hidden = part('guide-box').hidden = isPlayers;
+    page().querySelector('.n-files').hidden = isPlayers;
+    drawFilesLabel();
     drawStatus();
     const list = part('list');
     const top = list.scrollTop;
@@ -385,25 +434,68 @@ window.TalonNew = (() => {
     const ids = rowIds();
     const at = ids.indexOf(id);
     data.deleted.push(id);
-    undo.push(id);
+    undo.push(() => {
+      data.deleted = data.deleted.filter(d => d !== id);
+      chosen = id;
+      return post('/change', { restore: id });
+    });
     if (chosen === id) { chosen = ids[at + 1] || ids[at - 1] || null; ply = null; changingFile = false; }
     draw();
     count();
-    note(`Deleted ${escHtml(last(g.white))} – ${escHtml(last(g.black))} <button type="button" class="text-link" data-restore>Undo</button>`);
+    note(`Deleted ${escHtml(last(g.white))} – ${escHtml(last(g.black))}${UNDO}`);
     post('/change', { delete: id }).catch(err => note(escHtml(err.message)));
   }
 
   function restore() {
-    const id = undo.pop();
-    if (!id) return;
-    data.deleted = data.deleted.filter(d => d !== id);
+    const back = undo.pop();
+    if (!back) return;
     part('note').hidden = true;
-    chosen = id;
     ply = null;
+    back().catch(err => note(escHtml(err.message)));
     draw();
-    pick(id);
+    if (chosen) pick(chosen);
     count();
-    post('/change', { restore: id }).catch(err => note(escHtml(err.message)));
+  }
+  const UNDO = ' <button type="button" class="text-link" data-restore>Undo</button>';
+
+  const ofRun = run => sections(shown()).find(s => s[0] === run)?.[1] || [];
+
+  function hide(run, on) {
+    const ids = ofRun(run).map(g => g.id);
+    if (!ids.length) return;
+    const set = (list, hidden) => {
+      const these = new Set(list);
+      data.hidden = [...data.hidden.filter(h => !these.has(h)), ...(hidden ? list : [])];
+      return post('/change', hidden ? { hide: list } : { unhide: list });
+    };
+    undo.push(() => set(ids, !on));
+    set(ids, on).catch(err => note(escHtml(err.message)));
+    ply = null;
+    if (!on && !kept().some(isHidden)) filter = 'all';
+    draw();
+    count();
+    note(`${plural(ids.length, 'idea')} ${on ? 'hidden' : 'back in the list'}${UNDO}`);
+  }
+
+  async function addAll(run) {
+    if (saving) return;
+    saving = true;
+    try {
+      const ids = await post('/save-all', { ids: ofRun(run).map(g => g.id) });
+      cachedDbCatalog.fetchedAt = 0;
+      await refresh();
+      undo.push(async () => {
+        await post('/unsave-all', { ids });
+        cachedDbCatalog.fetchedAt = 0;
+        await refresh();
+        draw();
+      });
+      note(`${plural(ids.length, 'idea')} added to NewIdeas${UNDO}`);
+    } catch (err) {
+      note(escHtml(err.message));
+    }
+    saving = false;
+    draw();
   }
 
   // Keeps an idea in Saved without changing any file.
@@ -497,38 +589,116 @@ window.TalonNew = (() => {
   }
 
   // ---- Run ----
-  function openRun(open) {
-    const pop = part('pop');
-    pop.hidden = !open;
-    page().querySelector('.n-run > button').setAttribute('aria-expanded', open);
-    if (!open) return;
-    for (const el of pop.querySelectorAll('[data-set]')) {
-      const name = el.dataset.set;
-      if (name === 'since') {
-        el.max = data.newest || '';
-        el.value = since || data.since || '';
-      } else {
-        const value = String(Number(data.settings[name]));
-        if (![...el.options].some(o => Number(o.value) === Number(value))) el.add(new Option(value, value));
-        el.value = [...el.options].find(o => Number(o.value) === Number(value)).value;
-      }
+  const WHERE = [
+    'Rare moves in positions from the databases you compare with.',
+    'Also rare moves in openings that are in none of your databases.',
+  ];
+  const field = name => part('pop').querySelector(`[data-set="${name}"]`);
+
+  function setWhere(anywhere) {
+    for (const b of part('pop').querySelectorAll('[data-where]')) {
+      b.classList.toggle('active', Number(b.dataset.where) === anywhere);
+      b.setAttribute('aria-pressed', Number(b.dataset.where) === anywhere);
     }
+    part('where-hint').textContent = WHERE[anywhere];
+  }
+
+  function setDays(count) {
+    const end = data.newest || new Date().toISOString().slice(0, 10);
+    const first = new Date(`${end}T00:00:00Z`);
+    first.setUTCDate(first.getUTCDate() - count + 1);
+    field('since').value = first.toISOString().slice(0, 10);
+    field('until').value = end;
+  }
+
+  function openPop(name, open) {
+    const pop = part(name);
+    pop.hidden = !open;
+    pop.parentElement.querySelector(':scope > button').setAttribute('aria-expanded', open);
+  }
+
+  function openRun(open) {
+    openPop('pop', open);
+    if (!open) return;
+    openPop('guide', false);
+    for (const name of ['min_elo', 'max_share', 'max_loss', 'later', 'seconds']) field(name).value = data.settings[name];
+    field('beyond').checked = data.settings.beyond;
+    setWhere(Number(data.settings.anywhere));
+    if (days) [field('since').value, field('until').value] = days; else setDays(7);
+    loadFiles();
   }
 
   async function run() {
-    const value = name => part('pop').querySelector(`[data-set="${name}"]`).value;
-    since = value('since');
-    const settings = Object.fromEntries(['min_elo', 'max_share', 'max_loss', 'later', 'seconds'].map(n => [n, Number(value(n))]));
-    settings.beyond = value('beyond') === '1';
-    settings.anywhere = value('anywhere') === '1';
-    openRun(false);
+    if (!part('pop').reportValidity()) return;
+    days = [field('since').value, field('until').value];
+    const settings = Object.fromEntries(['min_elo', 'max_share', 'max_loss', 'later', 'seconds'].map(n => [n, Number(field(n).value)]));
+    settings.beyond = field('beyond').checked;
+    settings.anywhere = part('pop').querySelector('[data-where="1"]').classList.contains('active');
     try {
-      Object.assign(data, await post('/run', { since, settings }), { settings });
+      Object.assign(data, await post('/run', { since: days[0], until: days[1], settings }), { settings: { ...data.settings, ...settings } });
+      openRun(false);
     } catch (err) {
-      note(escHtml(err.message));
+      return note(escHtml(err.message));
     }
     drawMain();
     poll();
+  }
+
+  // ---- Which databases to compare with ----
+  const isOn = f => data.settings.files?.[f.path] ?? f.auto;
+
+  function drawFilesLabel() {
+    if (!files || !page().childElementCount) return;
+    const on = files.filter(isOn).length;
+    part('files-label').textContent = `Compare with ${plural(on, 'database')}`;
+    part('files-run').textContent = `${on} of ${plural(files.length, 'database')}`;
+    const count = page().querySelector('[data-part="files-count"]');
+    if (count) count.textContent = `${on} of ${files.length} chosen`;
+  }
+
+  async function loadFiles() {
+    try {
+      const list = await localApiFetch(`${API}/files`);
+      files = list.filter(f => f.why !== 'Empty').map(f => ({ ...f, auto: !f.why }));
+      drawFilesLabel();
+    } catch (err) {
+      note(escHtml(err.message));
+    }
+  }
+
+  async function openFiles() {
+    await loadFiles();
+    if (!files) return;
+    const box = part('files');
+    const row = f => `<tr data-file="${escHtml(f.path)}"><td data-v="${Number(isOn(f))}"><input type="checkbox" aria-label="Compare with ${escHtml(fileName(f.path))}"${isOn(f) ? ' checked' : ''}></td>
+      <td class="n-name">${escHtml(fileName(f.path))}</td><td class="n-num">${f.games.toLocaleString()}</td><td class="n-num">${f.analysed.toLocaleString()}</td><td class="n-num">${f.lines.toLocaleString()}</td>
+      <td class="n-num" data-v="${f.modified}">${new Date(f.modified).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</td><td>${escHtml(f.why)}</td></tr>`;
+    box.innerHTML = `<h2>Compare with these databases</h2>
+      <p class="n-hint">A move counts as new when it is not in the databases you choose. Talon leaves out downloaded games and databases with few variations, unless you tick them.</p>
+      <div class="n-files-bar"><input type="search" class="home-filter-input" placeholder="Find a database…" aria-label="Find a database" data-files-find>
+        <button type="button" class="outline-btn" data-files-set="1">All</button><button type="button" class="outline-btn" data-files-set="0">None</button><button type="button" class="outline-btn" data-files-set="auto" title="Back to what Talon chooses by itself">Automatic</button>
+        <span data-part="files-count"></span></div>
+      ${files.length ? `<div class="n-files-list"><table class="games-table n-list n-files-table"><thead><tr><th style="width:52px">Use</th><th>Database</th><th class="n-num" style="width:76px">Games</th><th class="n-num" style="width:128px" title="Games with at least three variations">With variations</th><th class="n-num" style="width:92px">Variations</th><th class="n-num" style="width:108px">Last changed</th><th style="width:136px">Left out because</th></tr></thead><tbody>${files.map(row).join('')}</tbody></table></div>`
+        : '<div class="n-empty"><p>You have no databases of your own yet. Choose Any opening to search without them.</p></div>'}
+      <div class="n-files-end"><button type="button" class="n-go" data-files-close>Done</button></div>`;
+    const table = box.querySelector('table');
+    if (table) TalonColumns.attach(table, 'newFiles');
+    drawFilesLabel();
+    if (!box.open) box.showModal();
+    box.querySelector('[data-files-find]').focus();
+  }
+
+  // `on` is true, false, or null for Talon's own choice.
+  function useFiles(paths, on) {
+    const chosen = data.settings.files = { ...data.settings.files };
+    for (const path of paths) if (on === null) delete chosen[path]; else chosen[path] = on;
+    for (const row of part('files').querySelectorAll('[data-file]')) {
+      const now = isOn(files.find(f => f.path === row.dataset.file));
+      row.querySelector('input').checked = now;
+      row.cells[0].dataset.v = Number(now);
+    }
+    drawFilesLabel();
+    post('/change', { files: Object.fromEntries(paths.map(p => [p, on])) }).catch(err => note(escHtml(err.message)));
   }
 
   function poll() {
@@ -547,8 +717,10 @@ window.TalonNew = (() => {
       await refresh();
       const { added, note: text } = data.progress;
       if (added != null) { filter = 'all'; query = ''; }
+      if (added) { chosen = null; ply = null; }
       draw();
-      if (added != null) note(`${added ? `${added} new idea${added === 1 ? '' : 's'}` : 'No new ideas'}${text ? `. ${escHtml(text)}` : ''}`, text ? 15000 : 6000);
+      if (added) part('list').scrollTop = 0;
+      if (added != null) note(`${added ? `${added} new idea${added === 1 ? '' : 's'}` : 'No new ideas. Try other dates, or any opening'}${text ? `. ${escHtml(text)}` : ''}`, text ? 15000 : 6000);
     }, 600);
   }
 
@@ -604,6 +776,7 @@ window.TalonNew = (() => {
     if (data) draw(); else part('list').innerHTML = '<div class="n-empty"><p>Loading…</p></div>';
     if (first || !data) {
       refresh().then(() => { draw(); poll(); });
+      if (entry === IDEAS) loadFiles();
       if (entry === PLAYERS) loadPlayers();
     }
     return true;
@@ -624,7 +797,15 @@ window.TalonNew = (() => {
       else if (d.filter) { filter = d.filter; draw(); }
       else if (d.look) { cfg.newToYouView = d.look; writeJSON(STORAGE_CFG, cfg); draw(); }
       else if ('openRun' in d) openRun(part('pop').hidden);
-      else if ('run' in d) run();
+      else if ('guide' in d) { openRun(false); openPop('guide', part('guide').hidden); }
+      else if (d.where) setWhere(Number(d.where));
+      else if (d.days) setDays(Number(d.days));
+      else if ('filesOpen' in d) openFiles();
+      else if ('filesClose' in d) part('files').close();
+      else if (d.filesSet) useFiles([...part('files').querySelectorAll('[data-file]:not([hidden])')].map(r => r.dataset.file), d.filesSet === 'auto' ? null : d.filesSet === '1');
+      else if (d.hide) hide(Number(d.hide), true);
+      else if (d.unhide) hide(Number(d.unhide), false);
+      else if (d.addAll) addAll(Number(d.addAll));
       else if ('stop' in d) localApiFetch(`${API}/run`, { method: 'DELETE' }).catch(() => {});
       else if ('library' in d) { $('dbmSidebarExpandBtn').click(); drawMain(); }
       else if (d.ideasOf) { filter = 'all'; query = last(d.ideasOf); dbmActiveSource = IDEAS; loadDatabasesWindow(); }
@@ -635,6 +816,17 @@ window.TalonNew = (() => {
       else if (d.step) { step(Number(d.step)); root.querySelector(`[data-step="${d.step}"]`).focus({ preventScroll: true }); }
       else if (d.ply) { ply = Number(d.ply); drawSide(); }
       else if (d.id) pick(d.id);
+    });
+    part('pop').addEventListener('submit', e => { e.preventDefault(); run(); });
+    part('files').addEventListener('click', e => {
+      if (e.target === part('files')) return part('files').close();
+      const row = e.target.closest('[data-file]');
+      if (row) useFiles([row.dataset.file], e.target.matches('input') ? e.target.checked : !row.querySelector('input').checked);
+    });
+    part('files').addEventListener('input', e => {
+      if (!e.target.matches('[data-files-find]')) return;
+      const q = e.target.value.trim().toLowerCase();
+      for (const row of part('files').querySelectorAll('[data-file]')) row.hidden = !row.dataset.file.toLowerCase().includes(q);
     });
     root.addEventListener('dblclick', e => {
       const row = e.target.closest('[data-id]');
@@ -672,7 +864,8 @@ window.TalonNew = (() => {
       rename(part('rename').dataset.name, part('rename').querySelector('input').value);
     });
     document.addEventListener('pointerdown', e => {
-      if (!e.target.closest('.n-run')) openRun(false);
+      if (!e.target.closest('.n-run, .n-files-box')) openRun(false);
+      if (!e.target.closest('.n-guide')) openPop('guide', false);
       if (!e.target.closest('.n-rename')) part('rename').hidden = true;
     });
   }
@@ -680,7 +873,7 @@ window.TalonNew = (() => {
   // Before the app's own keys, which would move through the hidden list of databases.
   window.addEventListener('keydown', e => {
     if (!onScreen() || !data || document.querySelector('dialog[open]')) return;
-    if (e.key === 'Escape') { openRun(false); part('rename').hidden = true; return; }
+    if (e.key === 'Escape') { openRun(false); openPop('guide', false); part('rename').hidden = true; return; }
     if (e.target.closest?.('input, textarea, select, [contenteditable], [role="menu"]')) return;
     const take = () => { e.preventDefault(); e.stopImmediatePropagation(); };
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && undo.length) { take(); return restore(); }

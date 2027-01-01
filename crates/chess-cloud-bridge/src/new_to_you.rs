@@ -28,9 +28,15 @@ use std::time::{Duration, Instant};
 
 const STORE: &str = "new_to_you.json";
 /// Where ideas go that belong to none of the user's files.
-const OWN_FILE: &str = "New to you.pgn";
+const OWN_FILE: &str = "NewIdeas.pgn";
 /// Games with fewer side lines are played games rather than analysis.
 const SIDE_LINES: usize = 3;
+/// A file is left out when a smaller share of its games has side lines. The user can still choose it.
+const ANALYSED_SHARE: f64 = 0.25;
+/// The longest stretch of games in one search. All of them are held in memory.
+const MOST_DAYS: i64 = 366;
+/// Hidden ideas that can still be shown again.
+const MOST_HIDDEN: usize = 1000;
 /// The most ideas in one run, before and after the engine check. Followed players do not count.
 const TO_CHECK: usize = 300;
 const TO_SHOW: usize = 120;
@@ -51,11 +57,13 @@ pub struct Settings {
     pub later: usize,
     /// Seconds a position.
     pub seconds: u64,
+    /// Files that the user switched on or off. The others follow `FileInfo::auto`.
+    pub files: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { min_elo: 2350, max_share: 5.0, max_loss: 0.7, beyond: true, anywhere: false, later: 6, seconds: 1 }
+        Self { min_elo: 2350, max_share: 5.0, max_loss: 0.7, beyond: true, anywhere: false, later: 6, seconds: 1, files: BTreeMap::new() }
     }
 }
 
@@ -113,6 +121,18 @@ pub struct Idea {
     later: usize,
     seconds: u64,
     rank: f64,
+    /// The search that found it, by its `RunInfo::id`.
+    #[serde(default)]
+    run: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// Seconds since 1970.
+    id: u64,
+    /// yyyy-mm-dd
+    from: String,
+    to: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +155,13 @@ struct Store {
     settings: Settings,
     ideas: Vec<Idea>,
     deleted: BTreeSet<String>,
+    /// Put away with Hide all. They can be shown again.
+    hidden: BTreeSet<String>,
+    /// The searches that ideas in the list came from, newest first.
+    runs: Vec<RunInfo>,
+    /// What Stockfish turned down: seconds a position, and pawns lost. Saves checking it again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    refused: BTreeMap<String, (u64, f64)>,
     /// Player key and name.
     followed: BTreeMap<String, String>,
     saved: BTreeMap<String, Saved>,
@@ -168,6 +195,8 @@ pub struct NewHub {
     /// Newest day and players, with the number of games they were worked out from.
     newest: Mutex<Option<(u64, Option<u32>)>>,
     players: Mutex<Option<(u64, PlayerList)>>,
+    /// What is in each file, with its size and time.
+    files: Mutex<HashMap<String, ((u64, u64), FileInfo)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -201,6 +230,7 @@ impl NewHub {
             store: Mutex::default(),
             newest: Mutex::default(),
             players: Mutex::default(),
+            files: Mutex::default(),
         }
     }
 
@@ -374,14 +404,85 @@ fn label(pgn: &str) -> String {
     }
 }
 
-/// All moves in the user's files. Only analysed games count, unless there are none.
-fn read_files(root: &Path, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
-    let mut files = Vec::new();
-    let _ = mywork::collect_pgn_files(root, &mut files);
-    let mut games = Vec::new();
-    for file in &files {
-        let Ok(bytes) = std::fs::read(file) else { continue };
+/// One of the user's files, as the window to choose from shows it.
+#[derive(Debug, Clone, Serialize)]
+struct FileInfo {
+    path: String,
+    games: usize,
+    /// Games with side lines, and side lines in the whole file.
+    analysed: usize,
+    lines: usize,
+    /// Why Talon leaves it out by itself. Empty when it does not.
+    why: &'static str,
+    on: bool,
+    size: u64,
+    modified: u64,
+}
+
+fn is_analysed(pgn: &str) -> bool {
+    pgn.bytes().filter(|b| *b == b'(').count() >= SIDE_LINES
+}
+
+fn look_at(path: &str, text: &str, size: u64, modified: u64) -> FileInfo {
+    let mut info = FileInfo { path: path.to_string(), games: 0, analysed: 0, lines: 0, why: "", on: false, size, modified };
+    let mut ideas = 0;
+    for pgn in mywork::split_pgn_games(text) {
+        info.games += 1;
+        ideas += usize::from(!header(&pgn, "Idea").is_empty());
+        info.analysed += usize::from(is_analysed(&pgn));
+        info.lines += pgn[body(&pgn)..].bytes().filter(|b| *b == b'(').count();
+    }
+    let name = path.to_lowercase();
+    info.why = if info.games == ideas {
+        if ideas > 0 { "Saved ideas" } else { "Empty" }
+    } else if ["download", "online"].iter().any(|w| name.contains(w)) {
+        "Downloaded games"
+    } else if (info.analysed as f64) < info.games as f64 * ANALYSED_SHARE {
+        "Few variations"
+    } else {
+        ""
+    };
+    info
+}
+
+/// The user's files. Those with few variations are off until the user switches them on.
+fn files(hub: &NewHub, root: &Path) -> Vec<FileInfo> {
+    let mut paths = Vec::new();
+    let _ = mywork::collect_pgn_files(root, &mut paths);
+    let mut known = lock(&hub.files);
+    let mut list: Vec<FileInfo> = Vec::new();
+    for file in &paths {
+        let Ok(meta) = std::fs::metadata(file) else { continue };
+        let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let stamp = (meta.len(), time.map_or(0, |t| t.as_millis() as u64));
         let path = mywork::rel_slash(root, file);
+        if known.get(&path).is_none_or(|k| k.0 != stamp) {
+            let Ok(bytes) = std::fs::read(file) else { continue };
+            let info = look_at(&path, &String::from_utf8_lossy(&bytes), stamp.0, stamp.1);
+            known.insert(path.clone(), (stamp, info));
+        }
+        list.push(known[&path].1.clone());
+    }
+    drop(known);
+    let chosen = hub.with(|s| s.settings.files.clone());
+    // Someone without any analysis still has the openings of their games.
+    let any = list.iter().any(|f| f.why.is_empty());
+    for f in &mut list {
+        if !any && f.why != "Empty" && f.why != "Saved ideas" {
+            f.why = "";
+        }
+        f.on = f.games > 0 && chosen.get(&f.path).copied().unwrap_or(f.why.is_empty());
+    }
+    list
+}
+
+/// All moves in these files. Only analysed games count, except in files the user switched on and
+/// when there are hardly any.
+fn read_files(root: &Path, files: &[FileInfo], chosen: &BTreeMap<String, bool>, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
+    let mut games = Vec::new();
+    for file in files.iter().filter(|f| f.on) {
+        let path = &file.path;
+        let Ok(bytes) = mywork::safe_resolve(root, path).and_then(|p| Ok(std::fs::read(p)?)) else { continue };
         for (index, pgn) in mywork::split_pgn_games(&String::from_utf8_lossy(&bytes)).into_iter().enumerate() {
             // What this page added is a played game, not the user's own analysis.
             if header(&pgn, "Idea").is_empty() {
@@ -389,11 +490,13 @@ fn read_files(root: &Path, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
             }
         }
     }
-    let analysed = |pgn: &str| pgn.bytes().filter(|b| *b == b'(').count() >= SIDE_LINES;
-    let any = games.iter().filter(|g| analysed(&g.2)).count() >= 3;
+    // A file with few variations counts as a whole when the user asks for it.
+    let whole: HashSet<&str> = files.iter().filter(|f| !f.why.is_empty() && chosen.get(&f.path) == Some(&true)).map(|f| f.path.as_str()).collect();
+    let any = games.iter().filter(|g| is_analysed(&g.2)).count() >= 3;
     if any {
-        games.retain(|g| analysed(&g.2));
+        games.retain(|g| whole.contains(g.0.as_str()) || is_analysed(&g.2));
     }
+    let whole = &whole;
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
     let part = games.len().div_ceil(workers).max(1);
     let edges = std::thread::scope(|scope| {
@@ -403,7 +506,7 @@ fn read_files(root: &Path, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
             .map(|(n, part_games)| {
                 scope.spawn(move || {
                     let mut edges = Vec::new();
-                    for (i, (_, _, pgn)) in part_games.iter().enumerate() {
+                    for (i, (path, _, pgn)) in part_games.iter().enumerate() {
                         let Some(start) = start_of(pgn).filter(|_| !cancel.load(Ordering::SeqCst)) else { continue };
                         let game = (n * part + i) as u32;
                         let from = edges.len();
@@ -414,7 +517,7 @@ fn read_files(root: &Path, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
                                 edges.push((after.zobrist(), game, 0));
                             }
                         });
-                        if any && lines < SIDE_LINES {
+                        if any && lines < SIDE_LINES && !whole.contains(path.as_str()) {
                             edges.truncate(from);
                         }
                     }
@@ -435,6 +538,7 @@ fn read_files(root: &Path, cancel: &AtomicBool) -> (Worked, Vec<Home>) {
 struct Wanted {
     /// yyyy-mm-dd
     since: Option<String>,
+    until: Option<String>,
     settings: Option<Settings>,
 }
 
@@ -469,7 +573,8 @@ fn allowed_loss(f: &Found, max: f64) -> i32 {
         Some(_) => limit,
         None => limit.min(30),
     };
-    limit.min((max * 100.0).round() as i32)
+    // Asking for more than the usual most makes all limits wider.
+    if max > 0.7 { (limit as f64 * max / 0.7).round() as i32 } else { limit.min((max * 100.0).round() as i32) }
 }
 
 /// Castling is stored as "king takes rook" in some databases. This is what everyone else expects.
@@ -549,6 +654,7 @@ fn to_idea(f: &Found, openings: &Openings, worked: &Worked, homes: &[Home]) -> O
         later: 0,
         seconds: 0,
         rank: rank(f, 0.0),
+        run: 0,
     };
     if f.finished > 0 {
         idea.scored = (1000.0 * f.points / f.finished as f64).round() / 10.0;
@@ -570,7 +676,7 @@ async fn engine_of(state: &AppState) -> Option<EngineLaunchConfig> {
         .find(|cfg| Path::new(cfg.binary.trim()).is_file())
 }
 
-fn run(state: &AppState, engine: Option<EngineLaunchConfig>, since: Option<u32>, settings: &Settings) -> Result<()> {
+fn run(state: &AppState, engine: Option<EngineLaunchConfig>, days: (Option<u32>, Option<u32>), settings: &Settings) -> Result<()> {
     let hub = &*state.new_to_you;
     let cancel = &hub.cancel;
     hub.step("Reading your files", 0.0);
@@ -583,18 +689,23 @@ fn run(state: &AppState, engine: Option<EngineLaunchConfig>, since: Option<u32>,
     }
     let refs: Vec<&DbReader> = dbs.iter().map(|d| &**d).collect();
     let newest = newest_day(state, &dbs).ok_or_else(|| anyhow!("The database has no dated games."))?;
-    let from_day = since.unwrap_or_else(|| days_before(newest, 6));
-    let (worked, homes) = read_files(&state.mywork_dir, cancel);
+    let to_day = days.1.unwrap_or(newest);
+    let from_day = days.0.unwrap_or_else(|| days_before(to_day, 6));
+    if from_day > to_day {
+        bail!("The first date must come before the second one.");
+    }
+    let chosen = hub.with(|s| s.settings.files.clone());
+    let (worked, homes) = read_files(&state.mywork_dir, &files(hub, &state.mywork_dir), &chosen, cancel);
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
     if worked.is_empty() && !settings.anywhere {
-        bail!("There are no games in your own files to compare with. Choose All openings to search without them.");
+        bail!("There are no games to compare with. Choose other files under Compare with, or look in Any opening.");
     }
     let before = hub.read();
     let rules = Rules {
         from_day,
-        to_day: today(),
+        to_day,
         min_elo: settings.min_elo,
         max_share: settings.max_share / 100.0,
         beyond: settings.beyond,
@@ -609,28 +720,30 @@ fn run(state: &AppState, engine: Option<EngineLaunchConfig>, since: Option<u32>,
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
-    found.retain(|f| !before.deleted.contains(&id_of(f.zobrist, f.words[f.ply])));
+    // Only what the list has not had yet, so that a second search brings the next ideas.
+    let listed: HashSet<&str> = before.ideas.iter().map(|i| i.id.as_str()).collect();
+    found.retain(|f| {
+        let id = id_of(f.zobrist, f.words[f.ply]);
+        let refused = before.refused.get(&id).is_some_and(|&(seconds, loss)| {
+            seconds >= settings.seconds && (loss * 100.0).round() as i32 > allowed_loss(f, settings.max_loss)
+        });
+        !listed.contains(id.as_str()) && !before.deleted.contains(&id) && !(refused && engine.is_some())
+    });
     found.sort_by(|a, b| b.followed.cmp(&a.followed).then(rank(b, 0.0).total_cmp(&rank(a, 0.0))));
     limit(&mut found, TO_CHECK, |f| f.followed);
 
     let openings = Openings::load();
-    let old: HashMap<&str, &Idea> = before.ideas.iter().map(|i| (i.id.as_str(), i)).collect();
     let mut list: Vec<(Found, Idea)> = found
         .into_iter()
         .filter_map(|f| {
-            let mut idea = to_idea(&f, &openings, &worked, &homes)?;
-            // Checked before in the same way.
-            if let Some(o) = old.get(idea.id.as_str()).filter(|o| {
-                o.uci == idea.uci && o.later == settings.later && o.seconds == settings.seconds && o.ev.is_some()
-            }) {
-                (idea.ev, idea.loss, idea.later, idea.seconds) = (o.ev, o.loss, o.later, o.seconds);
-            }
+            let idea = to_idea(&f, &openings, &worked, &homes)?;
             Some((f, idea))
         })
         .collect();
     drop((worked, homes, openings));
 
     let mut note = None;
+    let mut refused = BTreeMap::new();
     if let Some(engine) = &engine {
         let job = |i: &Idea, plies: usize| Job { moves: i.uci[..plies].join(" "), plies };
         let engines = engine_profiles::default_threads() as usize;
@@ -657,7 +770,12 @@ fn run(state: &AppState, engine: Option<EngineLaunchConfig>, since: Option<u32>,
             }
             list.retain(|(f, i)| {
                 let most = allowed_loss(f, settings.max_loss) + spare;
-                i.loss.is_some_and(|l| (l * 100.0).round() as i32 <= most)
+                let loss = i.loss.unwrap_or(0.0);
+                let good = (loss * 100.0).round() as i32 <= most;
+                if !good {
+                    refused.insert(i.id.clone(), (settings.seconds, loss));
+                }
+                good
             });
         }
 
@@ -687,26 +805,48 @@ fn run(state: &AppState, engine: Option<EngineLaunchConfig>, since: Option<u32>,
     }
     list.sort_by(|a, b| b.1.rank.total_cmp(&a.1.rank));
     limit(&mut list, TO_SHOW, |l| l.0.followed);
-    let found: Vec<Idea> = list.into_iter().map(|l| l.1).collect();
-
-    let from = as_date(from_day).map(|d| d.to_string()).unwrap_or_default();
-    let added = hub.change(|store| {
-        let had: HashSet<String> = store.ideas.iter().map(|i| i.id.clone()).collect();
-        let ids: HashSet<String> = found.iter().map(|i| i.id.clone()).collect();
-        // Ideas from earlier weeks stay until they are deleted. Within the searched days the
-        // new settings decide.
-        let kept = |id: &String| store.saved.contains_key(id) || store.hearts.contains(id);
-        store.ideas.retain(|i| !ids.contains(&i.id) && (i.date < from || kept(&i.id)));
-        // Some may have been deleted during the run.
-        let found = found.into_iter().filter(|i| !store.deleted.contains(&i.id));
-        store.ideas.extend(found);
-        store.ideas.sort_by(|a, b| b.rank.total_cmp(&a.rank));
-        store.ideas.iter().filter(|i| !had.contains(&i.id)).count()
-    })?;
+    let text = |day| as_date(day).map(|d| d.to_string()).unwrap_or_default();
+    let id = chrono::Utc::now().timestamp().max(0) as u64;
+    let id = id.max(before.runs.first().map_or(0, |r| r.id + 1));
+    let info = RunInfo { id, from: text(from_day), to: text(to_day) };
+    let found: Vec<Idea> = list.into_iter().map(|l| Idea { run: id, ..l.1 }).collect();
+    let added = found.len();
+    hub.change(|store| add_run(store, info, found, refused))?;
     let mut p = lock(&hub.progress);
     p.added = Some(added);
     p.note = note;
     Ok(())
+}
+
+/// New ideas go above the ones from earlier searches, which stay.
+fn add_run(store: &mut Store, info: RunInfo, found: Vec<Idea>, refused: BTreeMap<String, (u64, f64)>) {
+    store.refused.extend(refused);
+    if !found.is_empty() {
+        store.runs.insert(0, info);
+    }
+    let old = std::mem::replace(&mut store.ideas, found);
+    store.ideas.extend(old);
+    // Undo ends here for deleted ideas. Of hidden ones, the oldest go.
+    let mut hidden = 0;
+    let kept = |s: &Store, id: &String| s.saved.contains_key(id) || s.hearts.contains(id);
+    let mut ideas = std::mem::take(&mut store.ideas);
+    ideas.retain(|i| {
+        if store.deleted.contains(&i.id) {
+            return store.saved.contains_key(&i.id);
+        }
+        if !store.hidden.contains(&i.id) || kept(store, &i.id) {
+            return true;
+        }
+        hidden += 1;
+        if hidden > MOST_HIDDEN {
+            store.hidden.remove(&i.id);
+            store.deleted.insert(i.id.clone());
+        }
+        hidden <= MOST_HIDDEN
+    });
+    store.ideas = ideas;
+    let used: HashSet<u64> = store.ideas.iter().map(|i| i.run).collect();
+    store.runs.retain(|r| used.contains(&r.id));
 }
 
 fn limit<T>(list: &mut Vec<T>, most: usize, always: impl Fn(&T) -> bool) {
@@ -916,6 +1056,44 @@ fn unsave(state: &AppState, id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+struct ManyReq {
+    ids: Vec<String>,
+}
+
+/// Adds the played games to the file for new ideas, except those that are in a file already.
+fn save_all(state: &AppState, ids: &[String]) -> Result<Vec<String>> {
+    let hub = &state.new_to_you;
+    let root = &state.mywork_dir;
+    let store = hub.read();
+    let wanted: HashSet<&String> = ids.iter().collect();
+    let ideas: Vec<&Idea> = store.ideas.iter().filter(|i| wanted.contains(&i.id) && !store.saved.contains_key(&i.id)).collect();
+    if ideas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tags: Vec<String> = ideas.iter().map(|i| format!("{} · {}", i.mv, last_name(&i.by))).collect();
+    let pgns: Vec<String> = ideas.iter().zip(&tags).map(|(i, tag)| idea_pgn(i, tag)).collect();
+    let (path, _) = mywork::append_pgns_batch(root, OWN_FILE, &pgns)?;
+    state.mywork_index.reindex_file(root, &path);
+    let games = mywork::split_pgn_games(&mywork::read_pgn(root, &path)?);
+    let first = games.len().checked_sub(pgns.len()).ok_or_else(|| anyhow!("The ideas could not be read back from {path}."))?;
+    hub.change(|s| {
+        for (n, (idea, tag)) in ideas.iter().zip(tags).enumerate() {
+            let pgn = &games[first + n];
+            s.saved.insert(idea.id.clone(), Saved {
+                how: "own".into(),
+                name: label(pgn),
+                path: path.clone(),
+                index: first + n,
+                tag,
+                fingerprint: mywork::game_fingerprint(pgn),
+                before: None,
+            });
+        }
+    })?;
+    Ok(ideas.iter().map(|i| i.id.clone()).collect())
+}
+
 // ---- Routes ----
 
 type Answer<T> = Result<Json<T>, (StatusCode, String)>;
@@ -946,6 +1124,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/new-to-you/change", post(post_change))
         .route("/api/new-to-you/save", post(post_save))
         .route("/api/new-to-you/unsave", post(post_unsave))
+        .route("/api/new-to-you/save-all", post(post_save_all))
+        .route("/api/new-to-you/unsave-all", post(post_unsave_all))
+        .route("/api/new-to-you/files", get(get_files))
         .route("/api/new-to-you/players", get(get_players))
 }
 
@@ -971,7 +1152,7 @@ struct RunStatus {
 
 fn run_status(hub: &NewHub) -> RunStatus {
     let (count, followed) = hub.with(|s| {
-        (s.ideas.iter().filter(|i| !s.deleted.contains(&i.id)).count(), s.followed.clone())
+        (s.ideas.iter().filter(|i| !s.deleted.contains(&i.id) && !s.hidden.contains(&i.id)).count(), s.followed.clone())
     });
     RunStatus { running: hub.running.load(Ordering::SeqCst), progress: lock(&hub.progress).clone(), count, followed }
 }
@@ -981,6 +1162,7 @@ fn everything(state: &AppState) -> Result<Everything> {
     let text = |day| as_date(day).map(|d| d.to_string());
     let run = run_status(&state.new_to_you);
     let mut store = state.new_to_you.read();
+    store.refused.clear();
     for saved in store.saved.values_mut() {
         saved.before = None;
     }
@@ -1006,10 +1188,20 @@ async fn get_run(State(state): State<AppState>, headers: HeaderMap) -> Answer<Ru
 async fn post_run(State(state): State<AppState>, headers: HeaderMap, Json(wanted): Json<Wanted>) -> Answer<RunStatus> {
     allow(&state, &headers)?;
     let hub = Arc::clone(&state.new_to_you);
-    let since = match wanted.since.as_deref().filter(|s| !s.is_empty()) {
-        Some(text) => Some(as_day(text.parse::<NaiveDate>().map_err(|_| bad("Choose a date to search from."))?)),
-        None => None,
+    let date = |text: &Option<String>| match text.as_deref().filter(|s| !s.is_empty()) {
+        Some(text) => text.parse::<NaiveDate>().map(Some).map_err(|_| bad("That date does not exist.")),
+        None => Ok(None),
     };
+    let (since, until) = (date(&wanted.since)?, date(&wanted.until)?);
+    if let (Some(a), Some(b)) = (since, until) {
+        if a > b {
+            return Err(bad("The first date must come before the second one."));
+        }
+        if (b - a).num_days() > MOST_DAYS {
+            return Err(bad("Choose at most one year at a time."));
+        }
+    }
+    let days = (since.map(as_day), until.map(as_day));
     if hub.closing.load(Ordering::SeqCst) || hub.running.swap(true, Ordering::SeqCst) {
         return Ok(Json(run_status(&hub)));
     }
@@ -1019,11 +1211,15 @@ async fn post_run(State(state): State<AppState>, headers: HeaderMap, Json(wanted
     tokio::task::spawn_blocking(move || {
         let hub = Arc::clone(&state.new_to_you);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut settings = wanted.settings.unwrap_or_else(|| hub.read().settings);
+            let now = hub.read().settings;
+            let mut settings = wanted.settings.unwrap_or_else(|| now.clone());
+            settings.files = now.files;
+            settings.seconds = settings.seconds.clamp(1, 60);
+            settings.max_loss = settings.max_loss.clamp(0.01, 10.0);
             settings.later = settings.later.clamp(1, 20);
             settings.max_share = settings.max_share.clamp(0.1, 100.0);
             hub.change(|s| s.settings = settings.clone())?;
-            run(&state, engine, since, &settings)
+            run(&state, engine, days, &settings)
         }));
         let result = result.unwrap_or_else(|_| Err(anyhow!("The search stopped unexpectedly. Try again.")));
         if let Err(err) = result {
@@ -1046,6 +1242,10 @@ async fn delete_run(State(state): State<AppState>, headers: HeaderMap) -> Answer
 struct Change {
     delete: Option<String>,
     restore: Option<String>,
+    hide: Vec<String>,
+    unhide: Vec<String>,
+    /// Files to compare with: on, off, or back to Talon's own choice.
+    files: BTreeMap<String, Option<bool>>,
     heart: Option<String>,
     unheart: Option<String>,
     follow: Option<String>,
@@ -1064,6 +1264,16 @@ async fn post_change(State(state): State<AppState>, headers: HeaderMap, Json(c):
             }
             if let Some(id) = c.restore {
                 s.deleted.remove(&id);
+            }
+            s.hidden.extend(c.hide);
+            for id in &c.unhide {
+                s.hidden.remove(id);
+            }
+            for (path, on) in c.files {
+                match on {
+                    Some(on) => s.settings.files.insert(path, on),
+                    None => s.settings.files.remove(&path),
+                };
             }
             if let Some(id) = c.heart {
                 s.hearts.insert(id);
@@ -1110,6 +1320,23 @@ async fn post_unsave(State(state): State<AppState>, headers: HeaderMap, Json(req
     allow(&state, &headers)?;
     work(&state, move |state| unsave(state, &req.id)).await?;
     Ok(Json(true))
+}
+
+async fn post_save_all(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ManyReq>) -> Answer<Vec<String>> {
+    allow(&state, &headers)?;
+    work(&state, move |state| save_all(state, &req.ids)).await.map(Json)
+}
+
+async fn post_unsave_all(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ManyReq>) -> Answer<bool> {
+    allow(&state, &headers)?;
+    // The last one first, so that the others keep their places in the file.
+    work(&state, move |state| req.ids.iter().rev().try_for_each(|id| unsave(state, id))).await?;
+    Ok(Json(true))
+}
+
+async fn get_files(State(state): State<AppState>, headers: HeaderMap) -> Answer<Vec<FileInfo>> {
+    allow(&state, &headers)?;
+    work(&state, |state| Ok(files(&state.new_to_you, &state.mywork_dir))).await.map(Json)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1215,6 +1442,32 @@ mod tests {
     fn castling_is_written_as_engines_read_it() {
         let idea = idea("e4 e5 Nf3 Nc6 Bc4 Bc5 O-O Nf6 d3 O-O d4", 2, 2);
         assert_eq!((idea.uci[6].as_str(), idea.uci[9].as_str()), ("e1g1", "e8g8"));
+    }
+
+    #[test]
+    fn files_with_few_variations_are_left_out() {
+        let lines = "[White \"Lines\"]\n\n1. e4 (1. d4) (1. c4) (1. Nf3) 1... e5 *\n\n";
+        let played = "[White \"A\"]\n\n1. e4 e5 2. Nf3 Nc6 *\n\n";
+        let why = |path, text: &str| look_at(path, text, 0, 0).why;
+        assert_eq!(why("Repertoire.pgn", &(lines.to_string() + played)), "");
+        assert_eq!(why("Club.pgn", &(lines.to_string() + &played.repeat(9))), "Few variations");
+        assert_eq!(why("MyDownloads.pgn", lines), "Downloaded games");
+        assert_eq!(why("Any.pgn", "[White \"A\"]\n[Idea \"x\"]\n\n1. e4 *\n"), "Saved ideas");
+    }
+
+    #[test]
+    fn new_ideas_go_above_the_old_ones() {
+        let with = |moves: &str, run| Idea { run, ..idea(moves, 1, 1) };
+        let info = |id| RunInfo { id, from: String::new(), to: String::new() };
+        let mut store = Store::default();
+        add_run(&mut store, info(1), vec![with("e4 e5", 1), with("e4 c5", 1), with("e4 e6", 1)], BTreeMap::new());
+        let (a, b, c) = (store.ideas[0].id.clone(), store.ideas[1].id.clone(), store.ideas[2].id.clone());
+        store.hidden.insert(a.clone());
+        store.deleted.insert(b);
+        add_run(&mut store, info(2), vec![with("e4 d5", 2)], BTreeMap::new());
+        let order: Vec<_> = store.ideas.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(order[1..], [a, c]);
+        assert_eq!(store.runs.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]
