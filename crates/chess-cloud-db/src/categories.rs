@@ -175,6 +175,20 @@ const ENGINE_PLAYER_MARKERS: &[&str] = &[
     "(comp)",
 ];
 
+/// These mean an engine even in a name written like a person's, "Surname, First name".
+const SURE_ENGINES: &[&str] = &["computer", "comp ", "(comp)", "stockfish", "lc0", "alphazero", "deep blue"];
+
+/// "Nigel Short" is not the engine Igel, and "Fritz, Roland" is not Fritz.
+fn is_engine_name(name: &str) -> bool {
+    // Only a program has a version: "PAKman, Rybka 2.0".
+    let person = name.contains(',') && !name.contains(|c: char| c.is_ascii_digit());
+    let markers = if person { SURE_ENGINES } else { ENGINE_PLAYER_MARKERS };
+    let lower = name.to_ascii_lowercase();
+    markers.iter().any(|m| {
+        lower.match_indices(m).any(|(at, _)| at == 0 || !m.starts_with(char::is_alphanumeric) || !lower[..at].ends_with(char::is_alphanumeric))
+    })
+}
+
 const ENGINE_EVENT_MARKERS: &[&str] = &[
     "tcec",
     "ccrl",
@@ -235,19 +249,35 @@ const RAPID_MARKERS: &[&str] = &[
     "cct ",
 ];
 
-const ONLINE_MARKERS: &[&str] = &[
-    "chess.com",
-    "lichess",
-    " int",
-    "playchess",
-    "fics",
-    "tornelo",
-    "chess24",
-    "icc ",
-    "internet",
-];
+/// Names of playing sites. Some of them also give their name to tournaments in a hall.
+const ONLINE_SITES: &[&str] = &["chess.com", "lichess", "chess24"];
+
+const ONLINE_MARKERS: &[&str] = &["playchess", "fics", "tornelo", "icc ", "internet"];
+
+/// An event that is only held online, for games that do not say where they were played.
+const ONLINE_EVENTS: &[&str] = &["titled tue", "3-0 thu"];
+
+/// ChessBase writes INT for the country of online games. In other places "Int" is short for an
+/// international tournament.
+fn is_online(event: &str, site: &str) -> bool {
+    let site = site.trim();
+    let country = site.rsplit(' ').next().unwrap_or("");
+    let nowhere = site.chars().all(|c| matches!(c, '?' | '-' | '.'));
+    country.eq_ignore_ascii_case("int")
+        || contains_any_ci(site, ONLINE_SITES)
+        || contains_any_ci(site, ONLINE_MARKERS)
+        || contains_any_ci(event, ONLINE_MARKERS)
+        || (nowhere && (contains_any_ci(event, ONLINE_SITES) || contains_any_ci(event, ONLINE_EVENTS)))
+}
 
 const FICS_MARKERS: &[&str] = &["fics", "freechess"];
+
+/// Correspondence events for players who do without an engine.
+const NO_ENGINE: &[&str] = &["no engine", "no-engine", "without engine", "non-engine", "engine-free", "engine free"];
+
+fn is_engine_event(text: &str) -> bool {
+    contains_any_ci(text, ENGINE_EVENT_MARKERS) && !contains_any_ci(text, NO_ENGINE)
+}
 
 /// Classify a game into its 1-byte CategoryFlags bitmask from ChessBase/PGN headers.
 pub fn classify_game(white: &str, black: &str, event: &str, site: &str, source: &str) -> u8 {
@@ -260,11 +290,11 @@ pub fn classify_game(white: &str, black: &str, event: &str, site: &str, source: 
         flags |= CategoryFlags::FICS | CategoryFlags::ONLINE;
     }
 
-    let is_engine = contains_any_ci(white, ENGINE_PLAYER_MARKERS)
-        || contains_any_ci(black, ENGINE_PLAYER_MARKERS)
-        || contains_any_ci(event, ENGINE_EVENT_MARKERS)
-        || contains_any_ci(site, ENGINE_EVENT_MARKERS)
-        || contains_any_ci(source, ENGINE_EVENT_MARKERS);
+    let is_engine = is_engine_name(white)
+        || is_engine_name(black)
+        || is_engine_event(event)
+        || is_engine_event(site)
+        || is_engine_event(source);
 
     if is_engine {
         flags |= CategoryFlags::ENGINE;
@@ -286,7 +316,7 @@ pub fn classify_game(white: &str, black: &str, event: &str, site: &str, source: 
         flags |= CategoryFlags::RAPID;
     }
 
-    if contains_any_ci(site, ONLINE_MARKERS) || contains_any_ci(event, ONLINE_MARKERS) {
+    if is_online(event, site) {
         flags |= CategoryFlags::ONLINE;
     }
 
@@ -296,6 +326,45 @@ pub fn classify_game(white: &str, black: &str, event: &str, site: &str, source: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_are_not_engines() {
+        for name in ["Short, Nigel D", "Nigel Short", "Povah, Nigel E", "Rybka, Jan", "Koivisto, Jari", "Fritz, Roland", "Silva Junior, J", "Orasji Roger Junior", "Leelajai Krishna, N"] {
+            assert!(!is_engine_name(name), "{name}");
+        }
+        for name in ["Igel 3.1", "PAKman, Rybka 2.0 Beta 2 mp", "Deep Fritz 10", "Comp Fritz 5", "Rybka 4", "Komodo 14", "Stockfish 17", "KomodoDragon (3.3)", "LCZero, Lc0", "Hiarcs X (Comp)"] {
+            assert!(is_engine_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn no_engine_events_are_between_people() {
+        let flags = classify_game("A", "B", "No Engine Cup 3", "ICCF", "");
+        assert_eq!(flags, CategoryFlags::HUMAN | CategoryFlags::ICCF);
+    }
+
+    #[test]
+    fn online_only_where_it_was_played_online() {
+        let online = |event, site| classify_game("A", "B", event, site, "") & CategoryFlags::ONLINE != 0;
+        for (event, site) in [
+            ("Titled Tue 22nd Dec 2026", "chess.com INT"),
+            ("Online Nations Cup", "INT"),
+            ("lichess.org Arena", "?"),
+            ("Titled Tuesday intern op", ""),
+            ("Dos Hermanas Internet Section", "Dos Hermanas ESP"),
+        ] {
+            assert!(online(event, site), "{event}, {site}");
+        }
+        for (event, site) in [
+            ("Gausdal Int", "Gausdal NOR"),
+            ("Maribor International", "Maribor"),
+            ("Interzonal", "Gothenburg"),
+            ("FIDE Chess.com Grand Swiss", "Douglas ENG"),
+            ("Chess.com SpeedChess Final", "Paris FRA"),
+        ] {
+            assert!(!online(event, site), "{event}, {site}");
+        }
+    }
 
     #[test]
     fn classifies_iccf_blitz_engine_and_classical() {
