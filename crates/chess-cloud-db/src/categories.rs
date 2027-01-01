@@ -201,7 +201,7 @@ const BLITZ_MARKERS: &[&str] = &[
     "blitz",
     "bullet",
     "lightning",
-    "titled tuesday",
+    "titled tue",
     "3+0",
     "3-0",
     "3+1",
@@ -213,6 +213,7 @@ const BLITZ_MARKERS: &[&str] = &[
     "1+1",
     "2+1",
     "speed chess",
+    "speedchess",
     "hyperbullet",
     "ultrabullet",
     "titled arena",
@@ -319,6 +320,13 @@ mod tests {
         assert_ne!(blitz & CategoryFlags::BLITZ, 0);
         assert_ne!(blitz & CategoryFlags::ONLINE, 0);
         assert_ne!(blitz & CategoryFlags::HUMAN, 0);
+
+        // The names TWIC and ChessBase use for the same weekly events.
+        for event in ["Titled Tue 22nd Dec 2026", "chess.com SpeedChess 2026", "3-0 Thursday"] {
+            let flags = classify_game("A", "B", event, "chess.com INT", "");
+            assert_ne!(flags & CategoryFlags::BLITZ, 0, "{event}");
+            assert_ne!(flags & CategoryFlags::ONLINE, 0, "{event}");
+        }
 
         let engine = classify_game(
             "Stockfish 17",
