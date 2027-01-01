@@ -46,6 +46,10 @@ impl Worked {
         &self.edges[start..start + len]
     }
 
+    pub fn has(&self, z: u64) -> bool {
+        !self.at(z).is_empty()
+    }
+
     /// The games with this position.
     pub fn games(&self, z: u64) -> Vec<u32> {
         let mut games: Vec<u32> = self.at(z).iter().map(|e| e.1).collect();

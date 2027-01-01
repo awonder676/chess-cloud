@@ -1,3 +1,4 @@
+use crate::dossier;
 use crate::engine::{EngineLaunchConfig, UciEngine};
 use crate::engine_profiles::{self, EngineProfile};
 use crate::host_keys::{self, HostKey, Known};
@@ -323,6 +324,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/api/vast/tunnel/status", get(get_vast_tunnel_status))
         .route("/ws", get(ws_handler))
         .merge(new_to_you::routes())
+        .merge(dossier::routes())
         .layer(cors)
         .with_state(state);
 

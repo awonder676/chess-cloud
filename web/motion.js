@@ -4,7 +4,7 @@
   const view = $('databasesView');
   const board = $('workspace');
   const home = [$('dbmSidebar'), view.querySelector('.dbm-top')];
-  const database = [$('dbmBottom')];
+  const database = [$('dbmBottom'), $('dossier')];
   const EASE = 'cubic-bezier(.2,0,0,1)';
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -98,7 +98,8 @@
     if (to.board && from.opened !== to.opened) {
       // The databases page went back to Home as it was hidden. Show it as it was.
       for (const el of home) style(el, { display: from.opened ? 'none' : 'flex' });
-      for (const el of database) style(el, { display: from.opened ? 'flex' : 'none' });
+      const shown = view.classList.contains('is-dossier') ? $('dossier') : $('dbmBottom');
+      for (const el of database) style(el, { display: from.opened && el === shown ? 'flex' : 'none' });
     }
 
     let duration = 160;

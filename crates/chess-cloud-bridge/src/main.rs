@@ -1,3 +1,4 @@
+mod dossier;
 mod engine;
 mod engine_profiles;
 mod host_keys;

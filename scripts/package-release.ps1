@@ -138,6 +138,7 @@ $webAllowlist = @(
   "study.js",
   "engines.js",
   "dossier.js",
+  "dossier.css",
   "icon.svg",
   "logo.png",
   "pieces.svg",

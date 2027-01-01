@@ -5,15 +5,17 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" type="image/png" href="/logo.png">
 <title>Talon · Dual Engine Analysis</title>
-<link rel="stylesheet" href="/styles.css?v=36">
+<link rel="stylesheet" href="/styles.css?v=37">
 <link rel="stylesheet" href="/newtoyou.css?v=3">
+<link rel="stylesheet" href="/dossier.css?v=1">
 <link rel="preload" as="script" href="/chess.js?v=12">
 <link rel="preload" as="script" href="/study.js?v=12">
 <link rel="preload" as="script" href="/library.js?v=2">
 <link rel="preload" as="script" href="/databases.js?v=3">
 <link rel="preload" as="script" href="/columns.js?v=1">
 <link rel="preload" as="script" href="/newtoyou.js?v=4">
-<link rel="preload" as="script" href="/app.js?v=33">
+<link rel="preload" as="script" href="/app.js?v=34">
+<link rel="preload" as="script" href="/dossier.js?v=3">
 <link rel="preload" as="script" href="/live.js?v=4">
 <link rel="preload" as="script" href="/rentals.js?v=1">
 <link rel="preload" as="script" href="/gameinfo.js?v=1">
@@ -21,7 +23,7 @@
 <link rel="preload" as="script" href="/sync.js?v=5">
 <link rel="preload" as="script" href="/twic.js?v=1">
 <link rel="preload" as="script" href="/menu.js?v=4">
-<link rel="preload" as="script" href="/motion.js?v=1">
+<link rel="preload" as="script" href="/motion.js?v=2">
 <link rel="preload" as="script" href="/narrow.js?v=2">
 <link rel="preload" as="script" href="/rows.js?v=1">
 <link rel="preload" as="script" href="/engines.js?v=13">
@@ -570,6 +572,7 @@ try {
         <div class="tools">
           <input id="dbmQuickFilterInput" type="search" class="home-filter-input" placeholder="Find a database or player…" autocomplete="off">
           <button type="button" id="findPlayerGames" hidden></button>
+          <button type="button" id="openPlayerDossier" hidden>Dossier →</button>
           <button type="button" id="dbmTogglePrepBtn" class="outline-btn" title="Toggle Prepare Against opponent bar"><svg><use href="#target"/></svg>Prepare</button>
           <div class="seg-tabs" id="dbmViewModeToggle" title="Switch between Card Grid and Compact Table">
             <button type="button" class="seg-tab active" data-am="grid" title="Card Grid" aria-label="Card Grid"><svg><use href="#grid"/></svg></button>
@@ -609,6 +612,9 @@ try {
     </div>
 
     <!-- Bottom: Database Preview + Mini Board -->
+    <!-- Filled by dossier.js -->
+    <div id="dossier"></div>
+
     <div class="dbm-bottom" id="dbmBottom">
       <div class="dbm-preview-left">
         <div class="dbm-bar dbm-open-bar">
@@ -1651,5 +1657,5 @@ window.talonReady.then(() => { document.body.inert = false; }, error => {
   console.error(error);
 });
 </script>
-<script src=/dossier.js></script></body>
+</body>
 </html>

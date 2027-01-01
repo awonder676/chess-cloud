@@ -76,9 +76,9 @@ pub struct MoveOf {
 /// A game of the user that has the position.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Home {
-    path: String,
-    index: usize,
-    name: String,
+    pub path: String,
+    pub index: usize,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +529,13 @@ fn read_files(root: &Path, files: &[FileInfo], chosen: &BTreeMap<String, bool>, 
     });
     let homes = games.iter().map(|(path, index, pgn)| Home { path: path.clone(), index: *index, name: label(pgn) });
     (Worked::new(edges), homes.collect())
+}
+
+/// What the user has worked on, in the files that count as their analysis.
+pub fn read_analysis(state: &AppState) -> (Worked, Vec<Home>) {
+    let hub = &*state.new_to_you;
+    let chosen = hub.with(|s| s.settings.files.clone());
+    read_files(&state.mywork_dir, &files(hub, &state.mywork_dir), &chosen, &AtomicBool::new(false))
 }
 
 // ---- A run ----
@@ -1096,17 +1103,17 @@ fn save_all(state: &AppState, ids: &[String]) -> Result<Vec<String>> {
 
 // ---- Routes ----
 
-type Answer<T> = Result<Json<T>, (StatusCode, String)>;
+pub type Answer<T> = Result<Json<T>, (StatusCode, String)>;
 
 fn bad(err: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, err.to_string())
 }
 
-fn allow(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+pub fn allow(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     state.check_auth(headers, None).map_err(|s| (s, "unauthorized".to_string()))
 }
 
-async fn work<T: Send + 'static>(
+pub async fn work<T: Send + 'static>(
     state: &AppState,
     f: impl FnOnce(&AppState) -> Result<T> + Send + 'static,
 ) -> Result<T, (StatusCode, String)> {

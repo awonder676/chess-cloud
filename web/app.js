@@ -556,12 +556,13 @@ function renderBoardsBar() {
   for (const [dbPath, grpBoards] of grouped.entries()) {
     const isBaza = dbPath === '__baza__';
     const other = TalonDatabases.get(dbPath);
-    const isMyWork = !isBaza && !other;
-    const grpName = isBaza ? getRefDbLabel() : other?.title || dbPath.split('/').pop().replace(/\.pgn$/i, '');
-    const openTab = () => openOrFocusDbmTab(isBaza ? 'baza' : other ? 'other' : 'mywork', isBaza ? null : dbPath, grpName);
+    const isDossier = !isBaza && TalonDossier.isTab(dbPath);
+    const isMyWork = !isBaza && !other && !isDossier;
+    const grpName = isBaza ? getRefDbLabel() : other?.title || (isDossier ? dbmOpenTabs.find(t => t.path === dbPath).label : dbPath.split('/').pop().replace(/\.pgn$/i, ''));
+    const openTab = () => openOrFocusDbmTab(isBaza ? 'baza' : other ? 'other' : isDossier ? 'dossier' : 'mywork', isBaza ? null : dbPath, grpName);
     const isViewingThisDb = !$('databasesView')?.hidden
       && $('databasesView')?.classList.contains('db-opened')
-      && (isBaza ? !dbmCurrentMyWorkPath && !dbmOtherKey : (dbmCurrentMyWorkPath || dbmOtherKey) === dbPath);
+      && dbmActiveTabId === (isBaza ? 'baza' : `mw:${dbPath}`);
     const collapsed = boardCollapsedGroups.has(dbPath);
     const wrap = document.createElement('div');
     wrap.className = 'board-tab-group';
@@ -606,9 +607,10 @@ function renderBoardsBar() {
     pill.className = 'board-group-pill' + (isViewingThisDb ? ' active-db' : '');
     pill.title = isBaza
       ? `Click to open ${getRefDbLabel()}`
+      : isDossier ? `Dossier: ${dbPath.slice(8)}`
       : `${other?.path || dbPath} · Click to open database · Click × to close tab`;
     const pillLbl = document.createElement('span');
-    pillLbl.innerHTML = renderDbIconHtml(isBaza ? 'baza' : dbPath, grpName, true)
+    pillLbl.innerHTML = (isDossier ? `<span class="d-pill">${TalonLibrary.icon('star')}</span>` : renderDbIconHtml(isBaza ? 'baza' : dbPath, grpName, true))
       + escHtml((collapsed && grpBoards.length) ? `${grpName} (${grpBoards.length})` : grpName);
     const pillClose = document.createElement('span');
     pillClose.className = 'db-pill-close';
@@ -643,6 +645,10 @@ function renderBoardsBar() {
       }
     };
     pill.oncontextmenu = e => {
+      if (isDossier) {
+        showContextMenu(e, [{ label: `✕ Close ${grpName}`, danger: true, action: () => closeDbmTab(`mw:${dbPath}`) }]);
+        return;
+      }
       const items = [
         { label: `📂 Open ${grpName} Database`, action: () => {
           switchMainView('databases');
@@ -4356,7 +4362,7 @@ let dbmCurrentMyWorkGames = [];
 let dbmFocusPane = 'dblist';
 
 // --- Firefox-Style Grouped Database Tabs ---
-const dbmOpenTabs = []; // { id, kind: 'baza'|'mywork'|'other', group: 'Reference'|'MyWork', label, path }
+const dbmOpenTabs = []; // { id, kind: 'baza'|'mywork'|'other'|'dossier', group: 'Reference'|'MyWork', label, path }
 let dbmActiveTabId = '__home__';
 const dbmCollapsedGroups = new Set();
 
@@ -4366,11 +4372,11 @@ function renderDbmTabsBar() {
 
 function openOrFocusDbmTab(kind, path, label) {
   const id = kind === 'baza' ? 'baza' : `mw:${path}`;
-  const group = kind === 'baza' ? 'Reference' : kind === 'other' ? 'Other' : 'MyWork';
+  const group = kind === 'baza' ? 'Reference' : kind === 'other' ? 'Other' : kind === 'dossier' ? 'Players' : 'MyWork';
   if (!dbmOpenTabs.some(t => t.id === id)) {
     dbmOpenTabs.push({ id, kind, group, label, path });
   }
-  recordRecentDb(kind === 'baza' ? 'baza' : path, kind, path, label);
+  if (kind !== 'dossier') recordRecentDb(kind === 'baza' ? 'baza' : path, kind, path, label);
   dbmCollapsedGroups.delete(group);
   activateDbmTab(id);
 }
@@ -4389,6 +4395,10 @@ function activateDbmTab(id) {
   dbmCurrentMyWorkPath = tab.kind === 'mywork' ? tab.path : null;
   openDatabaseFullView();
   renderDbmTabsBar();
+  if (tab.kind === 'dossier') {
+    TalonDossier.activate(tab.path);
+    return;
+  }
   $('dbmSubTabPlayers').hidden = isOther;
   if (isOther && dbmActiveSubTab === 'players') switchDbmSubTab('games');
   if (tab.kind === 'baza' || isOther) {
@@ -4405,7 +4415,8 @@ function closeDbmTab(id) {
   const idx = dbmOpenTabs.findIndex(t => t.id === id);
   if (idx < 0) return;
   const onScreen = TalonPlaces.leave(`db:${id}`);
-  dbmOpenTabs.splice(idx, 1);
+  const [closed] = dbmOpenTabs.splice(idx, 1);
+  if (closed.kind === 'dossier') TalonDossier.close(closed.path);
   if (dbmActiveTabId === id) closeDatabaseFullView();
   else renderDbmTabsBar();
   if (onScreen) TalonPlaces.goBack();
@@ -4413,6 +4424,7 @@ function closeDbmTab(id) {
 
 function openDatabaseFullView() {
   $('databasesView')?.classList.add('db-opened');
+  $('databasesView').classList.toggle('is-dossier', dbmActiveTabId.startsWith('mw:dossier:'));
   $('databasesView').dataset.openDb = dbmActiveTabId.replace(/^mw:/, '');
   if ($('dbmBackBtn')) $('dbmBackBtn').hidden = false;
   dbmFocusPane = 'games';
@@ -11103,6 +11115,7 @@ function renderSortableGamesTable({ container, games, dbKey, fromFen, cfgHiddenK
           }
         } },
         'sep',
+        ...[g.white, g.black].filter(n => n && n !== '?').map(n => ({ label: `Dossier: ${n}`, action: () => TalonDossier.open(n) })),
         { label: `🎯 Prepare against ${g.white} (White)`, action: () => launchPrepareAgainst({ dbKey: mwPath || 'baza', players: [g.white], color: 'white', flipBoard: true }) },
         { label: `🎯 Prepare against ${g.black} (Black)`, action: () => launchPrepareAgainst({ dbKey: mwPath || 'baza', players: [g.black], color: 'black', flipBoard: true }) },
         'sep',
@@ -11605,6 +11618,7 @@ async function loadDbmPlayersList() {
         <td class="g-elo">${p.max_elo || '—'}</td>
         <td class="g-yr">${p.last_year || '—'}</td>
         <td style="text-align:right;white-space:nowrap">
+          ${mwPath ? '' : '<button type="button" class="prep-mini-btn" data-pd>Dossier</button>'}
           <button type="button" class="prep-mini-btn" data-pw>vs White</button>
           <button type="button" class="prep-mini-btn" data-pb>vs Black</button>
         </td>
@@ -11617,6 +11631,7 @@ async function loadDbmPlayersList() {
         tr.classList.toggle('selected-row', cb.checked);
         updateDbmPrepButtons();
       };
+      if (!mwPath) tr.querySelector('[data-pd]').onclick = e => { e.stopPropagation(); TalonDossier.open(p.name); };
       tr.querySelector('[data-pw]').onclick = e => {
         e.stopPropagation();
         launchPrepareAgainst({ dbKey: mwPath || 'baza', players: [pObj], color: 'white', flipBoard: true });
@@ -11634,6 +11649,7 @@ async function loadDbmPlayersList() {
         }
       };
       tr.ondblclick = () => {
+        if (!mwPath) return TalonDossier.open(p.name);
         launchPrepareAgainst({ dbKey: mwPath || 'baza', players: [pObj], color: 'white', flipBoard: true });
       };
       frag.append(tr);
@@ -11850,12 +11866,14 @@ $('dbmQuickFilterInput').onkeydown = e => {
   }
 };
 $('findPlayerGames').onclick = () => openFilterDialog(homeFilterQuery.trim());
+$('openPlayerDossier').onclick = () => TalonDossier.find(homeFilterQuery);
 if ($('dbmQuickFilterInput')) {
   $('dbmQuickFilterInput').oninput = () => {
     homeFilterQuery = $('dbmQuickFilterInput').value;
     const ql = homeFilterQuery.trim().toLowerCase();
     $('findPlayerGames').hidden = !ql;
-    $('findPlayerGames').textContent = 'Find player →';
+    $('openPlayerDossier').hidden = !ql;
+    $('findPlayerGames').textContent = 'Find games →';
     for (const tr of document.querySelectorAll('#dbmDbList tr')) {
       const txt = (tr.textContent || '').toLowerCase();
       tr.style.display = (!ql || txt.includes(ql)) ? '' : 'none';
@@ -11954,7 +11972,8 @@ function renderPrepPanel(focus = false) {
         <span class="home-qp-title">🎯 Prepare Against</span>
         <input type="search" class="home-qp-input" placeholder="Opponent name (e.g. Carlsen, Nakamura)…" autocomplete="off">
         <select class="home-qp-select" title="Database to look the opponent up in"></select>
-        <button type="button" class="home-qp-btn primary" data-qp="white">vs White</button>
+        <button type="button" class="home-qp-btn primary" data-qp-dossier title="Their results, openings and habits in the reference database">Dossier</button>
+        <button type="button" class="home-qp-btn" data-qp="white">vs White</button>
         <button type="button" class="home-qp-btn" data-qp="black">vs Black</button>
       </div>`;
     const input = host.querySelector('input');
@@ -11963,8 +11982,10 @@ function renderPrepPanel(focus = false) {
       if (!name) { input.focus(); toast('Enter an opponent name to prepare against'); return; }
       launchPrepareAgainst({ dbKey: host.querySelector('select').value, players: [name], color, flipBoard: true });
     };
+    const dossier = () => input.value.trim() ? TalonDossier.find(input.value) : input.focus();
+    host.querySelector('[data-qp-dossier]').onclick = dossier;
     for (const b of host.querySelectorAll('[data-qp]')) b.onclick = () => go(b.dataset.qp);
-    input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); go('white'); } };
+    input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); dossier(); } };
   }
   if (homePrepCtx) {
     const select = host.querySelector('select');

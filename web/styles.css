@@ -1974,7 +1974,7 @@ body:not(:has(> #boardsBar.collapsed-bar)) #dbmBackBtn { display: none; }
 .library-table td:first-child button { color:var(--gold); font-size:16px; }
 .library-table small { display:block; color:var(--muted); overflow-wrap:anywhere; }
 .library-count { margin:12px 0; color:var(--muted); }
-#findPlayerGames { color:var(--mint); }
+#findPlayerGames, #openPlayerDossier { color:var(--mint); }
 #filterDialog { width:min(94vw,550px); padding:20px; }
 /* One size for both tabs, with or without More filters. The middle scrolls when it must. */
 #filterForm { display:flex; flex-direction:column; height:min(92vh - 42px, 548px); }

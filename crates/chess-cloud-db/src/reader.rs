@@ -2,6 +2,7 @@ use crate::categories::{CategoryFilter, CategoryFlags};
 use crate::format::{DbMeta, GameRecord, GAME_RECORD_SIZE, STRING_IDX_SIZE};
 use crate::index::{PositionIndex, Postings, SHARDS};
 use crate::live::LiveDb;
+use crate::players::{PlayerStatEntry, Players};
 use crate::tally::{average_elo, MoveTally, TopGames};
 use crate::update::{hold_open, map_len};
 use anyhow::{anyhow, Context, Result};
@@ -92,16 +93,6 @@ pub struct PrepareResponse {
     pub games: Vec<LookupGame>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PlayerStatEntry {
-    id: u32,
-    white: u32,
-    black: u32,
-    max_elo: u16,
-    last_elo: u16,
-    last_year: u16,
-}
-
 struct PrepCacheEntry {
     player_ids: Vec<u32>,
     color: String,
@@ -155,7 +146,7 @@ pub struct DbReader {
     strings_idx: Mmap,
     big: PositionIndex,
     recent: Option<PositionIndex>,
-    players_index: OnceLock<Vec<PlayerStatEntry>>,
+    players_index: OnceLock<Players>,
     prep_cache: Mutex<Option<PrepCacheEntry>>,
     /// Keeps the files above from being removed by a later merge. Dropped last.
     _open: Option<File>,
@@ -666,62 +657,10 @@ impl DbReader {
         Ok(pgn)
     }
 
-    /// Lazily build a compact in-memory player index across all games (~150-300ms once, ~8MB RAM).
-    fn get_players_index(&self) -> &[PlayerStatEntry] {
+    /// Every player with their games. Worked out at the first use.
+    pub(crate) fn players(&self) -> &Players {
         self.players_index.get_or_init(|| {
-            let total = self.total_games() as usize;
-            let mut map: HashMap<u32, PlayerStatEntry> = HashMap::with_capacity(250_000);
-            for gid in 0..total {
-                let Some(rec) = self.get_record(gid as u32) else {
-                    continue;
-                };
-                if (rec.flags & CategoryFlags::FICS) != 0 {
-                    continue;
-                }
-                if rec.white_id > 0 {
-                    let e = map.entry(rec.white_id).or_insert(PlayerStatEntry {
-                        id: rec.white_id,
-                        white: 0,
-                        black: 0,
-                        max_elo: 0,
-                        last_elo: 0,
-                        last_year: 0,
-                    });
-                    e.white += 1;
-                    if rec.white_elo > e.max_elo {
-                        e.max_elo = rec.white_elo;
-                    }
-                    if rec.year >= e.last_year {
-                        e.last_year = rec.year;
-                        if rec.white_elo > 0 {
-                            e.last_elo = rec.white_elo;
-                        }
-                    }
-                }
-                if rec.black_id > 0 {
-                    let e = map.entry(rec.black_id).or_insert(PlayerStatEntry {
-                        id: rec.black_id,
-                        white: 0,
-                        black: 0,
-                        max_elo: 0,
-                        last_elo: 0,
-                        last_year: 0,
-                    });
-                    e.black += 1;
-                    if rec.black_elo > e.max_elo {
-                        e.max_elo = rec.black_elo;
-                    }
-                    if rec.year >= e.last_year {
-                        e.last_year = rec.year;
-                        if rec.black_elo > 0 {
-                            e.last_elo = rec.black_elo;
-                        }
-                    }
-                }
-            }
-            let mut list: Vec<PlayerStatEntry> = map.into_values().collect();
-            list.sort_unstable_by(|a, b| (b.white + b.black).cmp(&(a.white + a.black)));
-            list
+            Players::open(&self.dir, self.meta.built_at.timestamp_micros(), &self.games)
         })
     }
 
@@ -735,7 +674,7 @@ impl DbReader {
         limit: usize,
     ) -> PlayersResponse {
         let t0 = std::time::Instant::now();
-        let idx = self.get_players_index();
+        let idx = self.players().list();
         let q = query
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -844,38 +783,16 @@ impl DbReader {
             }
         }
 
-        let id_set: HashSet<u32> = sorted_ids.iter().copied().collect();
-        let total = self.total_games() as usize;
-        let want_w = color == "white" || color == "both";
-        let want_b = color == "black" || color == "both";
-        let chunk_records = 65_536usize;
-        let full_bytes = &self.games[..total * GAME_RECORD_SIZE];
-
-        let mut game_ids: Vec<u32> = full_bytes
-            .par_chunks(chunk_records * GAME_RECORD_SIZE)
-            .enumerate()
-            .flat_map_iter(|(chunk_idx, slice)| {
-                let base_gid = (chunk_idx * chunk_records) as u32;
-                let id_set = &id_set;
-                slice
-                    .chunks_exact(GAME_RECORD_SIZE)
-                    .enumerate()
-                    .filter_map(move |(i, rec_bytes)| {
-                        let rec = GameRecord::from_bytes(rec_bytes);
-                        if (rec.flags & CategoryFlags::FICS) != 0 {
-                            return None;
-                        }
-                        if (want_w && id_set.contains(&rec.white_id))
-                            || (want_b && id_set.contains(&rec.black_id))
-                        {
-                            Some(base_gid + i as u32)
-                        } else {
-                            None
-                        }
-                    })
+        let mut game_ids: Vec<u32> = sorted_ids.iter().flat_map(|&id| self.players().games_of(id)).collect();
+        game_ids.retain(|&gid| {
+            self.get_record(gid).is_some_and(|rec| {
+                (rec.flags & CategoryFlags::FICS) == 0
+                    && ((color != "black" && sorted_ids.contains(&rec.white_id))
+                        || (color != "white" && sorted_ids.contains(&rec.black_id)))
             })
-            .collect();
+        });
         game_ids.sort_unstable();
+        game_ids.dedup();
 
         if let Ok(mut guard) = self.prep_cache.lock() {
             *guard = Some(PrepCacheEntry {
@@ -909,7 +826,7 @@ impl DbReader {
 
         let mut ids: Vec<u32> = player_ids.to_vec();
         if ids.is_empty() && !player_names.is_empty() {
-            let idx = self.get_players_index();
+            let idx = self.players().list();
             for raw in player_names {
                 let q = raw.trim().to_ascii_lowercase();
                 if q.is_empty() {
