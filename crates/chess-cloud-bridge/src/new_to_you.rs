@@ -203,11 +203,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn as_date(day: u32) -> Option<NaiveDate> {
+pub fn as_date(day: u32) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt((day / 10_000) as i32, day / 100 % 100, day % 100)
 }
 
-fn as_day(date: NaiveDate) -> u32 {
+pub fn as_day(date: NaiveDate) -> u32 {
     date.format("%Y%m%d").to_string().parse().unwrap_or(0)
 }
 
@@ -297,7 +297,7 @@ fn size(dbs: &[Arc<DbReader>]) -> u64 {
     dbs.iter().map(|db| db.total_games()).sum()
 }
 
-fn newest_day(state: &AppState, dbs: &[Arc<DbReader>]) -> Option<u32> {
+pub fn newest_day(state: &AppState, dbs: &[Arc<DbReader>]) -> Option<u32> {
     let live = state.live.read();
     let games = size(dbs) + live.len() as u64;
     let mut newest = lock(&state.new_to_you.newest);
@@ -316,7 +316,7 @@ fn newest_day(state: &AppState, dbs: &[Arc<DbReader>]) -> Option<u32> {
 
 /// Calls `each` with every move of a game's text, side lines too: the board before it, the move,
 /// how deep in side lines it is, and where its text is. Returns the number of side lines.
-fn walk(text: &str, start: Board, mut each: impl FnMut(&Board, Move, usize, std::ops::Range<usize>)) -> usize {
+pub fn walk(text: &str, start: Board, mut each: impl FnMut(&Board, Move, usize, std::ops::Range<usize>)) -> usize {
     let bytes = text.as_bytes();
     let (mut now, mut before) = (start, start);
     let mut stack = Vec::new();
@@ -585,7 +585,7 @@ fn allowed_loss(f: &Found, max: f64) -> i32 {
 }
 
 /// Castling is stored as "king takes rook" in some databases. This is what everyone else expects.
-fn plain_uci(board: &Board, mv: Move) -> String {
+pub fn plain_uci(board: &Board, mv: Move) -> String {
     let uci = mv.to_uci_string();
     let san = move_to_san(board, mv).map(|s| s.to_string()).unwrap_or_default();
     let rank = if board.turn() == Color::White { '1' } else { '8' };
@@ -671,7 +671,7 @@ fn to_idea(f: &Found, openings: &Openings, worked: &Worked, homes: &[Home]) -> O
 }
 
 /// The engine the user has chosen. `None` when there is none on this computer.
-async fn engine_of(state: &AppState) -> Option<EngineLaunchConfig> {
+pub async fn engine_of(state: &AppState) -> Option<EngineLaunchConfig> {
     let now = state.stockfish.config_snapshot().await;
     let lc0 = state.lc0.config_snapshot().await;
     let store = engine_profiles::load_or_seed_store(&state.data_dir, &now, &lc0);

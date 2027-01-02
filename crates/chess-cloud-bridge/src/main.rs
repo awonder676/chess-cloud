@@ -12,6 +12,7 @@ mod local_only;
 mod mywork;
 mod new_to_you;
 mod online_sync;
+mod play;
 mod openings;
 mod owner;
 mod picker;
@@ -370,6 +371,7 @@ async fn main() -> Result<()> {
         kept: Arc::default(),
         twic: Arc::new(twic_sync::TwicHub::new(&data_dir)),
         new_to_you: Arc::new(new_to_you::NewHub::new(&data_dir)),
+        play: Arc::new(play::PlayHub::new(&data_dir)),
         data_dir,
         mywork_dir,
         mywork_index,
@@ -453,7 +455,7 @@ async fn main() -> Result<()> {
         // Rentals first: they cost money, and the desktop only waits so long.
         let rented = rentals::end_all_on_close(&state, None, vast::DestroyRetryConfig::default());
         state.import_jobs.cancel_all();
-        tokio::join!(rented, state.live.close(), state.twic.close(), state.new_to_you.close());
+        tokio::join!(rented, state.live.close(), state.twic.close(), state.new_to_you.close(), state.play.close());
         let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while running.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < limit {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

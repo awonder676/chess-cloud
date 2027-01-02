@@ -236,6 +236,7 @@ window.TalonDossier = (() => {
   };
 
   // ---- Page ----
+  const VIEWS = [['results', 'Results and openings'], ['play', 'How they play']];
   const sides = { both: 'Both', white: 'Their White', black: 'Their Black' };
   const dot = white => `<i class="d-dot${white ? ' w' : ''}" title="${white ? 'With White' : 'With Black'}"></i>`;
   const icon = name => TalonLibrary.icon(name);
@@ -348,6 +349,10 @@ window.TalonDossier = (() => {
   function draw() {
     const root = host();
     if (!page) return;
+    const play = page.view === 'play' && page.spellings?.some(s => s.same);
+    root.classList.toggle('is-play', !!play);
+    if (play) return TalonPlay.open(page, bar());
+    TalonPlay.close();
     const scroll = page.scroll;
     picks = [];
     if (page.error || !page.games) {
@@ -413,7 +418,7 @@ window.TalonDossier = (() => {
   const date = g => !g?.year ? 'unknown' : [g.day || null, g.month ? ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][g.month - 1] : null, g.year].filter(Boolean).join(' ');
 
   function bar() {
-    return `<div class="dbm-bar"><div class="d-nav"><button type="button" class="outline-btn" data-home>‹ Home</button><strong>Dossier</strong></div><div class="tools"><input type="search" class="home-filter-input" data-find placeholder="Find a player…" aria-label="Find a player" autocomplete="off"></div></div>`;
+    return `<div class="dbm-bar"><div class="d-nav"><button type="button" class="outline-btn" data-home>‹ Home</button><strong>Dossier</strong><div class="seg-tabs" role="group" aria-label="Page">${VIEWS.map(([k, t]) => `<button type="button" class="seg-tab${page.view === k ? ' active' : ''}" aria-pressed="${page.view === k}" data-view="${k}">${t}</button>`).join('')}</div></div><div class="tools"><input type="search" class="home-filter-input" data-find placeholder="Find a player…" aria-label="Find a player" autocomplete="off"></div></div>`;
   }
 
   function boardHtml(moves, white) {
@@ -522,7 +527,7 @@ window.TalonDossier = (() => {
   function activate(path) {
     page = pages.get(path);
     if (!page) {
-      page = { path, name: path.slice(TAB.length), side: 'both', speed: 'all', since: 0, open: new Set(), at: null };
+      page = { path, name: path.slice(TAB.length), view: 'results', side: 'both', speed: 'all', since: 0, open: new Set(), at: null };
       pages.set(path, page);
       load(page);
     } else if (Date.now() - page.loadedAt > STALE) {
@@ -531,7 +536,7 @@ window.TalonDossier = (() => {
     draw();
   }
   function close(path) {
-    if (page?.path === path) { page = null; host().replaceChildren(); picks = []; }
+    if (page?.path === path) { page = null; TalonPlay.close(); host().replaceChildren(); picks = []; }
     pages.delete(path);
   }
 
@@ -568,6 +573,7 @@ window.TalonDossier = (() => {
     }
     writeJSON(MERGE, all);
     page.names = false;
+    page.play = null;
     load(page);
   }
 
@@ -593,6 +599,8 @@ window.TalonDossier = (() => {
       if (!el || !page) return;
       const d = el.dataset;
       if ('home' in d) { closeDatabaseFullView(); switchMainView('databases'); }
+      else if (d.view) { page.view = d.view; page.at = null; draw(); }
+      else if (page.view === 'play' && host().classList.contains('is-play')) return; // dossier-play.js
       else if (d.side) { page.side = d.side; page.at = null; draw(); }
       else if (d.speed) { page.speed = d.speed; draw(); }
       else if (d.open) { if (!page.open.delete(d.open)) page.open.add(d.open); draw(); }

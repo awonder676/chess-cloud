@@ -252,6 +252,19 @@ impl DbReader {
         )
     }
 
+    /// How many games before `day` (yyyymmdd) had a position. When very many did, all are counted,
+    /// because then the exact number makes no difference.
+    pub fn games_before(&self, zobrist: u64, day: u32) -> u32 {
+        const MANY: usize = 20_000;
+        let postings = self.postings(zobrist);
+        if postings.len() > MANY {
+            return postings.len() as u32;
+        }
+        let games: HashSet<u32> = (0..postings.len()).map(|i| postings.get(i).game_id).collect();
+        let day_of = |r: GameRecord| r.year as u32 * 10_000 + r.month as u32 * 100 + r.day as u32;
+        games.into_iter().filter_map(|id| self.get_record(id)).filter(|r| (1..day).contains(&day_of(*r))).count() as u32
+    }
+
     fn lookup_game(&self, id: u32) -> Option<LookupGame> {
         let rec = self.get_record(id)?;
         Some(LookupGame {

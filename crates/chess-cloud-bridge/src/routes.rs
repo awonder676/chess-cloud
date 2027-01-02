@@ -9,6 +9,7 @@ use crate::lichess_account::{self, AccountStatus, LichessAccount};
 use crate::live_sync::{Estimate, EventChoice, LiveHub, LiveStatus, Wanted};
 use crate::mywork;
 use crate::new_to_you::{self, NewHub};
+use crate::play::{self, PlayHub};
 use crate::online_sync::{clean_username, split_simple_pgns, utc_start_seconds, SavedGames};
 use crate::owner::Owner;
 use crate::rentals;
@@ -55,6 +56,7 @@ pub struct AppState {
     pub kept: Arc<KeptDbs>,
     pub twic: Arc<TwicHub>,
     pub new_to_you: Arc<NewHub>,
+    pub play: Arc<PlayHub>,
     pub data_dir: PathBuf,
     pub mywork_dir: PathBuf,
     pub mywork_index: Arc<mywork::MyWorkIndex>,
@@ -325,6 +327,7 @@ pub fn router(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/ws", get(ws_handler))
         .merge(new_to_you::routes())
         .merge(dossier::routes())
+        .merge(play::routes())
         .layer(cors)
         .with_state(state);
 
@@ -3587,6 +3590,7 @@ pub(crate) mod phase8_tests {
             kept: Arc::default(),
             twic: Arc::new(TwicHub::new(tmp)),
             new_to_you: Arc::new(NewHub::new(tmp)),
+            play: Arc::new(PlayHub::new(tmp)),
             data_dir: tmp.to_path_buf(),
             mywork_dir,
             mywork_index: Arc::new(mywork::MyWorkIndex::new()),

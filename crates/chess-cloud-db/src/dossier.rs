@@ -55,7 +55,7 @@ pub struct DossierGame {
 }
 
 /// Lower case letters and digits of a surname and of the first names.
-fn split_name(name: &str) -> (String, String) {
+pub fn split_name(name: &str) -> (String, String) {
     let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
     // Some sources write "Erigaisi Arjun" without the comma.
     let (last, first) = name.split_once(',').or_else(|| name.trim().split_once(' ')).unwrap_or((name, ""));

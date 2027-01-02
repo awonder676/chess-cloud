@@ -62,6 +62,18 @@ impl Engine {
         }
     }
 
+    /// The three best moves, best first.
+    fn best_three(&mut self, moves: &str, white_to_move: bool, nodes: u64) -> Result<Vec<Line>> {
+        self.send(&format!("position startpos moves {moves}\ngo nodes {nodes}"))?;
+        let mut found: [Option<Line>; 3] = [None, None, None];
+        self.wait_for("bestmove", |line| {
+            if let Some((n @ 1..=3, score, mv)) = parse_line(line) {
+                found[n - 1] = Some(Line { score: if white_to_move { score } else { -score }, mv: mv.to_string() });
+            }
+        })?;
+        Ok(found.into_iter().flatten().collect())
+    }
+
     /// Hundredths of a pawn from White's side.
     fn eval(&mut self, moves: &str, white_to_move: bool, time: Duration) -> Result<i32> {
         self.send(&format!("ucinewgame\nposition startpos moves {moves}\ngo movetime {}", time.as_millis()))?;
@@ -70,6 +82,18 @@ impl Engine {
         let score = score.ok_or_else(|| anyhow!("Stockfish gave no evaluation."))?;
         Ok(if white_to_move { score } else { -score })
     }
+}
+
+/// One of the best moves, with its score in hundredths of a pawn from White's side.
+pub struct Line {
+    pub score: i32,
+    pub mv: String,
+}
+
+/// The number, score and first move of an info line with several best moves.
+fn parse_line(line: &str) -> Option<(usize, i32, &str)> {
+    let after = |name| line.split_whitespace().skip_while(move |w| *w != name).nth(1);
+    Some((after("multipv")?.parse().ok()?, parse_score(line)?, after("pv")?))
 }
 
 /// The score of an info line, for the side to move. Bounds are not exact and do not count.
@@ -100,11 +124,36 @@ pub fn eval_all(
     cancel: &AtomicBool,
     progress: impl Fn(usize) + Sync,
 ) -> Result<Option<Vec<i32>>> {
+    run(cfg, engines, jobs, cancel, progress, |_| Ok(()), |engine, job| engine.eval(&job.moves, job.plies % 2 == 0, time))
+}
+
+/// The three best moves for each job, fewer if there are no more.
+pub fn best_three(
+    cfg: &EngineLaunchConfig,
+    engines: usize,
+    jobs: &[Job],
+    nodes: u64,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize) + Sync,
+) -> Result<Option<Vec<Vec<Line>>>> {
+    let setup = |engine: &mut Engine| engine.send("setoption name MultiPV value 3");
+    run(cfg, engines, jobs, cancel, progress, setup, |engine, job| engine.best_three(&job.moves, job.plies % 2 == 0, nodes))
+}
+
+fn run<T: Send>(
+    cfg: &EngineLaunchConfig,
+    engines: usize,
+    jobs: &[Job],
+    cancel: &AtomicBool,
+    progress: impl Fn(usize) + Sync,
+    setup: impl Fn(&mut Engine) -> Result<()> + Sync,
+    each: impl Fn(&mut Engine, &Job) -> Result<T> + Sync,
+) -> Result<Option<Vec<T>>> {
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let active = AtomicUsize::new(0);
     let children = Mutex::new(Vec::new());
-    let results = Mutex::new(vec![None; jobs.len()]);
+    let results = Mutex::new((0..jobs.len()).map(|_| None).collect::<Vec<Option<T>>>());
     let failure = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..engines.min(jobs.len()) {
@@ -112,11 +161,12 @@ pub fn eval_all(
             scope.spawn(|| {
                 let work = || -> Result<()> {
                     let mut engine = Engine::start(cfg, &children)?;
+                    setup(&mut engine)?;
                     while !cancel.load(Ordering::SeqCst) {
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         let Some(job) = jobs.get(i) else { break };
-                        let score = engine.eval(&job.moves, job.plies % 2 == 0, time)?;
-                        results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(score);
+                        let result = each(&mut engine, job)?;
+                        results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
                         progress(done.fetch_add(1, Ordering::SeqCst) + 1);
                     }
                     let _ = engine.send("quit");
@@ -144,7 +194,7 @@ pub fn eval_all(
     if cancel.load(Ordering::SeqCst) {
         return Ok(None);
     }
-    let results: Option<Vec<i32>> = results.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
+    let results: Option<Vec<T>> = results.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
     match (results, failure.into_inner().unwrap_or_else(|e| e.into_inner())) {
         (Some(results), _) => Ok(Some(results)),
         (None, err) => Err(err.unwrap_or_else(|| anyhow!("Stockfish stopped. Try again."))),

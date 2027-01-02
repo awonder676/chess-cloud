@@ -27,10 +27,10 @@ const FIRST_PLY: usize = 5;
 const MOST_SHOWN: usize = 40;
 
 #[derive(Deserialize)]
-struct Wanted {
-    player: String,
+pub struct Wanted {
+    pub player: String,
     /// Spellings that the user chose, instead of those Talon finds the same.
-    ids: Option<String>,
+    pub ids: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,12 +90,12 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/api/dossier", get(get_dossier)).route("/api/dossier/files", get(get_files))
 }
 
-fn open(state: &AppState) -> Result<Arc<DbReader>> {
+pub fn open(state: &AppState) -> Result<Arc<DbReader>> {
     state.current_db().ok_or_else(|| anyhow!("There is no reference database yet. Import one first, or get recent games with Sync."))
 }
 
 /// The player's spellings, with the user's choice marked if there is one.
-fn who(db: &DbReader, wanted: &Wanted) -> (Vec<Spelling>, Vec<u32>) {
+pub fn who(db: &DbReader, wanted: &Wanted) -> (Vec<Spelling>, Vec<u32>) {
     let mut spellings = dossier::spellings(db, &wanted.player);
     if let Some(ids) = &wanted.ids {
         let ids: HashSet<u32> = ids.split(',').filter_map(|i| i.parse().ok()).collect();

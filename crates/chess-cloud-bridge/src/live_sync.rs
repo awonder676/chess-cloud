@@ -469,7 +469,7 @@ struct Player {
     rating: Option<u16>,
 }
 
-fn is_engine_event(name: &str) -> bool {
+pub fn is_engine_event(name: &str) -> bool {
     let name = name.to_lowercase();
     ["tcec", "ccrl", "cegt", "computer chess", "engine"]
         .iter()
@@ -478,7 +478,7 @@ fn is_engine_event(name: &str) -> bool {
 }
 
 /// A section open only to players below the rating limit, such as "U1800" or "FIDE U2200".
-fn is_rating_capped(name: &str) -> bool {
+pub fn is_rating_capped(name: &str) -> bool {
     name.split(|c: char| !c.is_alphanumeric()).any(|w| {
         w.strip_prefix(['U', 'u', '<'])
             .filter(|n| n.len() == 4)
