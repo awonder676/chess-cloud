@@ -1310,6 +1310,17 @@ try {
         <input id="gsVerticalTabs" type="checkbox" style="width:auto;margin:0">
         <span><b>Vertical left sidebar tabs</b> (instead of top tab bar)</span>
       </label>
+
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px">Cloud</div>
+      <label style="margin:2px 0 0">If Talon or your PC drops out, the cloud box ends itself after
+        <select id="gsCloudSilence">
+          <option value="3">3 minutes</option>
+          <option value="5">5 minutes</option>
+          <option value="10">10 minutes</option>
+          <option value="30">30 minutes</option>
+        </select>
+        <span class="note" style="margin:0">Sleep, a lost connection or pressing Disconnect also count. The box you are connected to follows a change at once.</span>
+      </label>
     </div>
     <p class="note" id="gsStatus" style="margin:8px 0 0;min-height:16px"></p>
     <footer>

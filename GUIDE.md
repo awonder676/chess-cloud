@@ -121,6 +121,7 @@ Talon lets you rent raw cloud CPU/GPU servers directly at market rates (**~\$0.2
 ### Billing Safety (No Surprise Overnight Bills)
 - **Auto-shutdown timer:** A timer ends each cloud rental after **60 minutes**, even while it is analysing. You get a warning 5 minutes before, can click **+60m** anytime, and can turn the timer off.
 - **Auto-destroy on exit:** When you close Talon, it automatically destroys instances you rented through Talon so billing stops immediately.
+- **If your PC loses power or internet:** The cloud box ends itself after 3 minutes without Talon, or after 5 minutes if Talon has not connected since the box started. You can choose 3, 5, 10 or 30 minutes in Settings. Sleep, a lost connection or pressing Disconnect also count. While Talon is connected, the box never ends itself this way, however long the analysis is. Talon warns you if a box cannot do this, such as one rented with an older version.
 - You can also click **Destroy** directly inside **Cloud / SSH → My Instances** whenever you're done.
 
 ### Part C: Using RunPod, Hetzner, or Any Other Linux Box (Manual SSH)

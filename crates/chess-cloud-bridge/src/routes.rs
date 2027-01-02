@@ -2362,6 +2362,9 @@ struct DesktopSettings {
     /// Read by `vast::on_close_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_on_close: Option<String>,
+    /// Read by `vast::silence_minutes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_silence_minutes: Option<u64>,
 }
 
 fn default_sf_hash_mb() -> u32 {
@@ -2381,6 +2384,7 @@ impl Default for DesktopSettings {
             mywork_dir: None,
             db_dir: None,
             cloud_on_close: None,
+            cloud_silence_minutes: None,
         }
     }
 }
@@ -2443,6 +2447,12 @@ async fn post_desktop_settings(
     if req.cloud_on_close.is_some() {
         merged.cloud_on_close = req.cloud_on_close;
     }
+    if let Some(minutes) = req.cloud_silence_minutes {
+        if !vast::SILENCE_CHOICES.contains(&minutes) {
+            return Err((StatusCode::BAD_REQUEST, "not one of the choices".to_string()));
+        }
+        merged.cloud_silence_minutes = Some(minutes);
+    }
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2450,6 +2460,8 @@ async fn post_desktop_settings(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     std::fs::write(&p, body)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // A new cloud limit applies to the box in use too.
+    state.vast_tunnel.lock().await.update_signal();
     Ok(Json(merged))
 }
 
@@ -2540,6 +2552,7 @@ async fn get_vast_config(
         "default_image": vast::DEFAULT_CLOUD_IMAGE,
         "pending_cleanup": pending_cleanup,
         "on_close": vast::on_close_action(&state.data_dir),
+        "silence_minutes": vast::silence_minutes(&state.data_dir),
         "tunnel": {
             "running": running,
             "ssh_host": t.ssh_host,
@@ -2575,6 +2588,7 @@ async fn post_vast_on_close(
     settings.cloud_on_close = Some(action.to_string());
     let body = serde_json::to_string_pretty(&settings).map_err(|e| failed(e.to_string()))?;
     std::fs::write(&path, body).map_err(|e| failed(e.to_string()))?;
+    state.vast_tunnel.lock().await.update_signal();
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -2597,6 +2611,7 @@ async fn post_vast_leave_on(
     };
     rec.leave_on = Some(req.leave_on);
     t.persist_ledger(&state.data_dir);
+    t.update_signal();
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -2649,6 +2664,8 @@ async fn get_vast_instances(
     let instances = vast::list_instances(&key)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    rentals::catch_up(&state, vast::VAST_API_BASE, &key, &instances).await;
+    let found = rentals::notice(&state).await;
     let mut t = state.vast_tunnel.lock().await;
     let running = t.is_running();
     let last_error = t.last_error_string();
@@ -2656,6 +2673,8 @@ async fn get_vast_instances(
     Ok(Json(serde_json::json!({
         "instances": instances,
         "pending_cleanup": pending_cleanup,
+        "ended": t.ended,
+        "rentals": found,
         "left_on": t.managed.values().filter(|r| r.leave_on == Some(true)).map(|r| r.id).collect::<Vec<_>>(),
         "tunnel": {
             "running": running,
@@ -2704,6 +2723,7 @@ async fn post_vast_rent(
         req.disk_gb.unwrap_or(8.0),
         req.auto_shutdown_minutes.unwrap_or(60),
         &host_key,
+        vast::on_close_action(&state.data_dir),
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
@@ -2845,6 +2865,7 @@ async fn post_vast_instance_timer(
         let mode = rec.mode;
         let need_timer = mode == vast::ManagedMode::Auto && deadline.is_some();
         t.persist_ledger(&state.data_dir);
+        t.update_signal();
         (deadline, mode, need_timer)
     };
     if need_timer {
@@ -3014,8 +3035,16 @@ async fn post_vast_tunnel_disconnect(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.check_auth(&headers, None)?;
-    state.vast_tunnel.lock().await.disconnect().await;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let mut t = state.vast_tunnel.lock().await;
+    // Nothing keeps it on from here, so the page says what will happen.
+    let guarded = *t.guarded.lock().unwrap_or_else(|e| e.into_inner()) == Some(true);
+    let signal = *t.signal.borrow();
+    let ends = guarded && matches!(signal.order, crate::box_guard::Order::End(_));
+    t.disconnect().await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "ends_after_minutes": ends.then_some(signal.silence.as_secs() / 60),
+    })))
 }
 
 async fn get_vast_tunnel_status(
@@ -3034,6 +3063,8 @@ async fn get_vast_tunnel_status(
         "local_port": t.local_port,
         "last_error": last_error,
         "notice": t.notice,
+        "rented": t.instance_id.is_some_and(|id| t.managed.contains_key(&id)),
+        "guarded": *t.guarded.lock().unwrap_or_else(|e| e.into_inner()),
     })))
 }
 
@@ -3508,7 +3539,7 @@ async fn post_engine_profile_load(
 }
 
 #[cfg(test)]
-mod phase8_tests {
+pub(crate) mod phase8_tests {
     use super::*;
     use crate::engine::{EngineLaunchConfig, UciEngine};
     use crate::watchdog::SessionWatchdog;
@@ -3516,7 +3547,7 @@ mod phase8_tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn make_test_state(tmp: &Path) -> AppState {
+    pub(crate) fn make_test_state(tmp: &Path) -> AppState {
         let (events, _) = broadcast::channel(32);
         let sf = Arc::new(UciEngine::new_lazy(
             EngineLaunchConfig {
@@ -3746,6 +3777,17 @@ mod phase8_tests {
         post_vast_on_close(State(state.clone()), HeaderMap::new(), Json(req)).await.unwrap();
         let saved = std::fs::read_to_string(desktop_settings_path(&tmp)).unwrap();
         assert!(saved.contains(r#""disable_gpu": true"#) && saved.contains(r#""stockfish_hash_mb": 64"#));
+
+        // The limit is saved by the settings window, keeps the rest, and reaches the box in use.
+        let limit = |minutes| DesktopSettings { cloud_silence_minutes: Some(minutes), ..Default::default() };
+        let save = |req| post_desktop_settings(State(state.clone()), HeaderMap::new(), Json(req));
+        state.vast_tunnel.lock().await.keys_dir = Some(tmp.clone());
+        save(limit(10)).await.unwrap();
+        save(DesktopSettings::default()).await.unwrap(); // Sent by a page that does not know it.
+        assert_eq!(vast::silence_minutes(&tmp), 10);
+        assert_eq!(vast::on_close_action(&tmp), vast::EndAction::Stop);
+        assert_eq!(state.vast_tunnel.lock().await.signal.borrow().silence.as_secs(), 600);
+        assert!(save(limit(0)).await.is_err() && vast::silence_minutes(&tmp) == 10);
 
         // Now closing stops. The one that failed before is still destroyed, as promised then.
         calls.lock().await.clear();

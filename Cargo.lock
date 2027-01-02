@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-bridge"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "chess-cloud-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "serde",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "chess-cloud-db"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "cbvault",

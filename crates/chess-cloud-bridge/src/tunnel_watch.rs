@@ -2,6 +2,7 @@
 //!
 //! It only ever touches the `ssh` process. Every disconnect or new connection changes the
 //! tunnel's generation, which ends the watcher of the old one for good.
+use crate::box_guard::Order;
 use crate::host_keys::{self, Trust};
 use crate::vast::{self, ManagedMode, TunnelState};
 use chess_cloud_core::VastInstance;
@@ -19,6 +20,8 @@ use tracing::{info, warn};
 pub struct LinkNotice {
     /// False once Talon has given up, so the person has to connect again.
     pub retrying: bool,
+    /// The rental no longer exists, which is nothing to repair.
+    pub ended: bool,
     pub message: String,
 }
 
@@ -45,6 +48,8 @@ pub struct WatchConfig {
     pub lookup_after: u32,
     pub lookup_gap: Duration,
     pub max_tries: u32,
+    /// Between questions to the provider after that.
+    pub ask_later: Duration,
 }
 
 impl Default for WatchConfig {
@@ -58,6 +63,7 @@ impl Default for WatchConfig {
             lookup_after: 3,
             lookup_gap: Duration::from_secs(15),
             max_tries: 40, // At least ten minutes.
+            ask_later: Duration::from_secs(60),
         }
     }
 }
@@ -102,7 +108,10 @@ pub fn start(now: &TunnelState, tunnel: Arc<Mutex<TunnelState>>, api_key: Option
                 return BoxState::Unknown;
             };
             match tokio::time::timeout(Duration::from_secs(8), vast::list_instances(&key)).await {
-                Ok(Ok(list)) => box_state(&list, id),
+                Ok(Ok(list)) => match box_state(&list, id) {
+                    BoxState::Gone if !vast::is_gone(vast::VAST_API_BASE, &key, id).await => BoxState::Unknown,
+                    state => state,
+                },
                 _ => BoxState::Unknown,
             }
         }
@@ -149,7 +158,7 @@ async fn set_notice(
 ) {
     let mut t = tunnel.lock().await;
     if t.generation == generation {
-        t.notice = Some(LinkNotice { retrying, message: message.into() });
+        t.notice = Some(LinkNotice { retrying, ended: false, message: message.into() });
     }
 }
 
@@ -220,6 +229,7 @@ where
     LF: Future<Output = BoxState>,
 {
     let mut last_look: Option<Instant> = None;
+    let dropped = Instant::now();
     loop {
         sleep(cfg.wait_before(*failed)).await;
         {
@@ -269,6 +279,11 @@ where
             return false;
         }
         if *failed >= cfg.max_tries {
+            if silent_too_long(tunnel, dropped).await {
+                give_up(tunnel, generation, PROBABLY_ENDED).await;
+                find_out_later(tunnel, generation, cfg, look_up).await;
+                return false;
+            }
             let text = "Could not reconnect. Press Connect in My Instances to try again.";
             give_up(tunnel, generation, text).await;
             return false;
@@ -280,11 +295,11 @@ where
         last_look = Some(Instant::now());
         match state {
             BoxState::Gone => {
-                give_up(tunnel, generation, "This box no longer exists on Vast.ai.").await;
+                has_ended(tunnel, generation).await;
                 return false;
             }
             BoxState::Stopped => {
-                give_up(tunnel, generation, "This box is stopped. Start it in My Instances.").await;
+                has_stopped(tunnel, generation).await;
                 return false;
             }
             BoxState::NotReady => {
@@ -294,8 +309,64 @@ where
             BoxState::Running => {
                 set_notice(tunnel, generation, true, "Connection lost. Reconnecting…").await;
             }
-            BoxState::Unknown => {}
+            BoxState::Unknown => {
+                if silent_too_long(tunnel, dropped).await {
+                    set_notice(tunnel, generation, true, PROBABLY_ENDED).await;
+                }
+            }
         }
+    }
+}
+
+const PROBABLY_ENDED: &str =
+    "No contact for too long, so the box has probably ended itself. Talon checks once Vast.ai can be reached.";
+
+/// The box counts from the last signal, which came before the connection dropped.
+async fn silent_too_long(tunnel: &Mutex<TunnelState>, dropped: Instant) -> bool {
+    let t = tunnel.lock().await;
+    let (guarded, signal) = (*t.guarded.lock().unwrap_or_else(|e| e.into_inner()), *t.signal.borrow());
+    guarded == Some(true) && matches!(signal.order, Order::End(_)) && dropped.elapsed() >= signal.silence
+}
+
+async fn has_ended(tunnel: &Mutex<TunnelState>, generation: u64) {
+    let text = "This box no longer exists on Vast.ai, so it costs nothing more.";
+    let mut t = tunnel.lock().await;
+    if let (true, Some(id), Some(dir)) = (t.generation == generation, t.instance_id, t.keys_dir.clone()) {
+        t.close_ssh().await;
+        t.confirm_gone(id, &dir);
+        t.notice = Some(LinkNotice { retrying: false, ended: true, message: text.into() });
+    }
+}
+
+async fn has_stopped(tunnel: &Mutex<TunnelState>, generation: u64) {
+    give_up(tunnel, generation, "This box is stopped. Start it in My Instances.").await;
+    let mut t = tunnel.lock().await;
+    if let (true, Some(id), Some(dir)) = (t.generation == generation, t.instance_id, t.keys_dir.clone()) {
+        t.stopped_itself(id, &dir);
+    }
+}
+
+/// The internet was away for longer than the box waits. Only asks what became of it.
+async fn find_out_later<L, LF>(tunnel: &Mutex<TunnelState>, generation: u64, cfg: &WatchConfig, look_up: &L)
+where
+    L: Fn() -> LF,
+    LF: Future<Output = BoxState>,
+{
+    loop {
+        sleep(cfg.ask_later).await;
+        if tunnel.lock().await.generation != generation {
+            return;
+        }
+        match look_up().await {
+            BoxState::Unknown => continue,
+            BoxState::Gone => has_ended(tunnel, generation).await,
+            BoxState::Stopped => has_stopped(tunnel, generation).await,
+            BoxState::Running | BoxState::NotReady => {
+                let text = "The box is still on. Press Connect in My Instances.";
+                give_up(tunnel, generation, text).await;
+            }
+        }
+        return;
     }
 }
 
@@ -304,7 +375,7 @@ async fn give_up(tunnel: &Mutex<TunnelState>, generation: u64, message: &str) {
     if t.generation == generation {
         warn!(message, "Stopped reopening the cloud tunnel");
         t.close_ssh().await;
-        t.notice = Some(LinkNotice { retrying: false, message: message.into() });
+        t.notice = Some(LinkNotice { retrying: false, ended: false, message: message.into() });
     }
 }
 
@@ -338,6 +409,7 @@ mod tests {
             lookup_after: 2,
             lookup_gap: ms(0),
             max_tries: 5,
+            ask_later: ms(50),
         }
     }
 
@@ -533,6 +605,7 @@ mod tests {
             (BoxState::NotReady, 5, "Could not reconnect"),
         ] {
             let fake = Fake::connected().await;
+            fake.tunnel.lock().await.register_rented(7, None, &fake.dir);
             let task = fake.watch(quick(), state).await;
             fake.reachable.store(false, SeqCst);
             fake.drop_link().await;
@@ -540,6 +613,55 @@ mod tests {
             assert_eq!(fake.count(), 1 + tries, "{state:?}");
             let notice = fake.tunnel.lock().await.notice.clone().unwrap();
             assert!(!notice.retrying && notice.message.contains(words), "{notice:?}");
+            // Only a box that is gone for sure is forgotten.
+            assert_eq!(notice.ended, state == BoxState::Gone);
+            let t = fake.tunnel.lock().await;
+            assert_eq!(t.managed.contains_key(&7), !notice.ended);
+            assert_eq!(t.ended.contains(&7), notice.ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_long_silence_it_finds_out_that_the_box_has_ended() {
+        for (later, left) in [(BoxState::Gone, false), (BoxState::Stopped, true), (BoxState::Running, true)] {
+            let fake = Fake::connected().await;
+            {
+                let mut t = fake.tunnel.lock().await;
+                t.register_rented(7, None, &fake.dir);
+                t.update_signal();
+                t.signal.send_modify(|s| s.silence = Duration::from_millis(100));
+                *t.guarded.lock().unwrap() = Some(true);
+            }
+            // The internet is away, so the provider is silent too, and comes back at last.
+            let (looked, online) = (fake.looked.clone(), Arc::new(AtomicBool::new(false)));
+            let (reachable, back) = (fake.reachable.clone(), online.clone());
+            let generation = fake.tunnel.lock().await.generation;
+            let task = tokio::spawn(watch(
+                fake.tunnel.clone(),
+                generation,
+                quick(),
+                move || std::future::ready(reachable.load(SeqCst)),
+                move || {
+                    looked.fetch_add(1, SeqCst);
+                    std::future::ready(if back.load(SeqCst) { later } else { BoxState::Unknown })
+                },
+            ));
+            sleep(Duration::from_millis(80)).await;
+            fake.reachable.store(false, SeqCst);
+            fake.drop_link().await;
+            // Opening ssh again repeats the saved limit, so it is shortened after that too.
+            let shorten = |t: &mut TunnelState| {
+                t.signal.send_modify(|s| s.silence = Duration::from_millis(100));
+                t.notice.as_ref().is_some_and(|n| !n.retrying && n.message == PROBABLY_ENDED)
+            };
+            fake.until(shorten).await;
+            assert_eq!(fake.count(), 6);
+            online.store(true, SeqCst);
+            ends(task).await;
+            assert_eq!(fake.count(), 6, "it must not go on connecting");
+            let t = fake.tunnel.lock().await;
+            assert_eq!(t.notice.as_ref().unwrap().ended, !left);
+            assert_eq!(t.managed.contains_key(&7), left);
         }
     }
 

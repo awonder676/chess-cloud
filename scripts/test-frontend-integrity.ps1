@@ -681,6 +681,35 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     assert(currentUiPalette().palette === 'porcelain', 'Light/Dark button left a mismatched theme');
   });
 
+  await test('The cloud limit in Settings is loaded, saved and used in the texts', async () => {
+    const real = window.fetch;
+    const reply = body => new Response(JSON.stringify(body), { status: 200 });
+    const choice = document.getElementById('gsCloudSilence');
+    let saved = { disable_gpu: false, stockfish_hash_mb: 128 };
+    window.fetch = async (input, init) => {
+      if (!String(input).includes('/api/desktop-settings')) return real.call(window, input, init);
+      if (init?.method === 'POST') saved = JSON.parse(init.body);
+      return reply(saved);
+    };
+    try {
+      await document.getElementById('generalSettingsBtn').onclick();
+      assert(choice.value === '3' && !choice.disabled, `A new user sees ${choice.value}`);
+      assert(TalonRentals.launchNote().includes('or 3 min after'), TalonRentals.launchNote());
+      choice.value = '10';
+      await document.getElementById('generalSettingsForm').onsubmit({ preventDefault() {} });
+      assert(saved.cloud_silence_minutes === 10, 'The limit was not saved');
+      assert(TalonRentals.launchNote().includes('or 10 min after'), TalonRentals.launchNote());
+      await document.getElementById('generalSettingsBtn').onclick();
+      assert(choice.value === '10', 'The saved limit is not shown');
+      document.getElementById('generalSettingsDialog').close();
+      assert(TalonRentals.disconnectNote({ ends_after_minutes: 10 }).includes('about 10 min'), 'Disconnect does not say when');
+      assert(TalonRentals.disconnectNote({ ends_after_minutes: null }) === '', 'Disconnect warns about a box that stays on');
+    } finally {
+      window.fetch = real;
+      TalonRentals.setSilence(3);
+    }
+  });
+
   await test('Menus match the screen, and the front page has no board buttons', () => {
     const open = name => {
       document.querySelector(`[data-menu="${name}"]`).click();
@@ -796,8 +825,13 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
     const sockets = [];
     let notice = null;
     let asked = 0;
+    let listed = 0;
     window.WebSocket = function() { this.close = () => {}; sockets.push(this); };
     window.fetch = async (input, init) => {
+      if (String(input).endsWith('/api/vast/instances')) {
+        listed++;
+        return new Response(JSON.stringify({ instances: [], ended: [7], rentals: null }), { status: 200 });
+      }
       if (!String(input).includes('/api/vast/tunnel/status')) return real.fetch(input, init);
       asked++;
       return new Response(JSON.stringify({ running: false, notice }), { status: 200 });
@@ -829,6 +863,26 @@ window.addEventListener('load', async function runPhase8FrontendTests() {
       sockets.at(-1).onopen();
       await settle();
       assert(label().includes('Connected') && banner.hidden, 'Message stays after the connection is back');
+
+      // The box ended itself. That is no error, and the local engines take over.
+      connectBridge();
+      notice = { retrying: false, ended: true, message: 'This box no longer exists on Vast.ai, so it costs nothing more.' };
+      sockets.at(-1).onclose();
+      await settle();
+      assert(cfg.engineSource === 'local' && banner.hidden, 'An ended box still looks like an error');
+
+      // After a power cut Talon opens for the cloud again, but the box has ended itself.
+      cfg.engineSource = 'cloud';
+      notice = null;
+      for (let i = 0; i < 2; i++) {
+        cfg.engineSource = 'cloud';
+        connectBridge();
+        sockets.at(-1).onclose();
+        await settle();
+        await settle();
+      }
+      assert(listed === 1, `Asked Vast.ai ${listed} times after a restart`);
+      assert(document.body.textContent.includes('#7 has ended'), 'The person is not told that the box has ended');
     } finally {
       window.WebSocket = real.WebSocket;
       window.fetch = real.fetch;

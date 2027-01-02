@@ -1,3 +1,4 @@
+mod box_guard;
 mod dossier;
 mod engine;
 mod engine_profiles;

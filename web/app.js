@@ -3298,6 +3298,7 @@ function connectBridge() {
   sock.onopen = () => {
     if (sock !== ws) return;
     updateConnectionUi(true, 'Connected');
+    if (isCloudMode()) TalonRentals.checkGuard();
     if (cloudLinkNotice) {
       cloudLinkNotice = '';
       setVastBanner('');
@@ -3392,8 +3393,13 @@ let cloudLinkNotice = '';
 
 // Says why the cloud engine went quiet. Asked only when its connection has just failed.
 async function showCloudLinkNotice(sock) {
-  const { notice } = await localApiFetch('/api/vast/tunnel/status').catch(() => ({}));
-  if (!notice || sock !== ws || connected || !isCloudMode()) return;
+  const { notice, running, instance_id: id } = await localApiFetch('/api/vast/tunnel/status').catch(() => ({}));
+  if (sock !== ws || connected || !isCloudMode()) return;
+  if (!notice) {
+    if (running === false && !id) TalonRentals.afterRestart();
+    return;
+  }
+  if (notice.ended) return TalonRentals.ended([id], notice.message);
   updateConnectionUi(false, notice.message);
   if (notice.message === cloudLinkNotice) return;
   cloudLinkNotice = notice.message;
@@ -6199,7 +6205,7 @@ if ($('generalSettingsBtn')) {
   // Open at once. The fields that need the bridge stay disabled until their values arrive,
   // and Save leaves out any that never did.
   $('generalSettingsBtn').onclick = async () => {
-    for (const id of ['gsDisableGpu', 'gsSfHash', 'gsDefaultRefDb']) $(id).disabled = true;
+    for (const id of ['gsDisableGpu', 'gsSfHash', 'gsCloudSilence', 'gsDefaultRefDb']) $(id).disabled = true;
     if ($('gsHomeLayout')) $('gsHomeLayout').value = cfg.homeLayout || 'A';
     $('gsUiTheme').replaceChildren(...UI_PALETTE_CATALOG.map(u => new Option(u.name, u.palette)));
     $('gsUiTheme').value = currentUiPalette().palette;
@@ -6214,8 +6220,9 @@ if ($('generalSettingsBtn')) {
         desktopSettingsCache = settings;
         $('gsDisableGpu').checked = Boolean(settings.disable_gpu);
         $('gsSfHash').value = String(settings.stockfish_hash_mb || 128);
-        $('gsDisableGpu').disabled = $('gsSfHash').disabled = false;
-      }).catch(() => { $('gsStatus').textContent = 'Performance settings could not be loaded.'; }),
+        $('gsCloudSilence').value = String(settings.cloud_silence_minutes || 3);
+        $('gsDisableGpu').disabled = $('gsSfHash').disabled = $('gsCloudSilence').disabled = false;
+      }).catch(() => { $('gsStatus').textContent = 'Performance and cloud settings could not be loaded.'; }),
       populateDefaultRefDbSelect($('gsDefaultRefDb'), cfg.defaultRefDb || '').then(() => {
         $('gsDefaultRefDb').disabled = false;
       }),
@@ -6235,6 +6242,7 @@ if ($('generalSettingsForm')) {
     const nextDesktop = $('gsDisableGpu').disabled ? null : {
       disable_gpu: Boolean($('gsDisableGpu')?.checked),
       stockfish_hash_mb: Number($('gsSfHash')?.value) || 128,
+      cloud_silence_minutes: Number($('gsCloudSilence').value) || 3,
     };
     cfg.autoUnloadEngine = true;
     cfg.homeLayout = $('gsHomeLayout')?.value || 'A';
@@ -6258,8 +6266,9 @@ if ($('generalSettingsForm')) {
           method: 'POST',
           body: JSON.stringify(nextDesktop),
         });
+        TalonRentals.setSilence(nextDesktop.cloud_silence_minutes);
       } catch {
-        toast('Could not save the performance settings. The other settings were saved.');
+        toast('Could not save the performance and cloud settings. The other settings were saved.');
         return;
       }
     }
@@ -8645,6 +8654,7 @@ async function loadVastConfig() {
     const data = await localApiFetch('/api/vast/config');
     vastKeyConfigured = Boolean(data.configured);
     TalonRentals.showChoice(data.on_close);
+    TalonRentals.setSilence(data.silence_minutes);
     if ($('vastKeyStatus')) {
       $('vastKeyStatus').innerHTML = data.configured
         ? `Saved (${escHtml(data.masked_key || '••••')}) in <code>data/.vast_api_key</code>`
@@ -8811,12 +8821,12 @@ if ($('cloudQuickDisconnectBtn')) {
   $('cloudQuickDisconnectBtn').onclick = async () => {
     stopVastHealthPoll();
     vastBootStartedAt = 0;
-    await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+    const res = await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => null);
     if (activeVastInstanceMeta) activeVastInstanceMeta.tunneled = false;
     activeVastInstanceMeta = null;
     updateCloudInstanceBar();
     if (isCloudMode()) switchToLocalEngines(true);
-    toast('Disconnected cloud SSH tunnel (switched to Local)');
+    toast(`Disconnected cloud SSH tunnel (switched to Local)${TalonRentals.disconnectNote(res)}`);
   };
 }
 if ($('cloudQuickStopBtn')) {
@@ -8943,6 +8953,7 @@ async function loadVastInstances() {
   try {
     const data = await localApiFetch('/api/vast/instances');
     const list = data.instances || [];
+    TalonRentals.ended(data.ended);
     if ($('vastInstCount')) $('vastInstCount').textContent = String(list.length);
     if ($('vastDisconnectTunnelBtn')) $('vastDisconnectTunnelBtn').hidden = !data.tunnel?.running;
     if (Array.isArray(data.pending_cleanup) && data.pending_cleanup.length) {
@@ -9077,10 +9088,10 @@ $('vastRefreshInstBtn')?.addEventListener('click', loadVastInstances);
 $('vastDisconnectTunnelBtn')?.addEventListener('click', async () => {
   stopVastHealthPoll();
   vastBootStartedAt = 0;
-  await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => {});
+  const res = await localApiFetch('/api/vast/tunnel/disconnect', { method: 'POST' }).catch(() => null);
   $('vastDisconnectTunnelBtn').hidden = true;
   setVastBanner('');
-  toast('Disconnected background SSH tunnel');
+  toast(`Disconnected background SSH tunnel${TalonRentals.disconnectNote(res)}`);
   loadVastInstances();
 });
 

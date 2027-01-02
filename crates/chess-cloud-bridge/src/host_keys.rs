@@ -280,7 +280,7 @@ mod tests {
         assert!(a.private.contains("BEGIN OPENSSH PRIVATE KEY"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let script = a.onstart("run &");
-        assert!(script.len() < 2000 && script.ends_with("\nrun &") && !script.contains('\r'));
+        assert!(script.len() < 1700 && script.ends_with("\nrun &") && !script.contains('\r'));
         let secret = a.private.lines().nth(1).unwrap();
         assert!(script.contains(secret) && !a.redact(&script).contains(secret));
         std::fs::remove_dir_all(dir).unwrap();

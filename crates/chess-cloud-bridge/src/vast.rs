@@ -1,3 +1,4 @@
+use crate::box_guard::{self, Order, Signal};
 use crate::host_keys::{self, HostKey, Trust};
 use crate::key_store;
 use crate::tunnel_watch::LinkNotice;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 pub const VAST_API_BASE: &str = "https://console.vast.ai/api/v0";
@@ -42,11 +44,23 @@ pub enum EndAction {
 /// Reads the choice from the desktop settings. Destroying is the default, because nothing else
 /// ends all charges.
 pub fn on_close_action(data_dir: &Path) -> EndAction {
-    std::fs::read_to_string(data_dir.join("desktop_settings.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|all| serde_json::from_value(all.get("cloud_on_close")?.clone()).ok())
-        .unwrap_or_default()
+    setting(data_dir, "cloud_on_close").unwrap_or_default()
+}
+
+fn setting<T: serde::de::DeserializeOwned>(data_dir: &Path, name: &str) -> Option<T> {
+    let text = std::fs::read_to_string(data_dir.join("desktop_settings.json")).ok()?;
+    let all: Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(all.get(name)?.clone()).ok()
+}
+
+/// Minutes without contact after which a box ends itself.
+pub const SILENCE_CHOICES: [u64; 4] = [3, 5, 10, 30];
+pub const DEFAULT_SILENCE: u64 = SILENCE_CHOICES[0];
+
+pub fn silence_minutes(data_dir: &Path) -> u64 {
+    setting(data_dir, "cloud_silence_minutes")
+        .filter(|minutes| SILENCE_CHOICES.contains(minutes))
+        .unwrap_or(DEFAULT_SILENCE)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +90,16 @@ impl ManagedInstanceRecord {
                 Some(leave_on) => !leave_on,
                 None => self.mode == ManagedMode::Auto,
             }
+    }
+
+    /// What the box itself does when it no longer hears from Talon.
+    pub fn order(&self, chosen: EndAction) -> Order {
+        let undecided = self.leave_on.is_none() && self.mode == ManagedMode::Manual;
+        if self.leave_on == Some(true) || undecided {
+            Order::Stay
+        } else {
+            Order::End(chosen)
+        }
     }
 
     /// The action already owed to this rental, if any.
@@ -155,6 +179,12 @@ pub struct TunnelState {
     pub in_flight_ops: HashSet<u64>,
     /// Set of instance IDs that already have a local background timer task running.
     pub active_timers: HashSet<u64>,
+    /// Sent to the connected box every few seconds.
+    pub signal: watch::Sender<Signal>,
+    /// Whether the connected box can end itself. None until it has said so.
+    pub guarded: Arc<Mutex<Option<bool>>>,
+    /// Rentals that turned out to be gone since Talon started.
+    pub ended: Vec<u64>,
 }
 
 impl Default for TunnelState {
@@ -174,6 +204,9 @@ impl Default for TunnelState {
             managed: HashMap::new(),
             in_flight_ops: HashSet::new(),
             active_timers: HashSet::new(),
+            signal: watch::Sender::default(),
+            guarded: Arc::default(),
+            ended: Vec::new(),
         }
     }
 }
@@ -286,6 +319,35 @@ impl TunnelState {
         }
     }
 
+    /// The rental ended without Talon, for example by itself.
+    pub fn confirm_gone(&mut self, id: u64, data_dir: &Path) {
+        self.confirm_destroyed(id, data_dir);
+        if !self.ended.contains(&id) {
+            self.ended.push(id);
+        }
+    }
+
+    /// Found stopped. It counts as saved only if stopping is the choice: a box that stopped
+    /// because it could not destroy itself still has to be destroyed.
+    pub fn stopped_itself(&mut self, id: u64, data_dir: &Path) {
+        let saved = self.managed.get(&id).is_some_and(|r| r.mode == ManagedMode::StoppedSaved || r.pending_destroy);
+        if !saved && !self.in_flight_ops.contains(&id) && on_close_action(data_dir) == EndAction::Stop {
+            self.mark_stopped_saved(id, data_dir);
+        }
+    }
+
+    /// Tells the connected box at once what to do without Talon. Call it after every change.
+    pub fn update_signal(&mut self) {
+        let record = self.instance_id.and_then(|id| self.managed.get(&id));
+        let order = match (&self.keys_dir, record) {
+            (Some(dir), Some(record)) => record.order(on_close_action(dir)),
+            _ => Order::Keep,
+        };
+        let minutes = self.keys_dir.as_deref().map_or(DEFAULT_SILENCE, silence_minutes);
+        let signal = Signal { order, silence: Duration::from_secs(60 * minutes) };
+        self.signal.send_if_modified(|old| std::mem::replace(old, signal) != signal);
+    }
+
     /// Writes down which rentals must end now that Talon is closing, and returns them.
     pub fn mark_due_on_close(&mut self, chosen: EndAction, data_dir: &Path) -> Vec<(u64, EndAction)> {
         let now = chrono::Utc::now();
@@ -339,6 +401,7 @@ impl TunnelState {
         self.instance_id = None;
         self.keys_dir = None;
         self.wrong_key = Arc::default(); // A late message of the old ssh must not count.
+        self.guarded = Arc::default();
         if let Ok(mut g) = self.last_error.lock() {
             *g = None;
         }
@@ -377,9 +440,10 @@ impl TunnelState {
             _ => None,
         };
         let mut cmd = (self.make_ssh)(&ssh_host, ssh_port, local_port, trust.as_ref());
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        if trust.is_some() {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()); // See box_guard.
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -388,6 +452,11 @@ impl TunnelState {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn ssh tunnel to root@{ssh_host}:{ssh_port}"))?;
+        self.update_signal();
+        if let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+            tokio::spawn(box_guard::feed(stdin, self.signal.subscribe(), box_guard::BEAT));
+            tokio::spawn(box_guard::listen(stdout, self.guarded.clone()));
+        }
         if let Some(stderr) = child.stderr.take() {
             let err_slot = Arc::clone(&self.last_error);
             let wrong_key = Arc::clone(&self.wrong_key);
@@ -435,8 +504,10 @@ fn ssh_command(ssh_host: &str, ssh_port: u16, local_port: u16, trust: Option<&Tr
     for option in options {
         cmd.args(["-o", &option]);
     }
+    if trust.is_none() {
+        cmd.arg("-N");
+    }
     cmd.args([
-        "-N",
         "-o",
         "ConnectTimeout=8",
         "-o",
@@ -454,6 +525,9 @@ fn ssh_command(ssh_host: &str, ssh_port: u16, local_port: u16, trust: Option<&Tr
         &ssh_port.to_string(),
         &format!("root@{ssh_host}"),
     ]);
+    if trust.is_some() {
+        cmd.arg(box_guard::remote_command());
+    }
     cmd
 }
 
@@ -773,6 +847,17 @@ pub async fn list_instances(api_key: &str) -> Result<Vec<VastInstance>> {
     Ok(parsed.instances)
 }
 
+/// True only if the provider clearly says that it has no such rental. The list alone is not
+/// enough to forget something that may cost money.
+pub async fn is_gone(api_base: &str, api_key: &str, id: u64) -> bool {
+    let Ok(client) = Client::builder().timeout(Duration::from_secs(8)).build() else { return false };
+    let request = client.get(format!("{api_base}/instances/{id}/")).bearer_auth(api_key);
+    let Ok(resp) = request.send().await else { return false };
+    let (status, text) = (resp.status(), resp.text().await.unwrap_or_default());
+    let body: Value = serde_json::from_str(&text).unwrap_or_default();
+    status.is_success() && body.get("instances").is_some_and(Value::is_null)
+}
+
 pub async fn rent_offer(
     api_key: &str,
     offer_id: u64,
@@ -780,6 +865,7 @@ pub async fn rent_offer(
     disk_gb: f64,
     auto_shutdown_minutes: u64,
     host_key: &HostKey,
+    without_talon: EndAction,
 ) -> Result<Value> {
     let client = Client::new();
     let mut env_map: HashMap<String, String> = HashMap::new();
@@ -795,7 +881,10 @@ pub async fn rent_offer(
         "runtype": "ssh",
         "label": "chess-cloud-engine",
         "env": env_map,
-        "onstart": host_key.onstart("/opt/chess-cloud/entrypoint.sh &")
+        "onstart": host_key.onstart(&format!(
+            "{}/opt/chess-cloud/entrypoint.sh &",
+            box_guard::onstart(without_talon)
+        ))
     });
 
     let resp = client
@@ -1141,5 +1230,61 @@ mod tests {
         assert_eq!(saved.iter().filter(|r| r.pending_stop).map(|r| r.id).collect::<Vec<_>>(), [1, 2, 4]);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_box_is_told_what_the_person_chose() {
+        let tmp = std::env::temp_dir().join(format!("vast_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let choose = |text: &str| std::fs::write(tmp.join("desktop_settings.json"), text).unwrap();
+        let (destroy, stop) = (Order::End(EndAction::Destroy), Order::End(EndAction::Stop));
+
+        let mut ts = TunnelState::default();
+        let heard = ts.signal.subscribe();
+        let told = |ts: &mut TunnelState| {
+            ts.update_signal();
+            heard.borrow().order
+        };
+        ts.instance_id = Some(1);
+        ts.keys_dir = Some(tmp.clone());
+        assert_eq!(told(&mut ts), Order::Keep); // Rented elsewhere.
+        ts.register_rented(1, Some(chrono::Utc::now()), &tmp);
+        assert_eq!(told(&mut ts), destroy);
+        choose(r#"{"cloud_on_close":"stop"}"#);
+        assert_eq!(told(&mut ts), stop);
+        for (saved, minutes) in [("", 3), (r#","cloud_silence_minutes":10"#, 10), (r#","cloud_silence_minutes":0"#, 3)] {
+            choose(&format!(r#"{{"cloud_on_close":"stop"{saved}}}"#));
+            assert_eq!(told(&mut ts), stop);
+            assert_eq!(ts.signal.borrow().silence, Duration::from_secs(60 * minutes));
+        }
+        // Manual only takes the time limit away.
+        ts.managed.get_mut(&1).unwrap().mode = ManagedMode::Manual;
+        assert_eq!(told(&mut ts), stop);
+        ts.managed.get_mut(&1).unwrap().leave_on = Some(true);
+        assert_eq!(told(&mut ts), Order::Stay);
+        // Not decided yet, from an older version.
+        ts.managed.get_mut(&1).unwrap().leave_on = None;
+        assert_eq!(told(&mut ts), Order::Stay);
+        // A server typed in by hand, connected after a rental.
+        (ts.instance_id, ts.keys_dir) = (None, None);
+        assert_eq!(told(&mut ts), Order::Keep);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn only_a_rented_box_gets_a_command() {
+        let args = |trust: Option<&Trust>| -> Vec<String> {
+            let cmd = ssh_command("box", 2222, 8788, trust);
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let manual = args(None);
+        assert!(manual.contains(&"-N".into()));
+        assert_eq!(manual.last().unwrap(), "root@box");
+        let trust = Trust::of(&std::env::temp_dir(), 7).unwrap();
+        let rented = args(Some(&trust));
+        assert!(!rented.contains(&"-N".into()));
+        assert_eq!(rented[rented.len() - 2..], ["root@box".to_string(), box_guard::remote_command()]);
+        let _ = std::fs::remove_file(std::env::temp_dir().join("cloud_known_hosts"));
     }
 }

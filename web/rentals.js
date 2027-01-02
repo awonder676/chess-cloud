@@ -3,7 +3,11 @@
 // window opens.
 window.TalonRentals = (() => {
   let onClose = 'destroy';
+  let silence = 3; // Minutes a box waits for a Talon that is gone.
   let told = false;
+  let restartChecked = false;
+  const endedTold = new Set();
+  const guardTold = new Set();
 
   const names = ids => ids.map(id => `#${id}`).join(', ');
   const plural = (ids, one, many) => ids.length === 1 ? one : many;
@@ -28,16 +32,58 @@ window.TalonRentals = (() => {
     }
   };
 
+  function setSilence(minutes) {
+    if (minutes) silence = minutes;
+  }
+
   const outcome = () => onClose === 'stop' ? 'stopped' : 'destroyed';
 
   // For the question before a launch.
   const launchNote = () => onClose === 'stop'
-    ? 'Stops after 60 min or when you close Talon. Storage is still charged until you destroy it.'
-    : 'Destroyed after 60 min or when you close Talon.';
+    ? `Stops after 60 min, when you close Talon, or ${silence} min after your PC drops out. Storage is still charged until you destroy it.`
+    : `Destroyed after 60 min, when you close Talon, or ${silence} min after your PC drops out.`;
 
   // After the time limit was switched off. `res` is missing when Talon did not rent the machine.
   function noLimitNote(res) {
-    if (res?.managed) toast(`No time limit now. It is still ${outcome()} when you close Talon.`);
+    if (res?.managed) toast(`No time limit now. It is still ${outcome()} when you close Talon or if your PC is off or asleep for ${silence} min.`);
+  }
+
+  // `res` answers a disconnect. Without a connection the box ends itself.
+  const disconnectNote = res =>
+    res?.ends_after_minutes ? `. The box ends itself in about ${res.ends_after_minutes} min unless you connect again` : '';
+
+  // Rentals that no longer exist, for example because the box ended itself after a power cut.
+  function ended(ids = [], message) {
+    for (const id of ids) {
+      if (endedTold.has(id)) continue;
+      endedTold.add(id);
+      toast(message ? `Cloud: ${message}` : `Cloud rental #${id} has ended, so it costs nothing more.`);
+      if (activeVastInstanceMeta?.id === id || (isCloudMode() && !connected)) {
+        clearActiveVastIfMatching(id);
+        setVastBanner('');
+      }
+    }
+  }
+
+  // The page opened for the cloud, but nothing is connected since Talon started.
+  async function afterRestart() {
+    if (restartChecked) return;
+    restartChecked = true;
+    const data = await localApiFetch('/api/vast/instances').catch(() => null);
+    ended(data?.ended);
+    if (data?.rentals) onConnect(data.rentals, data);
+  }
+
+  // Warns once about a box of ours that stays on after a power cut. It needs a moment to answer.
+  function checkGuard() {
+    setTimeout(async () => {
+      const t = await localApiFetch('/api/vast/tunnel/status').catch(() => null);
+      if (!t?.rented || t.guarded !== false || guardTold.has(t.instance_id)) return;
+      guardTold.add(t.instance_id);
+      const text = `Cloud box #${t.instance_id} cannot end itself if your PC loses power. If that happens, destroy it on the Vast.ai website.`;
+      toast(text);
+      setVastBanner(text, true);
+    }, 8000);
   }
 
   function ask(title, text, buttons) {
@@ -76,8 +122,9 @@ window.TalonRentals = (() => {
     Promise.all(ids.map(id => post(`/api/vast/instances/${id}/leave-on`, { leave_on: value })));
 
   // Sent when the page connects and a rental from an earlier session is on record.
-  function onConnect(found) {
+  async function onConnect(found, listed) {
     onClose = found.on_close;
+    setSilence(found.silence_minutes);
     if (told) return;
     told = true;
     const old = found.undecided;
@@ -89,9 +136,16 @@ window.TalonRentals = (() => {
           ['Leave on', () => leaveOn(old, true)],
         ]);
     }
-    const on = [...found.on, ...found.left_on];
+    let on = [...found.on, ...found.left_on];
+    if (on.length) {
+      // It may have ended itself while Talon was away.
+      const data = listed || await localApiFetch('/api/vast/instances').catch(() => null);
+      ended(data?.ended);
+      on = on.filter(id => !data?.ended?.includes(id));
+    }
     if (on.length && !old.length) {
-      const next = found.on.length ? ` ${plural(found.on, 'It is', 'They are')} ${outcome()} when you close Talon.` : '';
+      const ending = on.filter(id => found.on.includes(id));
+      const next = ending.length ? ` ${plural(ending, 'It is', 'They are')} ${outcome()} when you close Talon.` : '';
       toast(`Cloud ${plural(on, 'rental', 'rentals')} ${names(on)} still on.${found.left_on.length ? '' : next}`);
     }
     // Talon is trying again right now. Speak up only if that fails too.
@@ -126,5 +180,5 @@ window.TalonRentals = (() => {
     row.children[1].append(' ', btn);
   }
 
-  return { showChoice, launchNote, noLimitNote, onConnect, markLeftOn };
+  return { showChoice, setSilence, launchNote, noLimitNote, disconnectNote, onConnect, afterRestart, ended, checkGuard, markLeftOn };
 })();
